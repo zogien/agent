@@ -30,6 +30,17 @@ export function tool<Args = Record<string, unknown>>(spec: {
   handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
 }): Tool<Args>;
 
+export const HOST_FAILED: 1;
+export const HOST_REJECTED: 2;
+export const UI_CANCELLED: 3;
+
+export class ToolError extends Error {
+  constructor(text: string, status?: typeof HOST_FAILED | typeof HOST_REJECTED);
+  readonly status: typeof HOST_FAILED | typeof HOST_REJECTED;
+}
+
+type UiAnswer = object | typeof UI_CANCELLED | null | undefined;
+
 export class UiRequest {
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
@@ -73,6 +84,10 @@ export interface RunResult {
   runId: bigint;
   text: string;
   stopReason: string;
+  checkpointOutcome: 'none' | 'budget_required' | 'budget_exhausted' | 'resource_limit';
+  durableUsageBytes: bigint;
+  requiredCheckpointBytes: bigint;
+  compactionRecommended: boolean;
   turns: number;
   toolCalls: number;
   usage: {
@@ -155,10 +170,11 @@ export interface SessionOptions {
   ask?: string[];
   deny?: string[];
   onEvent?: (event: AgentEvent) => void;
-  onUiRequest?: (request: UiRequest) => object | null | undefined | Promise<object | null | undefined>;
+  onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
 }
 
 export interface RunOptions {
+  runId?: number | bigint;
   timeContext?: 'system' | 'utc_offset' | 'off';
   utcOffsetMinutes?: number;
   contextBlocks?: readonly { label: string; text: string }[];
@@ -192,6 +208,10 @@ export interface SessionDescription extends Record<string, unknown> {
 }
 
 export interface CheckpointExport {
+  generation: bigint;
+  totalBytes: bigint;
+  chunkCount: bigint;
+  digest: string;
   missingArtifacts: string[];
 }
 
@@ -236,6 +256,7 @@ export class Session {
 }
 
 export interface RuntimeOptions {
+  processPlugins?: readonly { root: string; layer: 'builtin' | 'personal' | 'project' | 'session' | 'managed' }[];
   enableTeams?: boolean;
   mcpServers?: readonly McpServer[];
   mcpCatalogLimits?: { maxServers: number; maxNamespaceBytes: number; maxIssues: number };

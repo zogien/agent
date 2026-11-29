@@ -100,5 +100,417 @@
   "RUN_INPUT_PART_IMAGE": "Session.run",
   "RUN_INPUT_PART_TEXT": "Session.run",
   "RUN_INPUT_SKILL": "Session.runSkill",
-  "RUN_INPUT_TEXT": "Session.run"
+  "RUN_INPUT_TEXT": "Session.run",
+  "ABORT_TIMEOUT": {
+    "deferred": "The kernel reports the same aborted stop reason as a user interrupt."
+  },
+  "ABORT_USER_REQUEST": "Session.abort",
+  "CHECKPOINT_IO_FAILED": "Session.exportCheckpoint",
+  "CHECKPOINT_IO_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "CHECKPOINT_IO_OK": "Session.exportCheckpoint",
+  "EVENT_CONTINUE": "SessionOptions.onEvent",
+  "EVENT_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "HOST_FAILED": "HOST_FAILED",
+  "HOST_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "HOST_OK": "RuntimeOptions.hostTools",
+  "HOST_REJECTED": "HOST_REJECTED",
+  "HOST_SINK_ABORTED": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_SINK_CLOSED": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_SINK_FAILED": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_SINK_OK": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_SINK_TOO_LARGE": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_STREAM_MEDIA_BINARY": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_STREAM_MEDIA_JSON": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_STREAM_MEDIA_TEXT_UTF8": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "MCP_EXCHANGE_AUTH_ERROR": "RuntimeOptions.mcpServers",
+  "MCP_EXCHANGE_CANCELLED": "RuntimeOptions.mcpServers",
+  "MCP_EXCHANGE_CHILD_EXIT": "RuntimeOptions.mcpServers",
+  "MCP_EXCHANGE_FATAL": "RuntimeOptions.mcpServers",
+  "MCP_EXCHANGE_INDETERMINATE": "RuntimeOptions.mcpServers",
+  "MCP_EXCHANGE_NETWORK_ERROR": "RuntimeOptions.mcpServers",
+  "MCP_EXCHANGE_RESPONSE": "RuntimeOptions.mcpServers",
+  "MCP_EXCHANGE_SERVER_ERROR": "RuntimeOptions.mcpServers",
+  "MCP_EXCHANGE_TIMEOUT": "RuntimeOptions.mcpServers",
+  "MCP_NOTIFY_FAILED": "RuntimeOptions.mcpServers",
+  "MCP_NOTIFY_OK": "RuntimeOptions.mcpServers",
+  "PLUGIN_LAYER_BUILTIN": "RuntimeOptions.processPlugins",
+  "PLUGIN_LAYER_MANAGED": "RuntimeOptions.processPlugins",
+  "PLUGIN_LAYER_PERSONAL": "RuntimeOptions.processPlugins",
+  "PLUGIN_LAYER_PROJECT": "RuntimeOptions.processPlugins",
+  "PLUGIN_LAYER_SESSION": "RuntimeOptions.processPlugins",
+  "RUN_CHECKPOINT_BUDGET_EXHAUSTED": "RunResult.checkpointOutcome",
+  "RUN_CHECKPOINT_BUDGET_REQUIRED": "RunResult.checkpointOutcome",
+  "RUN_CHECKPOINT_NONE": "RunResult.checkpointOutcome",
+  "RUN_CHECKPOINT_RESOURCE_LIMIT": "RunResult.checkpointOutcome",
+  "RUN_JOURNAL_DURABLE_WORKSPACE": "SessionOptions.runJournalMode",
+  "RUN_JOURNAL_EPHEMERAL": "SessionOptions.runJournalMode",
+  "RUN_RESULT_COMPACTION_RECOMMENDED": "RunResult.compactionRecommended",
+  "UI_ANSWERED": "SessionOptions.onUiRequest",
+  "UI_CANCELLED": "UI_CANCELLED",
+  "UI_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "UI_UNAVAILABLE": "SessionOptions.onUiRequest",
+  "bytes_view_v1.len": "Session.run",
+  "bytes_view_v1.ptr": "Session.run",
+  "checkpoint_export_config_v1.limits": {
+    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
+  },
+  "checkpoint_export_config_v1.reserved": "Session.exportCheckpoint",
+  "checkpoint_export_config_v1.reserved0": "Session.exportCheckpoint",
+  "checkpoint_export_config_v1.sink": "Session.exportCheckpoint",
+  "checkpoint_export_config_v1.struct_size": "Session.exportCheckpoint",
+  "checkpoint_export_result_v1.checkpoint_generation": "CheckpointExport.generation",
+  "checkpoint_export_result_v1.chunk_count": "CheckpointExport.chunkCount",
+  "checkpoint_export_result_v1.digest": "CheckpointExport.digest",
+  "checkpoint_export_result_v1.reserved": "Session.exportCheckpoint",
+  "checkpoint_export_result_v1.reserved0": "Session.exportCheckpoint",
+  "checkpoint_export_result_v1.struct_size": "Session.exportCheckpoint",
+  "checkpoint_export_result_v1.total_bytes": "CheckpointExport.totalBytes",
+  "checkpoint_limits_v1.chunk_bytes": {
+    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
+  },
+  "checkpoint_limits_v1.hard_bytes": {
+    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
+  },
+  "checkpoint_limits_v1.max_blocks_per_message": {
+    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
+  },
+  "checkpoint_limits_v1.max_messages": {
+    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
+  },
+  "checkpoint_limits_v1.max_section_bytes": {
+    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
+  },
+  "checkpoint_limits_v1.max_string_bytes": {
+    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
+  },
+  "checkpoint_limits_v1.reserved": "Session.exportCheckpoint",
+  "checkpoint_limits_v1.reserved0": "Session.exportCheckpoint",
+  "checkpoint_limits_v1.reserved1": "Session.exportCheckpoint",
+  "checkpoint_limits_v1.struct_size": "Session.exportCheckpoint",
+  "checkpoint_sink_v1.ctx": "Session.exportCheckpoint",
+  "checkpoint_sink_v1.reserved": "Session.exportCheckpoint",
+  "checkpoint_sink_v1.reserved0": "Session.exportCheckpoint",
+  "checkpoint_sink_v1.struct_size": "Session.exportCheckpoint",
+  "checkpoint_sink_v1.write": "Session.exportCheckpoint",
+  "checkpoint_source_v1.ctx": "Runtime.restoreSession",
+  "checkpoint_source_v1.read": "Runtime.restoreSession",
+  "checkpoint_source_v1.reserved": "Runtime.restoreSession",
+  "checkpoint_source_v1.reserved0": "Runtime.restoreSession",
+  "checkpoint_source_v1.struct_size": "Runtime.restoreSession",
+  "compact_result_v1.after_context_tokens": "Session.compact",
+  "compact_result_v1.before_context_tokens": "Session.compact",
+  "compact_result_v1.cache_creation_input_tokens": "Session.compact",
+  "compact_result_v1.cache_read_input_tokens": "Session.compact",
+  "compact_result_v1.input_tokens": "Session.compact",
+  "compact_result_v1.outcome_code": "Session.compact",
+  "compact_result_v1.output_tokens": "Session.compact",
+  "compact_result_v1.reserved": "Session.compact",
+  "compact_result_v1.struct_size": "Session.compact",
+  "context_block_v1.label": "RunOptions.contextBlocks",
+  "context_block_v1.reserved": "RunOptions.contextBlocks",
+  "context_block_v1.reserved0": "RunOptions.contextBlocks",
+  "context_block_v1.struct_size": "RunOptions.contextBlocks",
+  "context_block_v1.text": "RunOptions.contextBlocks",
+  "durable_budget_profile_v1.audit_reserve_bytes": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.hard_bytes": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.input_cap_bytes": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.mcp_result_cap_bytes": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.provider_request_cap_bytes": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.provider_result_cap_bytes": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.reserved": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.reserved0": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.soft_bytes": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.struct_size": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.terminal_reserve_bytes": "SessionOptions.durableBudget",
+  "durable_budget_profile_v1.tool_result_cap_bytes": "SessionOptions.durableBudget",
+  "goal_set_v1.objective": "Session.setGoal",
+  "goal_set_v1.reserved": "Session.setGoal",
+  "goal_set_v1.reserved0": "Session.setGoal",
+  "goal_set_v1.struct_size": "Session.setGoal",
+  "goal_set_v1.token_budget": "Session.setGoal",
+  "goal_update_v1.action_code": "Session.updateGoal",
+  "goal_update_v1.fields": "Session.updateGoal",
+  "goal_update_v1.objective": "Session.updateGoal",
+  "goal_update_v1.reserved": "Session.updateGoal",
+  "goal_update_v1.reserved0": "Session.updateGoal",
+  "goal_update_v1.struct_size": "Session.updateGoal",
+  "goal_update_v1.token_budget": "Session.updateGoal",
+  "host_result_sink_v1.ctx": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.max_bytes": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.reserved": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.reserved0": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.struct_size": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.write": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.ctx": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.description": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.execute_stream": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.input_schema_json": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.name": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.release_detail": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.reserved": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.reserved0": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.struct_size": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_tool_v1.ctx": "RuntimeOptions.hostTools",
+  "host_tool_v1.description": "RuntimeOptions.hostTools",
+  "host_tool_v1.execute": "RuntimeOptions.hostTools",
+  "host_tool_v1.input_schema_json": "RuntimeOptions.hostTools",
+  "host_tool_v1.name": "RuntimeOptions.hostTools",
+  "host_tool_v1.release_result": "RuntimeOptions.hostTools",
+  "host_tool_v1.reserved": "RuntimeOptions.hostTools",
+  "host_tool_v1.reserved0": "RuntimeOptions.hostTools",
+  "host_tool_v1.struct_size": "RuntimeOptions.hostTools",
+  "input_receipt_v1.reserved": "Session.submit",
+  "input_receipt_v1.sequence": "Session.submit",
+  "input_receipt_v1.struct_size": "Session.submit",
+  "mcp.refresh.arg2": "Runtime.refreshMcp",
+  "mcp_apply_report_v1.active_revision": "Runtime.applyMcpConfiguration",
+  "mcp_apply_report_v1.catalog_generation": "Runtime.applyMcpConfiguration",
+  "mcp_apply_report_v1.desired_revision": "Runtime.applyMcpConfiguration",
+  "mcp_apply_report_v1.disposition_code": "Runtime.applyMcpConfiguration",
+  "mcp_apply_report_v1.reserved": "Runtime.applyMcpConfiguration",
+  "mcp_apply_report_v1.struct_size": "Runtime.applyMcpConfiguration",
+  "mcp_cancellation_v1.ctx": "RuntimeOptions.mcpServers",
+  "mcp_cancellation_v1.is_cancelled": "RuntimeOptions.mcpServers",
+  "mcp_cancellation_v1.reserved": "RuntimeOptions.mcpServers",
+  "mcp_cancellation_v1.reserved0": "RuntimeOptions.mcpServers",
+  "mcp_cancellation_v1.struct_size": "RuntimeOptions.mcpServers",
+  "mcp_catalog_limits_v1.max_issues": "RuntimeOptions.mcpCatalogLimits",
+  "mcp_catalog_limits_v1.max_namespace_bytes": "RuntimeOptions.mcpCatalogLimits",
+  "mcp_catalog_limits_v1.max_servers": "RuntimeOptions.mcpCatalogLimits",
+  "mcp_catalog_limits_v1.reserved": "RuntimeOptions.mcpCatalogLimits",
+  "mcp_catalog_limits_v1.reserved0": "RuntimeOptions.mcpCatalogLimits",
+  "mcp_catalog_limits_v1.struct_size": "RuntimeOptions.mcpCatalogLimits",
+  "mcp_configuration_v1.desired_revision": "Runtime.applyMcpConfiguration",
+  "mcp_configuration_v1.reserved": "Runtime.applyMcpConfiguration",
+  "mcp_configuration_v1.reserved0": "Runtime.applyMcpConfiguration",
+  "mcp_configuration_v1.server_count": "Runtime.applyMcpConfiguration",
+  "mcp_configuration_v1.servers": "Runtime.applyMcpConfiguration",
+  "mcp_configuration_v1.struct_size": "Runtime.applyMcpConfiguration",
+  "mcp_connector_v1.close": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.ctx": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.notify": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.open": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.release_connector": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.release_response": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.request": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.request_tool_stream": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.reserved": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.reserved0": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.retain_connector": "RuntimeOptions.mcpServers",
+  "mcp_connector_v1.struct_size": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_cursor_bytes": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_frame_bytes": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_json_depth": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_json_nodes": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_schema_bytes": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_text_bytes": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_tool_name_bytes": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_tools": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.max_versions": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.reserved": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.reserved0": "RuntimeOptions.mcpServers",
+  "mcp_protocol_limits_v1.struct_size": "RuntimeOptions.mcpServers",
+  "mcp_response_v1.body": "RuntimeOptions.mcpServers",
+  "mcp_response_v1.http_status": "RuntimeOptions.mcpServers",
+  "mcp_response_v1.reserved": "RuntimeOptions.mcpServers",
+  "mcp_response_v1.struct_size": "RuntimeOptions.mcpServers",
+  "mcp_selection_v1.reserved": "Session.updateMcpSelection",
+  "mcp_selection_v1.reserved0": "Session.updateMcpSelection",
+  "mcp_selection_v1.selector_count": "Session.updateMcpSelection",
+  "mcp_selection_v1.selectors": "Session.updateMcpSelection",
+  "mcp_selection_v1.struct_size": "Session.updateMcpSelection",
+  "mcp_selector_v1.reserved": "Session.updateMcpSelection",
+  "mcp_selector_v1.reserved0": "Session.updateMcpSelection",
+  "mcp_selector_v1.server_binding_identity": "Session.updateMcpSelection",
+  "mcp_selector_v1.struct_size": "Session.updateMcpSelection",
+  "mcp_selector_v1.tool_name": "Session.updateMcpSelection",
+  "mcp_server_v1.client_name": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.client_version": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.configuration_fingerprint": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.connector": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.namespace_": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.negotiation_policy_code": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.protocol_limits": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.reserved0": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.reserved1": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.server_binding_identity": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.struct_size": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.timeout_ms": "RuntimeOptions.mcpServers",
+  "mcp_server_v1.transport_code": "RuntimeOptions.mcpServers",
+  "owned_bytes_v1.len": "Session.describe",
+  "owned_bytes_v1.ptr": "Session.describe",
+  "permission_rule_set_v1.allow": "SessionOptions.allow",
+  "permission_rule_set_v1.allow_count": "Session.updatePermissionRules",
+  "permission_rule_set_v1.ask": "SessionOptions.ask",
+  "permission_rule_set_v1.ask_count": "Session.updatePermissionRules",
+  "permission_rule_set_v1.deny": "SessionOptions.deny",
+  "permission_rule_set_v1.deny_count": "Session.updatePermissionRules",
+  "permission_rule_set_v1.reserved": "Session.updatePermissionRules",
+  "permission_rule_set_v1.reserved0": "Session.updatePermissionRules",
+  "permission_rule_set_v1.struct_size": "Session.updatePermissionRules",
+  "process_plugin_source_v1.layer_code": "RuntimeOptions.processPlugins",
+  "process_plugin_source_v1.reserved": "RuntimeOptions.processPlugins",
+  "process_plugin_source_v1.root": "RuntimeOptions.processPlugins",
+  "process_plugin_source_v1.struct_size": "RuntimeOptions.processPlugins",
+  "prompt_profile_v1.reserved": "Session.setPromptProfile",
+  "prompt_profile_v1.reserved0": "Session.setPromptProfile",
+  "prompt_profile_v1.section_count": "Session.setPromptProfile",
+  "prompt_profile_v1.sections": "Session.setPromptProfile",
+  "prompt_profile_v1.struct_size": "Session.setPromptProfile",
+  "prompt_section_v1.id": "Session.setPromptProfile",
+  "prompt_section_v1.interpolate": "Session.setPromptProfile",
+  "prompt_section_v1.op_code": "Session.setPromptProfile",
+  "prompt_section_v1.order": "Session.setPromptProfile",
+  "prompt_section_v1.reserved": "Session.setPromptProfile",
+  "prompt_section_v1.reserved0": "Session.setPromptProfile",
+  "prompt_section_v1.struct_size": "Session.setPromptProfile",
+  "prompt_section_v1.text": "Session.setPromptProfile",
+  "run_context_v1.reserved": "RuntimeOptions.hostTools",
+  "run_context_v1.reserved0": "RuntimeOptions.hostTools",
+  "run_context_v1.run_id": "ToolContext.runId",
+  "run_context_v1.session": "RuntimeOptions.hostTools",
+  "run_context_v1.session_id": "ToolContext.sessionId",
+  "run_context_v1.struct_size": "RuntimeOptions.hostTools",
+  "run_input_part_v1.data": "Session.run",
+  "run_input_part_v1.kind_code": "Session.run",
+  "run_input_part_v1.media_type": "Session.run",
+  "run_input_part_v1.reserved": "Session.run",
+  "run_input_part_v1.struct_size": "Session.run",
+  "run_input_part_v1.text": "Session.run",
+  "run_result_v1.checkpoint_outcome_code": "RunResult.checkpointOutcome",
+  "run_result_v1.durable_usage_bytes": "RunResult.durableUsageBytes",
+  "run_result_v1.input_accepted_count": "RunResult.inputAccepted",
+  "run_result_v1.input_adopted_count": "RunResult.inputAdopted",
+  "run_result_v1.required_checkpoint_bytes": "RunResult.requiredCheckpointBytes",
+  "run_result_v1.reserved": "Session.run",
+  "run_result_v1.result_flags": "RunResult.compactionRecommended",
+  "run_result_v1.stop_reason_code": "RunResult.stopReason",
+  "run_result_v1.struct_size": "Session.run",
+  "run_result_v1.tool_calls": "RunResult.toolCalls",
+  "run_result_v1.turns": "RunResult.turns",
+  "runtime_plugin_config_v1.host_stream_tool_count": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "runtime_plugin_config_v1.host_stream_tools": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "runtime_plugin_config_v1.process_plugin_count": "RuntimeOptions.processPlugins",
+  "runtime_plugin_config_v1.process_plugins": "RuntimeOptions.processPlugins",
+  "runtime_plugin_config_v1.reserved": "RuntimeOptions.processPlugins",
+  "runtime_plugin_config_v1.reserved0": "RuntimeOptions.processPlugins",
+  "runtime_plugin_config_v1.struct_size": "RuntimeOptions.processPlugins",
+  "session.abort.arg2": "Session.abort",
+  "session.abort.arg3": "Session.abort",
+  "session.run_input.arg2": "RunOptions.runId",
+  "session.submit_input.arg2": "Session.submit",
+  "session_callbacks_v1.ctx": "SessionOptions.onEvent",
+  "session_callbacks_v1.on_event": "SessionOptions.onEvent",
+  "session_callbacks_v1.on_ui_request": "SessionOptions.onUiRequest",
+  "session_callbacks_v1.release_response": "SessionOptions.onUiRequest",
+  "session_callbacks_v1.reserved": "SessionOptions.onEvent",
+  "session_callbacks_v1.reserved0": "SessionOptions.onEvent",
+  "session_callbacks_v1.struct_size": "SessionOptions.onEvent",
+  "session_control.abort_compact.arg2": "Session.abortCompact",
+  "session_control.compact.arg2": {
+    "deferred": "Session.compact allocates its compaction ID. Choosing an ID requires an additional API."
+  },
+  "session_control.rewind_to_user_message.arg2": "Session.rewindToUserMessage",
+  "session_control.update_permission_mode.arg2": "Session.setPermissionMode",
+  "session_restore_config_v1.host": "Runtime.restoreSession",
+  "session_restore_config_v1.limits": {
+    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
+  },
+  "session_restore_config_v1.reserved": "Runtime.restoreSession",
+  "session_restore_config_v1.reserved0": "Runtime.restoreSession",
+  "session_restore_config_v1.source": "Runtime.restoreSession",
+  "session_restore_config_v1.struct_size": "Runtime.restoreSession",
+  "skill_catalog_query_v1.additional_source_count": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_catalog_query_v1.additional_sources": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_catalog_query_v1.default_user_source_priority": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_catalog_query_v1.default_workspace_source_priority": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_catalog_query_v1.reserved0": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_catalog_query_v1.struct_size": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_catalog_query_v1.workspace_epoch": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_catalog_query_v1.workspace_home": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_catalog_query_v1.workspace_root": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_policy_v1.granted_skill_id_count": "Session.bindPolicy",
+  "skill_policy_v1.granted_skill_ids": "Session.bindPolicy",
+  "skill_policy_v1.reserved": "Session.bindPolicy",
+  "skill_policy_v1.reserved0": "Session.bindPolicy",
+  "skill_policy_v1.struct_size": "Session.bindPolicy",
+  "skill_source_v1.priority": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_source_v1.reserved": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_source_v1.reserved0": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_source_v1.root": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_source_v1.scope_code": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_source_v1.source_instance_id": "Runtime.resolveWorkspaceSkillCatalog",
+  "skill_source_v1.struct_size": "Runtime.resolveWorkspaceSkillCatalog",
+  "submitted_input_v1.input_id": {
+    "deferred": "Session.submit allocates the input ID and returns its acceptance sequence. Choosing an input ID requires an additional API."
+  },
+  "submitted_input_v1.reserved": "Session.submit",
+  "submitted_input_v1.reserved0": "Session.submit",
+  "submitted_input_v1.struct_size": "Session.submit",
+  "submitted_input_v1.text": "Session.submit",
+  "team_config_v1.lead_session_id": "SessionOptions.team",
+  "team_config_v1.member_lease": "SessionOptions.team",
+  "team_config_v1.member_name": "SessionOptions.team",
+  "team_config_v1.reserved": "SessionOptions.team",
+  "team_config_v1.role_code": "SessionOptions.team",
+  "team_config_v1.struct_size": "SessionOptions.team",
+  "team_config_v1.team_name": "SessionOptions.team"
 }

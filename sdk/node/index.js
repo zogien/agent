@@ -36,8 +36,11 @@ const API_KEY_ENV = {
 };
 const HOST_OK = 0;
 const HOST_FAILED = 1;
+const HOST_REJECTED = 2;
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
+const UI_CANCELLED = 3;
+const CHECKPOINT_OUTCOMES = ['none', 'budget_required', 'budget_exhausted', 'resource_limit'];
 
 let native = null;
 let loadedLibrary = null;
@@ -223,6 +226,16 @@ function tool({ name, description, inputSchema, handler }) {
   };
 }
 
+class ToolError extends Error {
+  constructor(text, status = HOST_FAILED) {
+    super(text);
+    if (status !== HOST_FAILED && status !== HOST_REJECTED) {
+      throw new TypeError('ToolError status must be HOST_FAILED or HOST_REJECTED');
+    }
+    Object.defineProperty(this, 'status', { value: status });
+  }
+}
+
 class UiRequest {
   constructor(kind, data) {
     this.kind = kind;
@@ -314,7 +327,7 @@ class Runtime {
   #catalogs = new Map();
 
   constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false,
-    enableTeams = false, mcpServers = [], mcpCatalogLimits } = {}) {
+    enableTeams = false, mcpServers = [], mcpCatalogLimits, processPlugins = [] } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
@@ -336,9 +349,16 @@ class Runtime {
     if (typeof enableTeams !== 'boolean') throw new TypeError('enableTeams must be a boolean');
     const limits = mcpCatalogLimits == null ? null : Object.fromEntries(
       ['maxServers', 'maxNamespaceBytes', 'maxIssues'].map(key => [key, integer64(mcpCatalogLimits[key], false)]));
+    if (!Array.isArray(processPlugins) || processPlugins.length > 64)
+      throw new RangeError('processPlugins allows up to 64 sources');
+    const plugins = Array.from(processPlugins, ({ root, layer }) => {
+      const code = ['builtin', 'personal', 'project', 'session', 'managed'].indexOf(layer) + 1;
+      if (!code || typeof root !== 'string' || !root.length) throw new TypeError('invalid process plugin root or layer');
+      return { root: Buffer.from(path.resolve(root)), layer: code };
+    });
     this._mcpJobs = 0;
     this._handle = this._native.runtimeCreate(this.tools, specs, preview,
-      { enableTeams, servers: mcp.servers(mcpServers, this._native), limits });
+      { enableTeams, plugins, servers: mcp.servers(mcpServers, this._native), limits });
   }
 
   async applyMcpConfiguration({ desiredRevision, servers }) {
@@ -546,7 +566,12 @@ class Session {
       Promise.resolve()
         .then(() => hostTool.handler(JSON.parse(b || '{}'), { sessionId, runId, callId: a, signal: controller.signal }))
         .then(value => typeof value === 'string' ? value : toJson(value, hostTool.name + ' result'))
-        .then(text => finish(HOST_OK, text), error => finish(HOST_FAILED, errorText(error)));
+        .then(text => finish(HOST_OK, text), error => {
+          try {
+            if (error instanceof ToolError) return finish(error.status, error.message);
+          } catch {}
+          finish(HOST_FAILED, errorText(error));
+        });
     }
   }
 
@@ -588,15 +613,15 @@ class Session {
     }
     Promise.resolve()
       .then(() => this._onUiRequest(request))
-      .then((answer) => (answer == null ? null : encodeAnswer(answer)))
-      .then(
-        (text) => (text == null ? finish(UI_UNAVAILABLE, '') : finish(UI_ANSWERED, text)),
-        (error) => {
-          if (this._active === active && !active.cancel && !active.error) active.error = error;
-          finish(UI_UNAVAILABLE, '');
-        },
-      )
-      .catch(() => finish(UI_UNAVAILABLE, ''));
+      .then(answer => {
+        if (answer === UI_CANCELLED) return finish(UI_CANCELLED, '');
+        if (answer == null) return finish(UI_UNAVAILABLE, '');
+        finish(UI_ANSWERED, encodeAnswer(answer));
+      })
+      .catch(error => {
+        if (this._active === active && !active.cancel && !active.error) active.error = error;
+        finish(UI_UNAVAILABLE, '');
+      });
   }
 
   _done(outcome) {
@@ -619,6 +644,10 @@ class Session {
       stopReason: STOP_REASONS[outcome.stopReasonCode] || String(outcome.stopReasonCode),
       turns: outcome.turns,
       toolCalls: outcome.toolCalls,
+      checkpointOutcome: CHECKPOINT_OUTCOMES[outcome.checkpointOutcomeCode],
+      compactionRecommended: outcome.compactionRecommended,
+      durableUsageBytes: outcome.durableUsageBytes,
+      requiredCheckpointBytes: outcome.requiredCheckpointBytes,
       usage: active.state.usage,
       segments: active.state.segments,
       inputAccepted: outcome.inputAccepted,
@@ -636,7 +665,7 @@ class Session {
    * `thinking_discarded` event and is announced by `retry_notice`.
    * @returns {Promise<{runId: bigint, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
-  run(prompt, { maxTurns, streamRetryBudget = 0, onEvent, contextBlocks = [], timeContext = 'system', utcOffsetMinutes = 0 } = {}) {
+  run(prompt, { runId: requestedId, maxTurns, streamRetryBudget = 0, onEvent, contextBlocks = [], timeContext = 'system', utcOffsetMinutes = 0 } = {}) {
     if (!this._handle) return Promise.reject(new Error('session is closed'));
     if (this._exporting) return Promise.reject(new Error('checkpoint export in progress'));
     if (this._compact) return Promise.reject(new Error('compaction in progress'));
@@ -652,7 +681,9 @@ class Session {
     return new Promise((resolve, reject) => {
       const timeCode = ['system', 'utc_offset', 'off'].indexOf(timeContext);
       if (timeCode < 0) throw new TypeError('invalid timeContext');
-      const runId = this._nextRunId++;
+      const runId = integer64(requestedId === undefined ? this._nextRunId : requestedId, false);
+      if (runId < this._nextRunId) throw new RangeError('runId must be positive and strictly increasing');
+      this._nextRunId = runId + 1n;
       this._active = { runId, state: new RunState(), onEvent, resolve, reject, error: null, calls: new Map() };
       try {
         this._native.sessionRun(this._handle, runId, copyInput(prompt), {
@@ -880,8 +911,12 @@ module.exports = {
   AgentCoreError,
   BUILTIN_TOOLS,
   DEFAULT_TOOLS,
+  HOST_FAILED,
+  HOST_REJECTED,
+  UI_CANCELLED,
   Runtime,
   Session,
+  ToolError,
   UiRequest,
   candidateLibraryPaths,
   tool,

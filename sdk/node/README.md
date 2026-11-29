@@ -109,6 +109,22 @@ model as an ordinary tool error, and the run goes on. So is a result
 `onUiRequest` answer that cannot be encoded is not answered: the run's promise
 rejects with that error.
 
+Import `ToolError`, `HOST_FAILED`, `HOST_REJECTED` and `UI_CANCELLED` alongside
+`Runtime`. Use `throw new ToolError(text)` to report `HOST_FAILED` or
+`throw new ToolError(text, HOST_REJECTED)` to report a rejection.
+These are the two accepted tool statuses. Both pass the supplied UTF-8 detail
+to AgentCore, which reports code `other` to the model. Ordinary errors retain
+their name prefix. Return `UI_CANCELLED` from `onUiRequest` when the user
+closes the prompt.
+A question ends with `InputAborted`. A permission prompt denies that call
+with a recoverable explanation, and the Run continues.
+
+On macOS and Linux, load a pinned process tool package with
+`new Runtime({ processPlugins: [{ root: './review', layer: 'project' }] })`.
+The SDK resolves the package root against the current directory. Choose
+`builtin`, `personal`, `project`, `session` or `managed` for the layer and
+select the registered tool name in the Session's `tools` list.
+
 ## Events and streaming
 
 ```js
@@ -177,6 +193,15 @@ Run. The offset is an integer from -840 to 840 minutes east of UTC. Only
 when called. Each Run accepts up to 32 blocks, a 64-byte label and 64 KiB of text
 per block, and 256 KiB total, measured in UTF-8.
 
+Pass `{ runId: 5n }` to `run` or `stream` to assign an ID. IDs are positive
+unsigned 64-bit integers and increase within the Session. The next automatic
+ID after 5 is 6. Both the tool context and the result expose the assigned ID.
+
+Each result carries `checkpointOutcome` (`none`, `budget_required`,
+`budget_exhausted` or `resource_limit`), `durableUsageBytes`,
+`requiredCheckpointBytes` and `compactionRecommended`. The recommendation
+becomes true when durable usage reaches the Session's soft budget.
+
 A host tool receives `handler(args, { sessionId, runId, callId, signal })`.
 Forward the signal to cancellable work. `await stream.abort()` targets that
 stream's Run. `await session.abort()` targets the current Run. The returned
@@ -197,6 +222,10 @@ const restored = await otherRuntime.restoreSession(snapshotDirectory, {
 });
 const next = await restored.run('Continue');
 ```
+
+Export also returns `generation`, `totalBytes`, `chunkCount` and `digest`.
+The lowercase hexadecimal digest is SHA-256 of the checkpoint payload up to
+its final 32 bytes, which store the digest itself.
 
 Export an idle Session to a new directory with an existing parent. The v1
 directory contains `manifest.json`, `checkpoint.bin` and `blobs/<sha256>.blob`.

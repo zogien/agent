@@ -123,4 +123,4 @@ async function startMockProvider(script) {
   };
 }
 
-module.exports = { startMockProvider };
+module.exports = { lastToolResult, startMockProvider };

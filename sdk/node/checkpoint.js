@@ -128,8 +128,9 @@ async function exportSnapshot(session, target) {
     try {
       const binary = path.join(stage, 'checkpoint.bin');
       const file = await fsp.open(binary, 'wx', 0o600);
+      let report;
       try {
-        session._native.sessionExport(session._handle, (buffer, length) => fs.writeSync(file.fd, buffer, 0, length));
+        report = session._native.sessionExport(session._handle, (buffer, length) => fs.writeSync(file.fd, buffer, 0, length));
       } finally { await file.close(); }
       const checkpoint = await transfer(binary, null, MAX_CHECKPOINT);
       const blobs = [];
@@ -151,7 +152,7 @@ async function exportSnapshot(session, target) {
         .filter(hash => !present.has(hash)).sort().map(hash => 'sha256:' + hash);
       await fsp.writeFile(path.join(stage, 'manifest.json'), JSON.stringify({ version: 1, sessionId: id, checkpoint, blobs }), { flag: 'wx', mode: 0o600 });
       await fsp.rename(stage, dest);
-      return { missingArtifacts };
+      return { ...report, digest: report.digest.toString('hex'), missingArtifacts };
     } finally { await fsp.rm(stage, { recursive: true, force: true }); }
   });
 }

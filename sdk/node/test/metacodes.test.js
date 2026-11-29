@@ -14,7 +14,7 @@ const { once } = require('node:events');
 const { createHash } = require('node:crypto');
 
 const metacodes = require('..');
-const { startMockProvider } = require('./mock_provider');
+const { lastToolResult, startMockProvider } = require('./mock_provider');
 
 const addon = path.join(__dirname, '..', 'prebuilds', `${process.platform}-${process.arch}`, 'metacodes.node');
 const available = fs.existsSync(addon) && metacodes.candidateLibraryPaths().some((candidate) => fs.existsSync(candidate));
@@ -461,7 +461,14 @@ test('checkpoint restores history, Run identity and readable tool artifacts in a
   const snapshot = path.join(workspace(t), 'snapshot');
   const exported = session.exportCheckpoint(snapshot);
   await assert.rejects(session.run('busy'), /export/);
-  assert.deepEqual(await exported, { missingArtifacts: [] });
+  const report = await exported;
+  const checkpointBytes = fs.readFileSync(path.join(snapshot, 'checkpoint.bin'));
+  assert.deepEqual(report.missingArtifacts, []);
+  assert.equal(report.generation, session.describe().checkpoint_generation);
+  assert.equal(report.totalBytes, BigInt(checkpointBytes.length));
+  assert.ok(report.chunkCount > 0n);
+  assert.equal(report.digest, createHash('sha256').update(checkpointBytes.subarray(0, -32)).digest('hex'));
+  assert.equal(report.digest, checkpointBytes.subarray(-32).toString('hex'));
   await assert.rejects(session.exportCheckpoint(snapshot), /already exists/);
   runtime.close();
   const fresh = new metacodes.Runtime(config);
@@ -489,7 +496,7 @@ test('checkpoint export reports an artifact the session references but no longer
   const id = session.describe().session_id;
   fs.rmSync(path.join(root, '.metacodes', 'agentcore', 'sessions', id, 'tool-results', 'sha256', sha256 + '.blob'));
   const snapshot = path.join(workspace(t), 'snapshot');
-  assert.deepEqual(await session.exportCheckpoint(snapshot), { missingArtifacts: ['sha256:' + sha256] });
+  assert.deepEqual((await session.exportCheckpoint(snapshot)).missingArtifacts, ['sha256:' + sha256]);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(snapshot, 'manifest.json'))).blobs, []);
 });
 
@@ -500,7 +507,7 @@ test('checkpoint export ignores artifact receipts quoted in conversation text', 
   const provider = await withProvider(t, [['text', example]]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   assert.equal((await session.run(example)).toolCalls, 0);
-  assert.deepEqual(await session.exportCheckpoint(path.join(workspace(t), 'snapshot')), { missingArtifacts: [] });
+  assert.deepEqual((await session.exportCheckpoint(path.join(workspace(t), 'snapshot'))).missingArtifacts, []);
 });
 
 test('a model failure reaches the result and a later success clears it', { skip }, async (t) => {
@@ -603,6 +610,92 @@ test('a throwing tool becomes a model-visible error', { skip }, async (t) => {
   const result = await session.run('try it');
   assert.match(result.text, /disk on fire/);
   assert.equal(result.stopReason, 'end_turn');
+});
+
+test('host-selected run IDs reach the tool and preserve the next automatic ID', { skip }, async t => {
+  const ids = [];
+  const record = metacodes.tool({ name: 'record', handler: (_, ctx) => { ids.push(ctx.runId); return 'ok'; } });
+  const provider = await withProvider(t, [['tool', 'record', {}], ['echo'], ['tool', 'record', {}], ['echo'], ['text', 'ok']]);
+  const { session } = open(t, { tools: [], hostTools: [record] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.stream('first', { runId: 5n }).result).runId, 5n);
+  assert.equal((await session.run('next')).runId, 6n);
+  assert.deepEqual(ids, [5n, 6n]);
+  await assert.rejects(session.run('stale', { runId: 3 }), /strictly increasing/);
+  assert.equal((await session.run('still usable')).runId, 7n);
+});
+
+function toolFailureCases() {
+  const text = 'line 1\n引号 " and NUL \0';
+  return [
+    [new Error('ordinary'), metacodes.HOST_FAILED, 'Error: ordinary'],
+    [new metacodes.ToolError(text), metacodes.HOST_FAILED, text],
+    [new metacodes.ToolError(text, metacodes.HOST_REJECTED), metacodes.HOST_REJECTED, text],
+  ];
+}
+
+test('ToolError accepts only the two host error statuses', () => {
+  assert.deepEqual([metacodes.HOST_FAILED, metacodes.HOST_REJECTED, metacodes.UI_CANCELLED], [1, 2, 3]);
+  assert.equal(new metacodes.ToolError('failure', metacodes.HOST_FAILED).status, metacodes.HOST_FAILED);
+  for (const status of [0, metacodes.UI_CANCELLED, null, true, '2', { rejected: true }]) {
+    assert.throws(() => new metacodes.ToolError('invalid', status), TypeError);
+  }
+});
+
+test('tool dispatch passes status and UTF-8 detail to the native addon', async () => {
+  for (const [error, status, text] of toolFailureCases()) {
+    const session = Object.create(metacodes.Session.prototype);
+    session.runtime = { hostTools: [{ handler() { throw error; } }] };
+    session._active = { runId: 1n, calls: new Map() };
+    session._handle = 1;
+    const result = await new Promise(resolve => {
+      session._native = { completeCall(_handle, _id, code, detail) { resolve([code, Buffer.from(detail)]); } };
+      session._dispatch('tool', 1n, '{}', 0, 1n, 'session');
+    });
+    assert.deepEqual(result, [status, Buffer.from(text)]);
+  }
+});
+
+test('host tool results preserve model-visible code and detail', { skip }, async t => {
+  const cases = toolFailureCases();
+  const errors = cases.map(([error]) => error);
+  const broken = metacodes.tool({ name: 'broken', handler: () => { throw errors.shift(); } });
+  const provider = await withProvider(t, cases.flatMap(() => [['tool', 'broken', {}], ['echo']]));
+  const { session } = open(t, { tools: [], hostTools: [broken] }, provider, workspace(t), { permissionMode: 'full_access' });
+  for (const [error, , text] of cases) {
+    assert.equal((await session.run('go')).stopReason, 'end_turn');
+    const raw = lastToolResult(provider.requests.at(-1));
+    const result = JSON.parse(raw).error;
+    assert.equal(result.code, 'other');
+    assert.deepEqual(Buffer.from(result.detail), Buffer.from(text));
+    if (!(error instanceof metacodes.ToolError)) {
+      const baseline = '{"error":{"code":"other","category":"system_error","detail":"Error: ordinary","recoverable":true}}';
+      assert.deepEqual(Buffer.from(raw), Buffer.from(baseline));
+    }
+  }
+});
+
+test('process plugin source registers and executes its tool', { skip: process.platform === 'win32' || skip }, async t => {
+  const name = 'acme_dreview__Echo';
+  const root = path.relative(process.cwd(), path.join(__dirname, '../../fixtures/process-echo'));
+  const provider = await withProvider(t, [['tool', name, {}], ['echo']]);
+  const { session } = open(t, { tools: [], processPlugins: [{ root, layer: 'project' }] }, provider,
+    workspace(t), { tools: [name], permissionMode: 'full_access' });
+  assert.equal((await session.run('call it')).text, 'saw: process fixture reply');
+  assert.ok(provider.requests[0].tools.some(tool => tool.name === name));
+});
+
+test('run reports real checkpoint pressure and the soft-limit recommendation', { skip }, async t => {
+  const provider = await withProvider(t, [['text', 'X'.repeat(1000)], ['text', 'X'.repeat(1000)]]);
+  for (const [providerResultCapBytes, expected] of [[32, 'resource_limit'], [5000, 'none']]) {
+    const durableBudget = { hardBytes: 32768, softBytes: 256, inputCapBytes: 512, providerRequestCapBytes: 16384,
+      providerResultCapBytes, toolResultCapBytes: 512, mcpResultCapBytes: 512, auditReserveBytes: 512, terminalReserveBytes: 512 };
+    const { session } = open(t, { tools: [] }, provider, workspace(t), { durableBudget });
+    const result = await session.run('hi');
+    assert.equal(result.checkpointOutcome, expected);
+    assert.equal(result.requiredCheckpointBytes > 0n, expected === 'resource_limit');
+    assert.ok(result.durableUsageBytes >= 256n);
+    assert.equal(result.compactionRecommended, true);
+  }
 });
 
 test('the built-in Read tool reads the workspace', { skip }, async (t) => {
@@ -932,7 +1025,7 @@ test('a checkpoint lock left by an exited writer does not block a retry, but a l
   const parent = workspace(t);
   const crashed = path.join(parent, 'crashed');
   fs.writeFileSync(crashed + '.lock', '');
-  assert.deepEqual(await session.exportCheckpoint(crashed), { missingArtifacts: [] });
+  assert.deepEqual((await session.exportCheckpoint(crashed)).missingArtifacts, []);
   assert.equal(fs.existsSync(crashed + '.lock'), false);
 
   const held = path.join(parent, 'held');
@@ -949,7 +1042,7 @@ test('a checkpoint lock left by an exited writer does not block a retry, but a l
   assert.equal(fs.existsSync(held), false);
   holder.kill('SIGKILL');
   await once(holder, 'exit');
-  assert.deepEqual(await session.exportCheckpoint(held), { missingArtifacts: [] });
+  assert.deepEqual((await session.exportCheckpoint(held)).missingArtifacts, []);
 
   const id = session.describe().session_id;
   const home = workspace(t);
@@ -1176,6 +1269,27 @@ test('an ask_question answer reaches the model', { skip, timeout: TIMEOUT }, asy
   const result = await session.run('ask me');
   assert.deepEqual(kinds, ['ask_question']);
   assert.match(result.text, /Blue/);
+});
+
+test('UI cancellation sends a recoverable permission denial or an aborted question to the model', { skip }, async t => {
+  const question = { question: 'Which?', header: 'Colour', multiSelect: false,
+    options: [{ label: 'Red', description: 'warm' }, { label: 'Blue', description: 'cool' }] };
+  for (const [name, args] of [['Write', { file_path: 'cancel.txt', content: 'x' }],
+    ['AskUserQuestion', { questions: [question] }]]) {
+    const provider = await withProvider(t, [['tool', name, args], ['echo'], ['text', 'next']]);
+    const root = workspace(t);
+    const { session } = open(t, { tools: [name] }, provider, root, { onUiRequest: () => metacodes.UI_CANCELLED });
+    const result = await session.run('try');
+    assert.equal(result.stopReason, 'end_turn');
+    if (name === 'Write') {
+      const { error } = JSON.parse(result.text.slice('saw: '.length));
+      assert.equal(error.code, 'permission_denied');
+      assert.equal(error.detail, "'Write' did not run: an interrupt or a close cancelled its permission request before anyone answered. The user did not decline it; you may offer to ask again.");
+      assert.equal(error.recoverable, true);
+      assert.equal(fs.existsSync(path.join(root, 'cancel.txt')), false);
+    } else assert.match(result.text, /InputAborted/);
+    assert.equal((await session.run('continue')).text, 'next');
+  }
 });
 
 // -- providers -----------------------------------------------------------

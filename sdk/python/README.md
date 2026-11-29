@@ -102,6 +102,19 @@ runtime = metacodes.Runtime(tools=["Read"], host_tools=[lookup_order])
 An exception inside a tool is returned to the model as an ordinary tool error;
 the run goes on. Tools may be called from AgentCore worker threads, in parallel.
 
+Use `raise metacodes.ToolError(text)` to report `metacodes.HOST_FAILED` or
+`raise metacodes.ToolError(text, metacodes.HOST_REJECTED)` to report a rejection.
+These are the two accepted tool statuses. Both pass the supplied UTF-8 detail
+to AgentCore, which reports code `other` to the model. Ordinary exceptions
+keep their class-name prefix. Inside a handler,
+`metacodes.ToolContext.current()` exposes the native `run_id` and `session_id`.
+
+On macOS and Linux, load a pinned process tool package with
+`Runtime(process_plugins=[{"root": "./review", "layer": "project"}])`.
+The SDK resolves the root against the current directory. The layers are
+`builtin`, `personal`, `project`, `session` and `managed`. Select the
+registered tool name in the Session's `tools` list.
+
 ## Events and streaming
 
 ```python
@@ -123,6 +136,13 @@ own thread; Ctrl+C while `run()` waits aborts the run and waits for it to stop.
 idle or during a run, from any thread or from inside a tool or handler: every
 request sent afterwards (the run's next turn, a retry) carries it, and a
 request already sent keeps the old one. The provider, endpoint and model stay.
+
+Pass `run_id=5` to `run` or `stream` to assign a positive unsigned 64-bit ID.
+IDs must increase within each Session. The next automatic ID after 5 is 6.
+`RunResult` includes the assigned `run_id`, `checkpoint_outcome` (`none`,
+`budget_required`, `budget_exhausted` or `resource_limit`), `durable_usage_bytes`,
+`required_checkpoint_bytes` and `compaction_recommended`. The recommendation
+becomes true when durable usage reaches the Session's soft budget.
 
 To edit an earlier message and rerun from it, call
 `session.rewind_to_user_message(position)` while idle, then `run()` the edited
@@ -183,6 +203,10 @@ session = runtime.session("…", on_ui_request=approve, allow=["Read"], deny=["B
 `permission_mode` is `default`, `accept_edits`, `auto`, `dont_ask` or
 `full_access`; `shell` is `disabled`, `sandboxed` or `unrestricted`. `allow`,
 `ask` and `deny` take rules in the `Tool(specifier)` syntax.
+
+Return `metacodes.UI_CANCELLED` from `on_ui_request` when the user closes a prompt.
+A question ends with `InputAborted`. A permission prompt denies that call
+with a recoverable explanation, and the Run continues.
 
 ## Host-scheduled teams
 

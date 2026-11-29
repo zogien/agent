@@ -12,6 +12,19 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- Node and Python hosts can return `UI_CANCELLED` from a UI callback and
+  raise `ToolError` with `HOST_FAILED` (default) or `HOST_REJECTED` to supply
+  error detail. They can also assign Run IDs, load process plugins, and read
+  checkpoint pressure from Run results. Node snapshot exports include the generation,
+  byte and chunk counts, and the checkpoint digest.
+
+### Fixed
+
+- Closing a permission prompt through AgentCore denies the tool call with a
+  recoverable explanation and keeps the Run and Session usable.
+
 ## 0.16.0-fork.2 — 2026-11-29
 
 ### Fixed
