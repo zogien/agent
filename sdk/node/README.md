@@ -66,9 +66,14 @@ Creation and restore both accept these host options.
   Set `imageInput: false` to reject image input. You can also declare
   `{ model: 'custom', maxInputTokens: 1000000, maxTokens: 32000 }`.
   Each entry needs an image declaration or a nonzero token limit. Limits are
-  unsigned 32-bit integers. For a combined context length, subtract the
-  maximum output before setting `maxInputTokens`. Anthropic sends `maxTokens`
-  as `max_tokens`. OpenAI-compatible routes use it for the local output reserve.
+  unsigned 32-bit integers. Set `maxInputTokens` to the provider's full context
+  window (Anthropic's `max_input_tokens` in `/v1/models`). Set `maxTokens` to
+  the maximum output so the kernel reserves reply space within that window.
+  Omitting it uses the model or protocol default, which may reserve too little.
+  If only separate input and output limits are published, use the input limit
+  as the window. The reply reserve then gives a conservative input budget.
+  Anthropic sends `maxTokens` as `max_tokens`. OpenAI-compatible routes use it
+  for the local output reserve.
   `describe()` returns `max_input_tokens`, `max_tokens`, `per_result_bytes`
   and `per_turn_bytes`.
 - `runJournalMode` defaults to `'ephemeral'`. Choose `'durable_workspace'` to write

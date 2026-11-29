@@ -1194,10 +1194,15 @@ upstream layout.
 The profile's `max_input_tokens` and `max_tokens` each accept 0 through
 4,294,967,295. Zero leaves that field undeclared. Each declared limit
 takes precedence over the built-in model table and protocol fallback.
-`max_input_tokens` is the input window. If the gateway quotes a combined
-input and output limit, subtract its maximum output before declaring the
-window. Anthropic sends `max_tokens` in the request. OpenAI-compatible
-requests omit it and use the value locally for output reservation.
+Set `max_input_tokens` to the provider's published context window, as in
+Anthropic's `/v1/models` field of the same name. For a 128,000-token window
+with a maximum output of 32,000, declare 128,000 and 32,000 respectively.
+The kernel reserves reply space within the window using `max_tokens`. If
+omitted, the model or protocol default may reserve less than the route needs.
+If the provider publishes only separate input and output limits, declare
+the input limit as the window. Reserving reply space within that limit
+gives a conservative input budget. Anthropic sends `max_tokens` in the request.
+OpenAI-compatible requests omit it and use the value locally for output reservation.
 A lower input cap learned from a rejection on the same endpoint and model
 continues to bound the host declaration.
 

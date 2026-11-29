@@ -59,9 +59,13 @@ Both `run` and `stream` accept 1–64 ordered parts. Each image admits up to
 `model_capabilities=[{"model": "vision-model", "image_input": True}]`.
 A limits-only entry can specify `{"model": "custom", "max_input_tokens": 1000000,
 "max_tokens": 32000}`. Each entry needs an image declaration or a nonzero
-unsigned 32-bit token limit. Subtract maximum output from a combined context
-length before setting `max_input_tokens`. Anthropic sends `max_tokens` in its
-request. OpenAI-compatible routes use it for the local output reserve.
+unsigned 32-bit token limit. Set `max_input_tokens` to the provider's full
+context window, as in Anthropic's `/v1/models`. Set `max_tokens` to the maximum
+output so the kernel reserves reply space within the window. Omitting it uses
+the model or protocol default, which may reserve too little. If only separate
+input and output limits are published, use the input limit as the window.
+The reply reserve then gives a conservative input budget. Anthropic sends
+`max_tokens` in its request. OpenAI-compatible routes use it for the local output reserve.
 `describe()` returns `max_input_tokens`, `max_tokens`, `per_result_bytes` and
 `per_turn_bytes`.
 
