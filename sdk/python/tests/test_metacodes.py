@@ -101,6 +101,89 @@ class PythonSdkTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             metacodes.ToolError("invalid", rejected=True)
 
+    def test_stream_tool_artifact_can_be_read_by_model(self):
+        fixture_path = Path(__file__).resolve().parents[2] / "fixtures/host-tool-stream.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        retained = []
+        thread_errors = []
+
+        def spool(_, sink):
+            retained.append(sink)
+
+            def write_elsewhere():
+                try:
+                    sink.write(b"wrong thread")
+                except RuntimeError as error:
+                    thread_errors.append(str(error))
+
+            thread = threading.Thread(target=write_elsewhere)
+            thread.start()
+            thread.join()
+            chunk = b"x" * fixture["chunkBytes"]
+            sink.write(chunk)
+            sink.write(chunk)
+            sink.write(fixture["tail"])
+
+        tool = metacodes.stream_tool("spool", "Write in chunks", {"type": "object"}, "binary", spool)
+        read = dict(artifact_id="sha256:" + fixture["sha256"], offset=2 * fixture["chunkBytes"], limit=64)
+        with MockProvider([("tool", "spool", {}), ("tool", "ReadArtifact", read), ("echo",)]) as provider:
+            with metacodes.Runtime(tools=[], host_tools=[tool]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                self.assertEqual(session.run("read spool").stop_reason, "end_turn")
+            receipt = json.loads(last_tool_result(provider.requests[1]))
+            self.assertEqual(receipt["projection"], "artifact")
+            self.assertEqual(receipt["media_type"], "application/octet-stream")
+            self.assertEqual(receipt["sha256"], fixture["sha256"])
+            self.assertEqual(receipt["original_bytes"], fixture["originalBytes"])
+            self.assertEqual(json.loads(last_tool_result(provider.requests[2]))["data"], fixture["tail"])
+        self.assertEqual(thread_errors, ["host sink requires the handler thread"])
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            retained[0].write(b"late")
+
+    def test_stream_tool_aborted_write_and_next_run(self):
+        errors = []
+
+        def spool(_, sink):
+            sink.write("partial")
+            session.abort()
+            try:
+                sink.write("during abort")
+            except RuntimeError as error:
+                errors.append(str(error))
+                raise
+
+        tool = metacodes.stream_tool("spool", "Write in chunks", {"type": "object"}, "text", spool)
+        with MockProvider([("tool", "spool", {}), ("text", "again")]) as provider:
+            with metacodes.Runtime(tools=[], host_tools=[tool]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                self.assertEqual(session.run("write").stop_reason, "aborted")
+                self.assertEqual(errors, ["host sink aborted"])
+                self.assertEqual(session.run("continue").text, "again")
+
+    def test_stream_tool_rejected_status_and_detail(self):
+        text = "stream 雪\0\n"
+
+        def reject(_, sink):
+            raise metacodes.ToolError(text, metacodes.HOST_REJECTED)
+
+        tool = metacodes.stream_tool("reject", "Reject an export", {"type": "object"}, "json", reject)
+        with MockProvider([("tool", "reject", {}), ("echo",)]) as provider:
+            with metacodes.Runtime(tools=[], host_tools=[tool]) as runtime:
+                run = _native.RunContext(struct_size=ctypes.sizeof(_native.RunContext), run_id=1)
+                media = ctypes.c_uint32()
+                out = _native.OwnedBytes()
+                status = runtime._execute_fns[0](None, ctypes.byref(run), _native.BytesView(), None,
+                                                 ctypes.byref(media), ctypes.byref(out))
+                try:
+                    self.assertEqual(status, metacodes.HOST_REJECTED)
+                    self.assertEqual(media.value, 0)
+                    self.assertEqual(ctypes.string_at(out.ptr, out.len), text.encode())
+                finally:
+                    runtime._release_fn(None, ctypes.byref(out))
+                session = self.session(runtime, provider, permission_mode="full_access")
+                self.assertEqual(session.run("write").stop_reason, "end_turn")
+            self.assertEqual(json.loads(last_tool_result(provider.requests[1]))["error"]["detail"].encode(), text.encode())
+
     def test_tool_callback_passes_status_and_utf8_detail_to_core(self):
         @metacodes.tool()
         def broken(_):

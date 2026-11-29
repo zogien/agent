@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import json
 import os
 import queue
@@ -227,6 +228,45 @@ class Tool:
     )
 
 
+class StreamSink:
+    def __init__(self, native: Any):
+        self._native = native
+        self._thread = threading.get_ident()
+
+    def write(self, data: Union[str, bytes]) -> None:
+        if self._native is None:
+            raise RuntimeError("host sink closed")
+        if threading.get_ident() != self._thread:
+            raise RuntimeError("host sink requires the handler thread")
+        if not isinstance(data, (str, bytes)):
+            raise TypeError("data must be bytes or str")
+        arena = n.ViewArena()
+        sink = self._native.contents
+        status = sink.write(sink.ctx, arena.view(data))
+        if status:
+            reason = {1: "aborted", 2: "too large", 3: "failed", 4: "closed"}.get(status, str(status))
+            raise RuntimeError("host sink " + reason)
+
+
+@dataclass(frozen=True)
+class StreamTool:
+    name: str
+    description: str
+    input_schema: Dict[str, Any]
+    media_type: Literal["text", "json", "binary"]
+    handler: Callable[[Dict[str, Any], StreamSink], None]
+
+    def __post_init__(self) -> None:
+        if self.media_type not in ("text", "json", "binary"):
+            raise ValueError("media_type must be text, json or binary")
+
+
+def stream_tool(name: str, description: str, input_schema: Dict[str, Any],
+                media_type: Literal["text", "json", "binary"],
+                handler: Callable[[Dict[str, Any], StreamSink], None]) -> StreamTool:
+    return StreamTool(name, description, input_schema, media_type, handler)
+
+
 def tool(
     name: Optional[str] = None,
     description: Optional[str] = None,
@@ -390,7 +430,7 @@ class Runtime:
     def __init__(
         self,
         tools: Sequence[str] = DEFAULT_TOOLS,
-        host_tools: Sequence[Tool] = (),
+        host_tools: Sequence[Union[Tool, StreamTool]] = (),
         library: Optional[str] = None,
         preview: bool = False,
         enable_teams: bool = False,
@@ -413,20 +453,21 @@ class Runtime:
         self._results_lock = threading.Lock()
         self._release_fn = n.HostReleaseFn(self._release_result)
         tool_structs = []
+        stream_structs = []
         self._execute_fns = []
         for host_tool in self.host_tools:
-            execute = n.HostExecuteFn(self._make_execute(host_tool))
+            metadata = dict(name=self._arena.view(host_tool.name),
+                            description=self._arena.view(host_tool.description),
+                            input_schema_json=self._arena.view(json.dumps(host_tool.input_schema)))
+            if isinstance(host_tool, StreamTool):
+                execute = n.HostStreamExecuteFn(self._make_execute(host_tool))
+                stream_structs.append(n.HostStreamTool(struct_size=ctypes.sizeof(n.HostStreamTool),
+                                                       execute_stream=execute, release_detail=self._release_fn, **metadata))
+            else:
+                execute = n.HostExecuteFn(self._make_execute(host_tool))
+                tool_structs.append(n.HostTool(struct_size=ctypes.sizeof(n.HostTool),
+                                               execute=execute, release_result=self._release_fn, **metadata))
             self._execute_fns.append(execute)
-            tool_structs.append(
-                n.HostTool(
-                    struct_size=ctypes.sizeof(n.HostTool),
-                    name=self._arena.view(host_tool.name),
-                    description=self._arena.view(host_tool.description),
-                    input_schema_json=self._arena.view(json.dumps(host_tool.input_schema)),
-                    execute=execute,
-                    release_result=self._release_fn,
-                )
-            )
         builtin, builtin_count = self._arena.views(self.tools)
         config = n.RuntimeConfig(struct_size=ctypes.sizeof(n.RuntimeConfig))
         config.preview = int(preview)
@@ -455,8 +496,12 @@ class Runtime:
             source.layer_code = layers.index(spec["layer"]) + 1
         plugins = n.RuntimePluginConfig(struct_size=ctypes.sizeof(n.RuntimePluginConfig),
                                         process_plugins=sources, process_plugin_count=len(sources))
+        if stream_structs:
+            plugins.host_stream_tools = (n.HostStreamTool * len(stream_structs))(*stream_structs)
+            plugins.host_stream_tool_count = len(stream_structs)
         status = self._lib.api.runtime.contents.create(
-            ctypes.byref(config), ctypes.byref(plugins) if sources else None, ctypes.byref(handle), ctypes.byref(diagnostic)
+            ctypes.byref(config), ctypes.byref(plugins) if sources or stream_structs else None,
+            ctypes.byref(handle), ctypes.byref(diagnostic)
         )
         self._lib.check("runtime.create", status, diagnostic)
         self._handle = handle
@@ -480,31 +525,56 @@ class Runtime:
             with self._results_lock:
                 self._results.pop(address, None)
 
-    def _make_execute(self, host_tool: Tool) -> Callable[..., int]:
-        def execute(_ctx: Any, run: Any, arguments: n.BytesView, out: Any) -> int:
+    def _make_execute(self, host_tool: Union[Tool, StreamTool]) -> Callable[..., int]:
+        def invoke(run: Any, arguments: n.BytesView, out: Any, handler: Callable[[dict], bytes]) -> int:
             with _InCallback(run.contents.session if run else None):
                 context = ToolContext(n.view_bytes(run.contents.session_id).decode(), run.contents.run_id)
                 token = _tool_context.set(context)
                 try:
-                    return run_tool(arguments, out)
+                    parsed = json.loads(n.view_bytes(arguments) or b"{}")
+                    self._publish(out.contents, handler(parsed))
+                    return n.HOST_OK
+                except ToolError as error:
+                    self._publish(out.contents, str(error).encode("utf-8"))
+                    return error.status
+                except Exception as error:
+                    message = "%s: %s" % (type(error).__name__, error)
+                    self._publish(out.contents, message.encode("utf-8"))
+                    return n.HOST_FAILED
                 finally:
                     _tool_context.reset(token)
 
-        def run_tool(arguments: n.BytesView, out: Any) -> int:
-            try:
-                raw = n.view_bytes(arguments)
-                parsed = json.loads(raw.decode("utf-8")) if raw else {}
-                value = host_tool.handler(parsed)
-                text = value if isinstance(value, str) else json.dumps(value)
-                self._publish(out.contents, text.encode("utf-8"))
-                return n.HOST_OK
-            except ToolError as error:
-                self._publish(out.contents, str(error).encode("utf-8"))
-                return error.status
-            except Exception as error:  # the model sees the message as a tool error
-                message = "%s: %s" % (type(error).__name__, error)
-                self._publish(out.contents, message.encode("utf-8"))
-                return n.HOST_FAILED
+        if isinstance(host_tool, StreamTool):
+            code = ("text", "json", "binary").index(host_tool.media_type) + 1
+            stream_handler = host_tool.handler
+
+            def execute_stream(_ctx: Any, run: Any, arguments: n.BytesView, native: Any, media: Any, out: Any) -> int:
+                sink = StreamSink(native)
+
+                def write_stream(parsed: dict) -> bytes:
+                    result = stream_handler(parsed, sink)
+                    if inspect.isawaitable(result) or inspect.isasyncgen(result):
+                        if inspect.iscoroutine(result):
+                            result.close()
+                        raise TypeError("stream tool handler must be synchronous")
+                    return b""
+
+                try:
+                    status = invoke(run, arguments, out, write_stream)
+                    media[0] = code if status == n.HOST_OK else 0
+                    return status
+                finally:
+                    sink._native = None
+
+            return execute_stream
+
+        def buffered_result(parsed: dict) -> bytes:
+            value = host_tool.handler(parsed)
+            text = value if isinstance(value, str) else json.dumps(value)
+            return text.encode("utf-8")
+
+        def execute(_ctx: Any, run: Any, arguments: n.BytesView, out: Any) -> int:
+            return invoke(run, arguments, out, buffered_result)
 
         return execute
 
