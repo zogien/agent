@@ -166,30 +166,14 @@
   },
   "HOST_OK": "Runtime.__init__.host_tools",
   "HOST_REJECTED": "HOST_REJECTED",
-  "HOST_SINK_ABORTED": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "HOST_SINK_CLOSED": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "HOST_SINK_FAILED": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "HOST_SINK_OK": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "HOST_SINK_TOO_LARGE": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "HOST_STREAM_MEDIA_BINARY": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "HOST_STREAM_MEDIA_JSON": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "HOST_STREAM_MEDIA_TEXT_UTF8": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
+  "HOST_SINK_ABORTED": "StreamSink.write",
+  "HOST_SINK_CLOSED": "StreamSink.write",
+  "HOST_SINK_FAILED": "StreamSink.write",
+  "HOST_SINK_OK": "StreamSink.write",
+  "HOST_SINK_TOO_LARGE": "StreamSink.write",
+  "HOST_STREAM_MEDIA_BINARY": "stream_tool",
+  "HOST_STREAM_MEDIA_JSON": "stream_tool",
+  "HOST_STREAM_MEDIA_TEXT_UTF8": "stream_tool",
   "MCP_EXCHANGE_AUTH_ERROR": {
     "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
   },
@@ -395,51 +379,21 @@
   "goal_update_v1.reserved0": "Session.update_goal",
   "goal_update_v1.struct_size": "Session.update_goal",
   "goal_update_v1.token_budget": "Session.update_goal",
-  "host_result_sink_v1.ctx": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_result_sink_v1.max_bytes": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_result_sink_v1.reserved": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_result_sink_v1.reserved0": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_result_sink_v1.struct_size": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_result_sink_v1.write": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.ctx": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.description": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.execute_stream": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.input_schema_json": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.name": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.release_detail": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.reserved": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.reserved0": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "host_stream_tool_v1.struct_size": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
+  "host_result_sink_v1.ctx": "StreamSink.write",
+  "host_result_sink_v1.max_bytes": "StreamSink.write",
+  "host_result_sink_v1.reserved": "StreamSink.write",
+  "host_result_sink_v1.reserved0": "StreamSink.write",
+  "host_result_sink_v1.struct_size": "StreamSink.write",
+  "host_result_sink_v1.write": "StreamSink.write",
+  "host_stream_tool_v1.ctx": "stream_tool",
+  "host_stream_tool_v1.description": "stream_tool",
+  "host_stream_tool_v1.execute_stream": "stream_tool",
+  "host_stream_tool_v1.input_schema_json": "stream_tool",
+  "host_stream_tool_v1.name": "stream_tool",
+  "host_stream_tool_v1.release_detail": "stream_tool",
+  "host_stream_tool_v1.reserved": "stream_tool",
+  "host_stream_tool_v1.reserved0": "stream_tool",
+  "host_stream_tool_v1.struct_size": "stream_tool",
   "host_tool_v1.ctx": "Runtime.__init__.host_tools",
   "host_tool_v1.description": "Runtime.__init__.host_tools",
   "host_tool_v1.execute": "Runtime.__init__.host_tools",
@@ -728,12 +682,8 @@
   "run_result_v1.struct_size": "Session.run",
   "run_result_v1.tool_calls": "RunResult.tool_calls",
   "run_result_v1.turns": "RunResult.turns",
-  "runtime_plugin_config_v1.host_stream_tool_count": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
-  "runtime_plugin_config_v1.host_stream_tools": {
-    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
-  },
+  "runtime_plugin_config_v1.host_stream_tool_count": "stream_tool",
+  "runtime_plugin_config_v1.host_stream_tools": "stream_tool",
   "runtime_plugin_config_v1.process_plugin_count": "Runtime.__init__.process_plugins",
   "runtime_plugin_config_v1.process_plugins": "Runtime.__init__.process_plugins",
   "runtime_plugin_config_v1.reserved": "Runtime.__init__.process_plugins",

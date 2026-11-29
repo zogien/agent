@@ -21,10 +21,13 @@ from ._client import (
     Runtime,
     Session,
     SessionDescription,
+    StreamSink,
+    StreamTool,
     Tool,
     ToolContext,
     ToolError,
     UiRequest,
+    stream_tool,
     tool,
 )
 from ._native import (
@@ -54,11 +57,14 @@ __all__ = [
     "Runtime",
     "Session",
     "SessionDescription",
+    "StreamSink",
+    "StreamTool",
     "Tool",
     "ToolContext",
     "ToolError",
     "UiRequest",
     "candidate_library_paths",
+    "stream_tool",
     "tool",
     "__version__",
 ]

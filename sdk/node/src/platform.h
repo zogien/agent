@@ -91,7 +91,17 @@ typedef pthread_cond_t cond_t;
 #define mutex_lock(m) pthread_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
 #define mutex_destroy(m) pthread_mutex_destroy(m)
+#ifdef __APPLE__
 #define cond_init(c) pthread_cond_init(c,NULL)
+#else
+static void cond_init(cond_t *c) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &attr);
+    pthread_condattr_destroy(&attr);
+}
+#endif
 #define cond_wait(c,m) pthread_cond_wait(c,m)
 static uint64_t monotonic_ms(void) {
     struct timespec now;
@@ -99,12 +109,18 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 static void cond_wait_ms(cond_t *c, mutex_t *m, unsigned ms) {
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_nsec += (long)ms * 1000000;
+    struct timespec until = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000};
+#ifdef __APPLE__
+    pthread_cond_timedwait_relative_np(c, m, &until);
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    until.tv_sec += now.tv_sec;
+    until.tv_nsec += now.tv_nsec;
     until.tv_sec += until.tv_nsec / 1000000000;
     until.tv_nsec %= 1000000000;
     pthread_cond_timedwait(c, m, &until);
+#endif
 }
 #define cond_wake(c) pthread_cond_signal(c)
 #define cond_destroy(c) pthread_cond_destroy(c)

@@ -633,6 +633,138 @@ function toolFailureCases() {
   ];
 }
 
+test('tool deadlines include time queued behind synchronous JavaScript', { skip }, async t => {
+  for (const [timeoutMs, stream] of [[undefined, false], [20, false], [60, false], [40, true]]) {
+    let blocked = false;
+    let aborted;
+    const spec = { name: 'ticket', timeoutMs, handler: (_args, { signal }) => {
+      aborted = signal.aborted;
+      return 'handler value';
+    } };
+    const ticket = stream ? metacodes.streamTool({ ...spec, mediaType: 'text_utf8' }) : metacodes.tool(spec);
+    const provider = await withProvider(t, [['tool', 'ticket', {}], ['echo']]);
+    const { session } = open(t, { tools: [], hostTools: [ticket] }, provider, workspace(t), { permissionMode: 'full_access' });
+    const result = await session.run('call ticket', { onEvent(event) {
+      if (event.tool_start?.name === 'ticket') {
+        blocked = true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+      }
+    } });
+    assert.equal(blocked, true);
+    assert.equal(result.stopReason, 'end_turn');
+    assert.equal(aborted, timeoutMs !== undefined);
+    const raw = lastToolResult(provider.requests[1]);
+    if (timeoutMs === undefined) assert.equal(raw, 'handler value');
+    else {
+      assert.deepEqual(Buffer.from(JSON.parse(raw).error.detail), Buffer.from('ticket timed out'));
+      assert.doesNotMatch(JSON.stringify(provider.requests[1].messages), /handler value/);
+    }
+  }
+});
+
+test('a running stream handler observes deadline cancellation and loses its sink', { skip, timeout: 10000 }, async t => {
+  let signalObserved;
+  const observed = new Promise(resolve => { signalObserved = resolve; });
+  const slow = metacodes.streamTool({ name: 'slow', mediaType: 'text_utf8', timeoutMs: 1000,
+    async handler(_, { signal }, sink) {
+      await sink.write('partial');
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      signalObserved(sink.write('late').then(() => 'wrote', e => e.message));
+    },
+  });
+  const provider = await withProvider(t, [['tool', 'slow', {}], ['echo']]);
+  const { session } = open(t, { tools: [], hostTools: [slow] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('go')).stopReason, 'end_turn');
+  assert.equal(JSON.parse(lastToolResult(provider.requests[1])).error.detail, 'slow timed out');
+  assert.match(await observed, /aborted/);
+});
+
+test('stream tool accepts text_utf8 for UTF-8 receipts and rejects text', { skip }, async t => {
+  const spec = { name: 'spool', handler: (_, context, sink) => sink.write('雪'.repeat(64 * 1024)) };
+  assert.throws(() => metacodes.streamTool({ ...spec, mediaType: 'text' }), TypeError);
+  const spool = metacodes.streamTool({ ...spec, mediaType: 'text_utf8' });
+  const provider = await withProvider(t, [['tool', 'spool', {}], ['echo']]);
+  const { session } = open(t, { tools: [], hostTools: [spool] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('write')).stopReason, 'end_turn');
+  assert.equal(JSON.parse(lastToolResult(provider.requests[1])).media_type, 'text/plain; charset=utf-8');
+});
+
+test('short stream output is stored and readable by SHA-256', { skip }, async t => {
+  const expected = Buffer.from('雪だより第二块 🙂');
+  const digest = createHash('sha256').update(expected).digest('hex');
+  const artifactId = 'sha256:' + digest;
+  const spool = metacodes.streamTool({ name: 'spool', mediaType: 'text_utf8', async handler(_, context, sink) {
+    await sink.write('雪だより');
+    await sink.write('第二块 🙂');
+  } });
+  const provider = await withProvider(t, [['tool', 'spool', {}],
+    ['tool', 'ReadArtifact', { artifact_id: artifactId }], ['echo']]);
+  const root = workspace(t);
+  const { session } = open(t, { tools: [], hostTools: [spool] }, provider, root, { permissionMode: 'full_access' });
+  assert.equal((await session.run('write and read spool')).stopReason, 'end_turn');
+  const sessionRoot = path.join(root, '.metacodes', 'agentcore', 'sessions', session.describe().session_id);
+  assert.deepEqual(fs.readFileSync(path.join(sessionRoot, 'tool-results', 'sha256', digest + '.blob')), expected);
+  const read = JSON.parse(lastToolResult(provider.requests[2]));
+  assert.equal(read.artifact_id, artifactId);
+  assert.deepEqual(Buffer.from(read.data), expected);
+});
+
+test('stream tool publishes a multi-chunk artifact readable by the model', { skip }, async t => {
+  const fixture = require('../../fixtures/host-tool-stream.json');
+  let retained;
+  const spool = metacodes.streamTool({ name: 'spool', mediaType: 'binary', async handler(_, context, sink) {
+    retained = sink;
+    const chunk = Buffer.alloc(fixture.chunkBytes, 'x');
+    await sink.write(chunk);
+    await sink.write(chunk);
+    await sink.write(fixture.tail);
+  } });
+  const provider = await withProvider(t, [['tool', 'spool', {}],
+    ['tool', 'ReadArtifact', { artifact_id: 'sha256:' + fixture.sha256, offset: fixture.chunkBytes * 2, limit: 64 }], ['echo']]);
+  const { session } = open(t, { tools: [], hostTools: [spool] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('read spool')).stopReason, 'end_turn');
+  const receipt = JSON.parse(lastToolResult(provider.requests[1]));
+  assert.equal(receipt.projection, 'artifact');
+  assert.equal(receipt.sha256, fixture.sha256);
+  assert.equal(receipt.original_bytes, fixture.originalBytes);
+  assert.equal(receipt.media_type, 'application/octet-stream');
+  assert.equal(JSON.parse(lastToolResult(provider.requests[2])).data, fixture.tail);
+  await assert.rejects(retained.write('late'), /closed/);
+});
+
+test('aborting a stream rejects writes and leaves the session usable', { skip }, async t => {
+  let writeResult;
+  const spool = metacodes.streamTool({ name: 'spool', mediaType: 'text_utf8', async handler(_, context, sink) {
+    await sink.write('partial');
+    session.abort();
+    writeResult = sink.write('during abort').then(() => 'wrote', e => e.message);
+  } });
+  const provider = await withProvider(t, [['tool', 'spool', {}], ['text', 'again']]);
+  const { session } = open(t, { tools: [], hostTools: [spool] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('write')).stopReason, 'aborted');
+  assert.match(await writeResult, /aborted/);
+  assert.equal((await session.run('continue')).text, 'again');
+});
+
+test('stream rejection forwards HOST_REJECTED and preserves UTF-8 detail', { skip }, async t => {
+  const text = 'stream 雪\0\n';
+  const spool = metacodes.streamTool({ name: 'spool', mediaType: 'json', async handler(_, context, sink) {
+    await sink.write('{}');
+    throw new metacodes.ToolError(text, metacodes.HOST_REJECTED);
+  } });
+  const provider = await withProvider(t, [['tool', 'spool', {}], ['echo']]);
+  const { session } = open(t, { tools: [], hostTools: [spool] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const native = session._native;
+  let status;
+  session._native = Object.create(native, { completeCall: { value(handle, id, code, detail) {
+    status = code;
+    return native.completeCall(handle, id, code, detail);
+  } } });
+  assert.equal((await session.run('write')).stopReason, 'end_turn');
+  assert.equal(status, metacodes.HOST_REJECTED);
+  assert.deepEqual(Buffer.from(JSON.parse(lastToolResult(provider.requests[1])).error.detail), Buffer.from(text));
+});
+
 test('ToolError accepts only the two host error statuses', () => {
   assert.deepEqual([metacodes.HOST_FAILED, metacodes.HOST_REJECTED, metacodes.UI_CANCELLED], [1, 2, 3]);
   assert.equal(new metacodes.ToolError('failure', metacodes.HOST_FAILED).status, metacodes.HOST_FAILED);

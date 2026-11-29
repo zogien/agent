@@ -155,6 +155,37 @@ class HostTool(ctypes.Structure):
     ]
 
 
+class HostResultSink(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("ctx", ctypes.c_void_p),
+        ("write", ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, BytesView)),
+        ("max_bytes", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 3),
+    ]
+
+
+HostStreamExecuteFn = ctypes.CFUNCTYPE(
+    ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(RunContext), BytesView,
+    ctypes.POINTER(HostResultSink), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(OwnedBytes),
+)
+
+
+class HostStreamTool(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("ctx", ctypes.c_void_p),
+        ("name", BytesView),
+        ("description", BytesView),
+        ("input_schema_json", BytesView),
+        ("execute_stream", HostStreamExecuteFn),
+        ("release_detail", HostReleaseFn),
+        ("reserved", ctypes.c_uint64 * 2),
+    ]
+
+
 class ProcessPluginSource(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -170,7 +201,7 @@ class RuntimePluginConfig(ctypes.Structure):
         ("reserved0", ctypes.c_uint32),
         ("process_plugins", ctypes.POINTER(ProcessPluginSource)),
         ("process_plugin_count", ctypes.c_uint64),
-        ("host_stream_tools", ctypes.c_void_p),
+        ("host_stream_tools", ctypes.POINTER(HostStreamTool)),
         ("host_stream_tool_count", ctypes.c_uint64),
         ("reserved", ctypes.c_uint64 * 4),
     ]

@@ -216,13 +216,44 @@ function errorText(error) {
 
 
 /** Define a tool implemented in JavaScript. `handler(args, context)` may be async. */
-function tool({ name, description, inputSchema, handler }) {
+function tool({ name, description, inputSchema, timeoutMs, handler }) {
   if (!name || typeof handler !== 'function') throw new TypeError('tool needs a name and a handler');
   return {
     name,
     description: description || name,
     inputSchema: inputSchema || { type: 'object', properties: {} },
+    timeoutMs: toolTimeout(timeoutMs),
     handler,
+  };
+}
+
+function toolTimeout(ms) {
+  if (ms !== undefined && (!Number.isSafeInteger(ms) || ms < 1))
+    throw new RangeError('timeoutMs must be a positive safe integer');
+  return ms;
+}
+
+function streamMediaCode(mediaType) {
+  const code = ['text_utf8', 'json', 'binary'].indexOf(mediaType) + 1;
+  if (!code) throw new TypeError('mediaType must be text_utf8, json or binary');
+  return code;
+}
+
+function streamTool({ mediaType, ...spec }) {
+  streamMediaCode(mediaType);
+  return { ...tool(spec), mediaType };
+}
+
+function streamSink(session, calls, { callId, signal }) {
+  return {
+    async write(chunk) {
+      if (signal.aborted) throw new Error('host sink aborted');
+      if (!calls.has(callId)) throw new Error('host sink closed');
+      if (typeof chunk === 'string') chunk = Buffer.from(chunk);
+      if (!Buffer.isBuffer(chunk)) throw new TypeError('chunk must be a Buffer or string');
+      const status = await session._native.writeChunk(session._handle, callId, chunk);
+      if (status) throw new Error('host sink ' + (['ok', 'aborted', 'too large', 'failed', 'closed'][status] ?? status));
+    },
   };
 }
 
@@ -345,6 +376,8 @@ class Runtime {
       name: hostTool.name,
       description: hostTool.description,
       schema: JSON.stringify(hostTool.inputSchema),
+      timeoutMs: BigInt(toolTimeout(hostTool.timeoutMs) ?? 0),
+      mediaCode: hostTool.mediaType === undefined ? 0 : streamMediaCode(hostTool.mediaType),
     }));
     if (typeof enableTeams !== 'boolean') throw new TypeError('enableTeams must be a boolean');
     const limits = mcpCatalogLimits == null ? null : Object.fromEntries(
@@ -543,9 +576,12 @@ class Session {
     }
   }
 
-  _dispatch(kind, a, b, index, runId, sessionId) {
+  _dispatch(kind, a, b, index, runId, sessionId, expired) {
     if (kind === 'event') this._event(a);
-    else if (kind === 'compact') {
+    else if (kind === 'timeout') {
+      this._active?.calls.get(a)?.abort();
+      this._active?.calls.delete(a);
+    } else if (kind === 'compact') {
       const { resolve, reject } = this._compact;
       this._compact = null;
       if (a.status) reject(new AgentCoreError('session.compact', a.status, a.statusName, a.diagnostic));
@@ -557,15 +593,25 @@ class Session {
       if (!active || active.runId !== runId || active.cancel) return;
       const controller = new AbortController();
       active.calls.set(a, controller);
+      if (expired) controller.abort();
       const finish = (status, text) => {
         if (!active.calls.delete(a) || this._active !== active || !this._handle) return;
-        this._native.completeCall(this._handle, a, status, text);
+        if (this._native.completeCall(this._handle, a, status, text) === false) controller.abort();
       };
       if (kind === 'ui') return this._uiRequest(finish, b, active);
       const hostTool = this.runtime.hostTools[index];
+      const context = { sessionId, runId, callId: a, signal: controller.signal };
       Promise.resolve()
-        .then(() => hostTool.handler(JSON.parse(b || '{}'), { sessionId, runId, callId: a, signal: controller.signal }))
-        .then(value => typeof value === 'string' ? value : toJson(value, hostTool.name + ' result'))
+        .then(async () => {
+          const args = JSON.parse(b || '{}');
+          if (hostTool.mediaType !== undefined) {
+            await hostTool.handler(args, context, streamSink(this, active.calls, context));
+            return '';
+          }
+          const value = await hostTool.handler(args, context);
+          if (context.signal.aborted) return '';
+          return typeof value === 'string' ? value : toJson(value, hostTool.name + ' result');
+        })
         .then(text => finish(HOST_OK, text), error => {
           try {
             if (error instanceof ToolError) return finish(error.status, error.message);
@@ -920,4 +966,5 @@ module.exports = {
   UiRequest,
   candidateLibraryPaths,
   tool,
+  streamTool,
 };

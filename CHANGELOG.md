@@ -14,6 +14,11 @@ must do about it under `### Migration`.
 
 ### Added
 
+- Node `tool` and `streamTool` accept `timeoutMs`, including time queued
+  for JavaScript. Node `streamTool` and Python `stream_tool` write chunks
+  into a single artifact that the model can retrieve with `ReadArtifact`.
+  Both accept the media types `text_utf8`, `json` and `binary`.
+
 - Node and Python hosts can return `UI_CANCELLED` from a UI callback and
   raise `ToolError` with `HOST_FAILED` (default) or `HOST_REJECTED` to supply
   error detail. They can also assign Run IDs, load process plugins, and read

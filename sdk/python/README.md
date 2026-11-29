@@ -109,6 +109,27 @@ to AgentCore, which reports code `other` to the model. Ordinary exceptions
 keep their class-name prefix. Inside a handler,
 `metacodes.ToolContext.current()` exposes the native `run_id` and `session_id`.
 
+```python
+def export_rows(arguments, sink):
+    for row in arguments["rows"]:
+        sink.write(row + "\n")
+
+schema = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "string"}}},
+          "required": ["rows"]}
+export = metacodes.stream_tool("export_rows", "Export rows", schema, "text_utf8", export_rows)
+runtime = metacodes.Runtime(host_tools=[export])
+```
+
+`stream_tool(name, description, input_schema, media_type, handler)` accepts
+`text_utf8`, `json` or `binary` for `media_type`. Call `sink.write(data)` on the
+synchronous handler's thread with bytes or a UTF-8 string. A failed write
+raises an exception. On success, AgentCore commits all chunks as one artifact,
+up to 128 MiB. If the full content fits the result budget, the model sees it
+inline. Otherwise it receives a receipt with the SHA-256 and length, and can
+use `ReadArtifact` to read the full content in ranges.
+Raising `ToolError` discards partial output and forwards the same status and
+detail as a buffered tool.
+
 On macOS and Linux, load a pinned process tool package with
 `Runtime(process_plugins=[{"root": "./review", "layer": "project"}])`.
 The SDK resolves the root against the current directory. The layers are
