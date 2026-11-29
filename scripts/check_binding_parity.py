@@ -107,12 +107,15 @@ def typed_binding(root, language, tables, configs, inputs):
 def python_apis(root):
     source = (root / "sdk/python/src/metacodes/_client.py").read_text(encoding="utf-8")
     package = (root / "sdk/python/src/metacodes/__init__.py").read_text(encoding="utf-8")
-    result = {
+    imports = {
         name.asname or name.name
         for statement in ast.parse(package).body if isinstance(statement, ast.ImportFrom)
-        for name in statement.names if (name.asname or name.name).isupper()
+        for name in statement.names
     }
+    result = {name for name in imports if name.isupper()}
     for cls in ast.parse(source).body:
+        if isinstance(cls, ast.FunctionDef) and cls.name in imports:
+            result.add(cls.name)
         if not isinstance(cls, ast.ClassDef):
             continue
         for method in cls.body:
@@ -131,6 +134,9 @@ def node_apis(root):
     exported = scoped(source, r"module\.exports\s*=")
     result = set(re.findall(r"^  ([A-Z][A-Z0-9_]+),", exported, re.M))
     result.intersection_update(re.findall(r"^export const (\w+):", types, re.M))
+    functions = set(re.findall(r"^export function (\w+)", types, re.M))
+    result.update(functions.intersection(re.findall(r"^  (\w+),", exported, re.M),
+                                         re.findall(r"^function (\w+)\(", source, re.M)))
     for interface in ("RunResult", "CheckpointExport", "ToolContext"):
         body = scoped(types, "export interface " + interface)
         result.update(f"{interface}.{field}" for field in re.findall(r"^  (\w+)\??:", body, re.M))
