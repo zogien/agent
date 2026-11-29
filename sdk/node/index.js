@@ -156,6 +156,15 @@ function copyBudget(budget) {
   return Object.fromEntries(fields.map(key => [key, integer64(budget[key], false)]));
 }
 
+function copyCheckpointLimits({ hardBytes = 64 << 20, maxSectionBytes = 64 << 20,
+  maxStringBytes = 16 << 20, maxMessages = 1000000, maxBlocksPerMessage = 4096, chunkBytes = 65536 } = {}) {
+  if (!Number.isInteger(chunkBytes) || chunkBytes < 0 || chunkBytes > 0xffffffff)
+    throw new RangeError('chunkBytes must be an unsigned 32-bit integer');
+  return { hardBytes: integer64(hardBytes, false), maxSectionBytes: integer64(maxSectionBytes, false),
+    maxStringBytes: integer64(maxStringBytes, false), maxMessages: integer64(maxMessages, false),
+    maxBlocksPerMessage: integer64(maxBlocksPerMessage, false), chunkBytes };
+}
+
 function copyTeam(team) {
   if (team == null) return null;
   const role = ['lead', 'member'].indexOf(team.role) + 1;
@@ -460,7 +469,7 @@ class Runtime {
 
   async restoreSession(directory, options = {}) {
     if (!this._handle) throw new Error('runtime is closed');
-    const host = { ...options, workspace: path.resolve(options.workspace || '.') };
+    const host = { ...options, workspace: path.resolve(options.workspace || '.'), limits: copyCheckpointLimits(options.limits) };
     host.workspaceHome = path.resolve(options.workspaceHome || host.workspace);
     this._restores++;
     try {
@@ -528,7 +537,6 @@ class Session {
     this._nextRunId = 1n;
     this._nextCompactId = 1n;
     this._compact = null;
-    this._nextInputId = 1n;
     this._active = null;
     this._workspaceHome = path.resolve(workspaceHome || workspace);
     this._exporting = false;
@@ -546,6 +554,7 @@ class Session {
       promptProfile: copyProfile(options.promptProfile),
       modelCapabilities: copyCapabilities(options.modelCapabilities),
       durableBudget: copyBudget(options.durableBudget),
+      limits: options.limits,
       runJournalMode: journal,
       provider: PROVIDERS[provider],
       protocol,
@@ -730,7 +739,7 @@ class Session {
       const runId = integer64(requestedId === undefined ? this._nextRunId : requestedId, false);
       if (runId < this._nextRunId) throw new RangeError('runId must be positive and strictly increasing');
       this._nextRunId = runId + 1n;
-      this._active = { runId, state: new RunState(), onEvent, resolve, reject, error: null, calls: new Map() };
+      this._active = { runId, nextInputId: 1n, state: new RunState(), onEvent, resolve, reject, error: null, calls: new Map() };
       try {
         this._native.sessionRun(this._handle, runId, copyInput(prompt), {
           turns, budget, timeCode, utcOffsetMinutes, blocks: copyContextBlocks(contextBlocks),
@@ -792,9 +801,14 @@ class Session {
   }
 
   /** Hand the active Run more user text; returns its acceptance sequence. */
-  submit(text) {
+  submit(text, { inputId } = {}) {
     if (!this._active) throw new Error('no active Run');
-    return this._native.sessionSubmit(this._handle, this._active.runId, this._nextInputId++, String(text));
+    const active = this._active;
+    const value = String(text);
+    const id = integer64(inputId === undefined ? active.nextInputId : inputId, false);
+    const sequence = this._native.sessionSubmit(this._handle, active.runId, id, value);
+    if (id >= active.nextInputId) active.nextInputId = id + 1n;
+    return sequence;
   }
 
   /**
@@ -867,10 +881,10 @@ class Session {
     this._native.bindPolicy(this._handle, { grants, catalog: catalog === null ? null : this.runtime._catalogHandle(catalog) });
   }
 
-  async exportCheckpoint(directory) {
+  async exportCheckpoint(directory, { limits } = {}) {
     if (!this._handle || this._active || this._compact || this._exporting) throw new Error('checkpoint export requires an idle session');
     this._exporting = true;
-    try { return await exportSnapshot(this, directory); }
+    try { return await exportSnapshot(this, directory, copyCheckpointLimits(limits)); }
     finally { this._exporting = false; }
   }
 
@@ -889,12 +903,15 @@ class Session {
     this._native.sessionUpdatePermissionRules(this._handle, { allow, ask, deny });
   }
 
-  async compact() {
+  async compact({ compactId } = {}) {
     this._requireIdle();
-    const id = this._nextCompactId++;
+    const id = integer64(compactId === undefined ? this._nextCompactId : compactId, false);
     return new Promise((resolve, reject) => {
       this._compact = { id, resolve, reject };
-      try { this._native.sessionCompact(this._handle, id); }
+      try {
+        this._native.sessionCompact(this._handle, id);
+        if (id >= this._nextCompactId) this._nextCompactId = id + 1n;
+      }
       catch (error) { this._compact = null; reject(error); }
     });
   }

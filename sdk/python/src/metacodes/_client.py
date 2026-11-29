@@ -918,7 +918,8 @@ class Session:
         """End the active Run's bookkeeping and free the Session for the next
         Run or close(). Called exactly once per Run, after its native call
         returned."""
-        self._active_run_id = 0
+        with self._handle_lock:
+            self._active_run_id = 0
         self._run_on_event = None
         self._state = None
         self._callback_error = None
@@ -995,7 +996,9 @@ class Session:
             self._state = _RunState()
             self._run_on_event = on_event
             self._callback_error = None
-            self._active_run_id = run_id
+            with self._handle_lock:
+                self._next_input_id = 1
+                self._active_run_id = run_id
             handle = self._handle
 
             def close_interrupted() -> None:
@@ -1068,22 +1071,22 @@ class Session:
         """Ask the active Run to stop; it returns with stop_reason 'aborted'."""
         self._abort_active()
 
-    def submit(self, text: str) -> int:
+    def submit(self, text: str, *, input_id: Optional[int] = None) -> int:
         """Hand the active Run more user text; returns its acceptance sequence."""
-        run_id = self._active_run_id
-        if not run_id:
-            raise RuntimeError("no active Run")
         arena = n.ViewArena()
         submitted = n.SubmittedInput(struct_size=ctypes.sizeof(n.SubmittedInput))
-        submitted.input_id = self._next_input_id
-        self._next_input_id += 1
         submitted.text = arena.view(text)
         receipt = n.InputReceipt(struct_size=ctypes.sizeof(n.InputReceipt))
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session.contents.submit_input(
-            self._handle, run_id, ctypes.byref(submitted), ctypes.byref(receipt), ctypes.byref(diagnostic)
-        )
-        self._lib.check("session.submit_input", status, diagnostic)
+        with self._handle_lock:
+            if not self._active_run_id:
+                raise RuntimeError("no active Run")
+            submitted.input_id = _integer64(self._next_input_id if input_id is None else input_id)
+            status = self._lib.api.session.contents.submit_input(
+                self._handle, self._active_run_id, ctypes.byref(submitted), ctypes.byref(receipt), ctypes.byref(diagnostic)
+            )
+            self._lib.check("session.submit_input", status, diagnostic)
+            self._next_input_id = max(self._next_input_id, submitted.input_id + 1)
         return receipt.sequence
 
     def update_credential(self, api_key: str) -> None:

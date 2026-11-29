@@ -171,9 +171,16 @@ static napi_value project_protocol(napi_env env, napi_callback_info info) {
     return argv[2];
 }
 
-static int get_id(napi_env env, napi_value value, uint64_t *id) {
+static int get_uint64(napi_env env, napi_value value, uint64_t *id) {
     bool lossless = false;
-    if (napi_get_value_bigint_uint64(env, value, id, &lossless) == napi_ok && lossless && *id) return 1;
+    if (napi_get_value_bigint_uint64(env, value, id, &lossless) == napi_ok && lossless) return 1;
+    napi_throw_range_error(env, NULL, "expected a uint64 bigint");
+    return 0;
+}
+
+static int get_id(napi_env env, napi_value value, uint64_t *id) {
+    if (!get_uint64(env, value, id)) return 0;
+    if (*id) return 1;
     napi_throw_range_error(env, NULL, "expected a nonzero uint64 bigint");
     return 0;
 }
@@ -1159,7 +1166,7 @@ static void cleanup_session(void *data) {
     int running = session->native_running;
     if (running) {
         metask_agentcore_owned_bytes_v1 diagnostic = {0};
-        if (session->compact_id) g_api->session_control->abort_compact(session->handle, session->compact_id, &diagnostic);
+        if (session->completion->kind == MSG_COMPACT) g_api->session_control->abort_compact(session->handle, session->compact_id, &diagnostic);
         else request_abort(session, &diagnostic);
         g_api->buffer_release(&diagnostic);
     }
@@ -1187,12 +1194,22 @@ typedef struct {
     napi_value callback;
     napi_value buffer;
     uint8_t *bytes;
+    uint32_t capacity;
 } checkpoint_io;
 
-static const metask_agentcore_checkpoint_limits_v1 limits = {
-    .struct_size = sizeof(limits), .hard_bytes = 64u << 20, .max_section_bytes = 64u << 20,
-    .max_string_bytes = 16u << 20, .max_messages = 1000000, .max_blocks_per_message = 4096, .chunk_bytes = 65536
-};
+static int read_checkpoint_limits(napi_env env, napi_value value, metask_agentcore_checkpoint_limits_v1 *limits) {
+    return read_u64(env, value, "hardBytes", &limits->hard_bytes) &&
+        read_u64(env, value, "maxSectionBytes", &limits->max_section_bytes) &&
+        read_u64(env, value, "maxStringBytes", &limits->max_string_bytes) &&
+        read_u64(env, value, "maxMessages", &limits->max_messages) &&
+        read_u64(env, value, "maxBlocksPerMessage", &limits->max_blocks_per_message) &&
+        get_property_u32(env, value, "chunkBytes", &limits->chunk_bytes);
+}
+
+static napi_status checkpoint_buffer(checkpoint_io *io, uint32_t chunk_bytes) {
+    io->capacity = chunk_bytes < 65536 ? chunk_bytes : 65536;
+    return napi_create_buffer(io->env, io->capacity, (void **)&io->bytes, &io->buffer);
+}
 
 static uint32_t transfer(checkpoint_io *io, uint32_t capacity, uint32_t *count) {
     napi_handle_scope scope;
@@ -1209,7 +1226,7 @@ static uint32_t transfer(checkpoint_io *io, uint32_t capacity, uint32_t *count) 
 static uint32_t write_checkpoint(void *ctx, metask_agentcore_bytes_view_v1 chunk) {
     checkpoint_io *io = ctx;
     for (uint64_t offset = 0; offset < chunk.len;) {
-        uint32_t length = chunk.len - offset > limits.chunk_bytes ? limits.chunk_bytes : (uint32_t)(chunk.len - offset);
+        uint32_t length = chunk.len - offset > io->capacity ? io->capacity : (uint32_t)(chunk.len - offset);
         memcpy(io->bytes, chunk.ptr + offset, length);
         uint32_t count;
         if (transfer(io, length, &count) || !count) return 1;
@@ -1221,20 +1238,25 @@ static uint32_t write_checkpoint(void *ctx, metask_agentcore_bytes_view_v1 chunk
 static uint32_t read_checkpoint(void *ctx, uint8_t *dest, uint64_t capacity, uint64_t *read) {
     checkpoint_io *io = ctx;
     uint32_t count;
-    if (transfer(io, capacity > limits.chunk_bytes ? limits.chunk_bytes : (uint32_t)capacity, &count)) return 1;
+    if (transfer(io, capacity > io->capacity ? io->capacity : (uint32_t)capacity, &count)) return 1;
     memcpy(dest, io->bytes, count);
     *read = count;
     return 0;
 }
 
 static napi_value session_export(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
+    size_t argc = 3;
+    napi_value argv[3];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (!session) return NULL;
+    metask_agentcore_checkpoint_limits_v1 limits = {.struct_size = sizeof(limits)};
+    if (argc != 3 || !read_checkpoint_limits(env, argv[2], &limits)) {
+        napi_throw_type_error(env, NULL, "invalid checkpoint limits");
+        return NULL;
+    }
     checkpoint_io io = {.env = env, .callback = argv[1]};
-    if (napi_create_buffer(env, limits.chunk_bytes, (void **)&io.bytes, &io.buffer) != napi_ok) return NULL;
+    if (checkpoint_buffer(&io, limits.chunk_bytes) != napi_ok) return NULL;
     metask_agentcore_checkpoint_sink_v1 sink = {.struct_size = sizeof(sink), .ctx = &io, .write = write_checkpoint};
     metask_agentcore_checkpoint_export_config_v1 config = {.struct_size = sizeof(config), .sink = &sink, .limits = &limits};
     metask_agentcore_checkpoint_export_result_v1 result = {.struct_size = sizeof(result)};
@@ -1559,6 +1581,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     permission_rules_t rules = {0};
     profile_t profile = {0};
     host_options_t host_options = {0};
+    metask_agentcore_checkpoint_limits_v1 limits = {.struct_size = sizeof(limits)};
     metask_agentcore_skill_policy_v1 skill_policy = {0};
     string_list_t grants = {0};
     napi_value sections;
@@ -1587,7 +1610,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     host.workspace_home = view_of(&workspace_home);
     host.allowed_tools = tools.views;
     host.allowed_tool_count = tools.count;
-    if (!read_host_options(env, cfg, &host_options, &host) ||
+    if ((argc == 4 && !read_checkpoint_limits(env, node_field(env, cfg, "limits"), &limits)) ||
+        !read_host_options(env, cfg, &host_options, &host) ||
         napi_get_named_property(env, cfg, "promptProfile", &sections) != napi_ok || !read_profile(env, sections, &profile)) {
         napi_throw_type_error(env, NULL, "invalid session options");
         goto done;
@@ -1632,7 +1656,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         metask_agentcore_checkpoint_source_v1 source = {.struct_size = sizeof(source), .ctx = &io, .read = read_checkpoint};
         metask_agentcore_session_restore_config_v1 restore = {.struct_size = sizeof(restore), .host = &host, .source = &source, .limits = &limits};
         metask_agentcore_owned_bytes_v1 report = {0};
-        status = napi_create_buffer(env, limits.chunk_bytes, (void **)&io.bytes, &io.buffer) == napi_ok
+        status = checkpoint_buffer(&io, limits.chunk_bytes) == napi_ok
             ? g_api->session_control->restore(runtime->handle, &restore, &callbacks, &session->handle, &report, &diagnostic)
             : METASK_AGENTCORE_STATUS_OUT_OF_MEMORY;
         if (!status) {
@@ -1687,12 +1711,10 @@ static THREAD_RESULT session_thread(void *arg) {
     session_t *session = arg;
     message_t *message = session->completion;
     metask_agentcore_owned_bytes_v1 diagnostic = {0};
-    if (session->compact_id) {
-        message->kind = MSG_COMPACT;
+    if (message->kind == MSG_COMPACT) {
         message->compact.struct_size = sizeof(message->compact);
         message->status = g_api->session_control->compact(session->handle, session->compact_id, &message->compact, &diagnostic);
     } else {
-        message->kind = MSG_DONE;
         message->result.struct_size = sizeof(message->result);
         message->status = g_api->session->run_input(session->handle, session->run_id, &session->input,
             &session->options, &message->result, &diagnostic);
@@ -1708,13 +1730,14 @@ static THREAD_RESULT session_thread(void *arg) {
     return THREAD_DONE;
 }
 
-static napi_value start_thread(napi_env env, session_t *session) {
+static napi_value start_thread(napi_env env, session_t *session, enum message_kind kind) {
     session->completion = calloc(1, sizeof(*session->completion));
     if (!session->completion) {
         release_input(session);
         napi_throw_error(env, NULL, "out of memory");
         return NULL;
     }
+    session->completion->kind = kind;
     session->cancel_requested = 0;
     session->native_running = 1;
     session->running = 1;
@@ -1778,7 +1801,7 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     options.context_blocks = session->blocks;
     options.context_block_count = session->block_count;
     session->options = options;
-    return start_thread(env, session);
+    return start_thread(env, session, MSG_DONE);
 }
 
 static napi_value session_compact(napi_env env, napi_callback_info info) {
@@ -1791,8 +1814,8 @@ static napi_value session_compact(napi_env env, napi_callback_info info) {
         napi_throw_error(env, "BUSY", "session is busy");
         return NULL;
     }
-    if (!get_id(env, argv[1], &session->compact_id)) return NULL;
-    return start_thread(env, session);
+    if (!get_uint64(env, argv[1], &session->compact_id)) return NULL;
+    return start_thread(env, session, MSG_COMPACT);
 }
 
 static napi_value session_abort_compact(napi_env env, napi_callback_info info) {
@@ -1801,7 +1824,7 @@ static napi_value session_abort_compact(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     uint64_t id;
-    if (!session || !get_id(env, argv[1], &id)) return NULL;
+    if (!session || !get_uint64(env, argv[1], &id)) return NULL;
     metask_agentcore_owned_bytes_v1 diagnostic = {0};
     uint32_t status = g_api->session_control->abort_compact(session->handle, id, &diagnostic);
     if (status) throw_status(env, "session.abort_compact", status, &diagnostic);
@@ -1841,7 +1864,7 @@ static napi_value session_submit(napi_env env, napi_callback_info info) {
     if (session == NULL) return NULL;
     uint64_t run_id = 0, input_id = 0;
     owned_t text;
-    if (!get_id(env, argv[1], &run_id) || !get_id(env, argv[2], &input_id)) return NULL;
+    if (!get_id(env, argv[1], &run_id) || !get_uint64(env, argv[2], &input_id)) return NULL;
     if (!get_string(env, argv[3], &text)) return NULL;
     metask_agentcore_submitted_input_v1 input;
     memset(&input, 0, sizeof(input));
