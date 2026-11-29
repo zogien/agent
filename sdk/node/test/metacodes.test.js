@@ -13,12 +13,11 @@ const { execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { createHash } = require('node:crypto');
 
-const sdkName = process.env.AGENT_SDK_TEST_INSTALLED ? '@zogien/agent-sdk' : '..';
-const metacodes = require(sdkName);
+const metacodes = require('..');
 const { startMockProvider } = require('./mock_provider');
 
 const addon = path.join(__dirname, '..', 'prebuilds', `${process.platform}-${process.arch}`, 'metacodes.node');
-const available = !!process.env.AGENT_SDK_TEST_INSTALLED || (fs.existsSync(addon) && metacodes.candidateLibraryPaths().some((candidate) => fs.existsSync(candidate)));
+const available = fs.existsSync(addon) && metacodes.candidateLibraryPaths().some((candidate) => fs.existsSync(candidate));
 const skip = !available && process.env.METACODES_NODE_SDK_REQUIRE_LIB !== '1'
   ? 'addon or AgentCore library not built; see README.md'
   : false;
@@ -48,7 +47,6 @@ function stdioMock(t) {
   const mock = process.env.METACODES_MOCK_MCP_SERVER || path.resolve(__dirname, '../../../zig-out/bin',
     process.platform === 'win32' ? 'mock_mcp_server.exe' : 'mock_mcp_server');
   if (!fs.existsSync(mock) && !process.env.METACODES_MOCK_MCP_SERVER) {
-    if (process.env.AGENT_SDK_TEST_INSTALLED) return t.skip('the stdio harness is built in the source suite');
     execFileSync(process.env.ZIG || 'zig', ['build', 'test:harness', '-Doptimize=ReleaseSafe'],
       { cwd: path.resolve(__dirname, '../../..'), stdio: 'inherit' });
   }
@@ -279,7 +277,7 @@ test('a Worker can terminate during MCP discovery', { skip, timeout: 10000 }, as
       serverBindingIdentity: 'ab'.repeat(32), configurationFingerprint: 'cd'.repeat(32), timeoutMs: 60000,
       open() { parentPort.postMessage('opening'); return new Promise(() => {}); } }] });
     runtime.refreshMcp();
-  `, { eval: true, workerData: require.resolve(sdkName) });
+  `, { eval: true, workerData: require.resolve('..') });
   try { await once(worker, 'message'); } finally { await worker.terminate(); }
 });
 
@@ -622,8 +620,7 @@ test('Runtime points RG_BIN at the ripgrep staged beside the library', { skip },
   t.after(() => { if (saved === undefined) delete process.env.RG_BIN; else process.env.RG_BIN = saved; });
   const runtime = new metacodes.Runtime({ tools: ['Grep'] });
   t.after(() => runtime.close());
-  const bin = metacodes.resolve ? metacodes.resolve().binDir : path.join(__dirname, '..', 'prebuilds', `${process.platform}-${process.arch}`);
-  const staged = path.join(bin, process.platform === 'win32' ? 'rg.exe' : 'rg');
+  const staged = path.join(__dirname, '..', 'prebuilds', `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'rg.exe' : 'rg');
   if (!fs.existsSync(staged)) return t.skip('no ripgrep staged');
   assert.ok(process.env.RG_BIN && fs.realpathSync(process.env.RG_BIN) === fs.realpathSync(staged));
 });
@@ -898,7 +895,7 @@ test('terminating Workers with pending host callbacks leaves the process usable'
       return new Promise(() => {});
     } });
     new Runtime({ tools: [], hostTools: [wait] }).session('mock-model', workerData.options).run('go');
-  `, { eval: true, workerData: { sdk: require.resolve(sdkName), options: {
+  `, { eval: true, workerData: { sdk: require.resolve('..'), options: {
     baseUrl: provider.baseUrl, workspace: workspace(t), apiKey: 'test', permissionMode: 'full_access',
   } } }));
   t.after(() => Promise.all(workers.map(w => w.terminate())));
@@ -940,7 +937,7 @@ test('a checkpoint lock left by an exited writer does not block a retry, but a l
 
   const held = path.join(parent, 'held');
   const holder = spawn(process.execPath, ['-e', `
-    const { Runtime } = require(${JSON.stringify(require.resolve(sdkName))});
+    const { Runtime } = require(${JSON.stringify(require.resolve('..'))});
     new Runtime({ tools: [] })._native.lockPath(${JSON.stringify(held + '.lock')});
     process.stdout.write('locked\\n');
     setInterval(() => {}, 1000);
