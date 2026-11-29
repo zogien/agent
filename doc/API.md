@@ -461,11 +461,16 @@ for a subagent's `model_override`. Image blocks round-trip through the JSONL
 transcript and the AgentCore checkpoint (block tag 5), so restored sessions
 resend the original bytes.
 
-Embedded hosts can also supply a model's input window and maximum output
+Embedded hosts can also supply a model's context window and maximum output
 through `SessionConfig.model_capabilities` or the ABI entry's nullable
-`profile`. Both token limits are optional and resolve independently. For a
-combined context length, subtract the gateway's maximum output before
-declaring `max_input_tokens`. The selected model's limits apply on
+`profile`. Both token limits are optional and resolve independently.
+Set `max_input_tokens` to the full context window published by the provider,
+as in Anthropic's `/v1/models`, and `max_tokens` to its maximum output.
+The kernel reserves reply space within that window. Omitting `max_tokens`
+uses the model or protocol default, which may reserve too little. If the
+provider publishes only separate input and output limits, use its input
+limit as the window. The reply reserve then gives a conservative input budget.
+The selected model's limits apply on
 creation, model switches and tool-scoped providers. Restore takes the
 current host's declarations. A smaller server-reported input cap remains
 effective. Anthropic sends `max_tokens` on the wire. OpenAI-compatible

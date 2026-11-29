@@ -98,7 +98,7 @@ fn Text(comptime cap: usize) type {
 pub const ContextWindow = struct {
     pub const Origin = enum { local, provider };
     pub const Compaction = enum { no_history, insufficient, not_evaluated };
-    pub const Limit = struct { tokens: u64, kind: enum { input, total, unspecified } };
+    pub const Limit = error_class.ContextWindowNumbers.Limit;
 
     origin: Origin,
     estimated_input_tokens: u64,

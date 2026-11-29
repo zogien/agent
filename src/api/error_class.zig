@@ -31,6 +31,15 @@ pub fn isContextWindowExceeded(body: []const u8) bool {
 ///     requested N tokens (I in the messages, C in the completion)").
 /// `inputCap` folds both into one number the pressure model can use.
 pub const ContextWindowNumbers = struct {
+    pub const Limit = struct {
+        tokens: u64,
+        kind: enum { input, total, unspecified },
+
+        pub fn inputCap(self: Limit, completion: u64) u64 {
+            return if (self.kind == .total) self.tokens -| completion else self.tokens;
+        }
+    };
+
     /// Upper bound on prompt (input) tokens the server accepts.
     input_limit: ?u64 = null,
     /// Upper bound on prompt + completion tokens.
@@ -46,6 +55,13 @@ pub const ContextWindowNumbers = struct {
     pub fn isEmpty(self: ContextWindowNumbers) bool {
         return self.input_limit == null and self.total_limit == null and self.unspecified_limit == null and
             self.input_actual == null and self.total_actual == null and self.completion == null;
+    }
+
+    pub fn serverLimit(self: ContextWindowNumbers) ?Limit {
+        if (self.input_limit) |n| return .{ .tokens = n, .kind = .input };
+        if (self.total_limit) |n| return .{ .tokens = n, .kind = .total };
+        if (self.unspecified_limit) |n| return .{ .tokens = n, .kind = .unspecified };
+        return null;
     }
 
     /// The largest prompt the server will take. A total-form message needs the

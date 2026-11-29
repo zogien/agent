@@ -14,6 +14,12 @@ must do about it under `### Migration`.
 
 ### Fixed
 
+- Corrected the model profile guidance from #15. Hosts should declare the
+  provider's full context window in `max_input_tokens` and its maximum output
+  in `max_tokens`. Cached total windows now use the current output reserve.
+  An unnumbered rejection can trigger earlier compaction while preserving the
+  reported server limit for local admission and error details.
+
 - Runs now stop locally when the pending sampling request still reaches the
   model's blocking threshold after automatic compaction. A `context_window`
   model error carries an optional `context_window` object with the estimate,

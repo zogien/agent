@@ -3108,13 +3108,13 @@ fn runCounted(
                 }
                 if (conversation.mutation_version != before_version) continue :request_recovery;
             }
-            const window_pressure = context_recovery.pressure(provider, opts.model_override);
-            if (window_pressure.isAtBlockingLimit()) {
+            const window = context_recovery.admission(provider, opts.model_override);
+            if (window.pressure.isAtBlockingLimit()) {
                 if (opts.abort) |signal| if (signal.isAborted())
                     return finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(signal), .turns = turns, .tool_calls = total_tool_calls });
                 const keep = forcedAutoCompactKeep() orelse opts.auto_compact_keep_recent;
                 const reason: model_error.ContextWindow.Compaction = if (conversation.compactBoundary(keep) <= conversation.compact_boundary) .no_history else .insufficient;
-                model_error.noteWindowDecision(context_recovery.windowDetail(if (context_recovery.compact_retries == 0) .local else .provider, window_pressure.blocking_limit, reason));
+                model_error.noteWindowDecision(context_recovery.windowDetail(if (context_recovery.compact_retries == 0) .local else .provider, window, reason));
                 return finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
             }
             if (opts.request_gate) |gate| {
@@ -3591,7 +3591,7 @@ fn runCounted(
                 conversation.setUsageAnchor(@intCast(response_usage.promptTokens()));
                 // An accepted prompt is a measurement too: a stated cap below it
                 // was wrong (forget it), an observed bound below it was low (raise it).
-                switch (context_caps.noteAccepted(provider.endpointId(), opts.model_override orelse provider.model(), response_usage.promptTokens())) {
+                switch (context_caps.noteAccepted(provider.endpointId(), opts.model_override orelse provider.model(), response_usage.promptTokens(), provider.maxTokensFor(opts.model_override))) {
                     .invalidated => log.warnId("agent", rid, "learned context cap invalidated: server accepted {d} prompt tokens above its stated limit", .{response_usage.promptTokens()}),
                     .raised => log.debugId("agent", rid, "learned context cap raised to {d} accepted prompt tokens", .{response_usage.promptTokens()}),
                     .none => {},
@@ -3767,7 +3767,7 @@ fn runCounted(
                 } else .{};
                 if (stream_context_window_exceeded and !can_recover_context_error) {
                     context_recovery.numbers = window_numbers;
-                    model_error.noteWindowDecision(context_recovery.windowDetail(.provider, context_recovery.pressure(provider, opts.model_override).blocking_limit, .not_evaluated));
+                    model_error.noteWindowDecision(context_recovery.windowDetail(.provider, context_recovery.admission(provider, opts.model_override), .not_evaluated));
                 }
                 if (can_recover_context_error) {
                     if (!recoverContextWindowExceeded(.{
@@ -5814,10 +5814,11 @@ fn pressureFor(
     request_tokens: usize,
 ) context_pressure_mod.ContextPressure {
     const model = model_override orelse provider.model();
-    const learned = context_caps.learnedInputCap(provider.endpointId(), model);
+    const output = provider.maxTokensFor(model_override);
+    const learned = context_caps.learnedInputCap(provider.endpointId(), model, output);
     return context_pressure_mod.ContextPressure.fromModelWithCap(
         provider.maxInputTokensFor(model_override),
-        provider.maxTokensFor(model_override),
+        output,
         configured_threshold,
         request_tokens,
         if (learned) |cap| @intCast(@min(cap, @as(u64, std.math.maxInt(usize)))) else null,
@@ -5835,20 +5836,36 @@ const ContextRecoveryState = struct {
     numbers: error_class.ContextWindowNumbers = .{},
     pending_tokens: usize = 0,
 
-    fn pressure(self: ContextRecoveryState, provider: provider_mod.Provider, model: ?[]const u8) context_pressure_mod.ContextPressure {
+    const Admission = struct {
+        pressure: context_pressure_mod.ContextPressure,
+        cached_limit: ?model_error.ContextWindow.Limit,
+    };
+
+    fn admission(self: ContextRecoveryState, provider: provider_mod.Provider, model: ?[]const u8) Admission {
         const output = provider.maxTokensFor(model);
-        const cap = self.numbers.inputCap(output) orelse context_caps.reportedProfileInputCap(provider, model);
-        return context_pressure_mod.ContextPressure.fromModelWithCap(provider.maxInputTokensFor(model), output, null, self.pending_tokens, if (cap) |n| @intCast(n) else null);
+        const current = self.numbers.inputCap(output);
+        const cached = if (current == null) context_caps.reportedProfileLimit(provider, model) else null;
+        const cap = current orelse if (cached) |limit| limit.inputCap(output) else null;
+        const pressure = context_pressure_mod.ContextPressure.fromModelWithCap(
+            provider.maxInputTokensFor(model),
+            output,
+            null,
+            self.pending_tokens,
+            if (cap) |n| std.math.lossyCast(usize, n) else null,
+        );
+        return .{
+            .pressure = pressure,
+            .cached_limit = if (cap == pressure.effective_context_window) cached else null,
+        };
     }
 
-    fn windowDetail(self: ContextRecoveryState, origin: model_error.ContextWindow.Origin, blocking_limit: usize, compaction: model_error.ContextWindow.Compaction) model_error.ContextWindow {
-        const n = self.numbers;
+    fn windowDetail(self: ContextRecoveryState, origin: model_error.ContextWindow.Origin, decision: Admission, compaction: model_error.ContextWindow.Compaction) model_error.ContextWindow {
         return .{
             .origin = origin,
             .estimated_input_tokens = self.pending_tokens,
-            .blocking_limit = blocking_limit,
+            .blocking_limit = decision.pressure.blocking_limit,
             .compaction = compaction,
-            .server_limit = if (n.input_limit) |v| .{ .tokens = v, .kind = .input } else if (n.total_limit) |v| .{ .tokens = v, .kind = .total } else if (n.unspecified_limit) |v| .{ .tokens = v, .kind = .unspecified } else null,
+            .server_limit = self.numbers.serverLimit() orelse if (origin == .local) decision.cached_limit else null,
         };
     }
 };
@@ -5915,7 +5932,7 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) bool {
     if (!recovered and !(if (args.abort) |signal| signal.isAborted() else false)) {
         const keep = forcedAutoCompactKeep() orelse args.keep_recent;
         const reason: model_error.ContextWindow.Compaction = if (args.conversation.compactBoundary(keep) <= args.conversation.compact_boundary) .no_history else if (st.compact_retries > 0) .insufficient else .not_evaluated;
-        model_error.noteWindowDecision(st.windowDetail(.provider, st.pressure(args.provider, args.model_override).blocking_limit, reason));
+        model_error.noteWindowDecision(st.windowDetail(.provider, st.admission(args.provider, args.model_override), reason));
     }
     return recovered;
 }
@@ -5936,25 +5953,22 @@ fn tryRecoverContextWindow(args: RecoveryArgs) bool {
     // 1. Measure the wall.
     const anchor_before = conversation.usageAnchor();
     const local_estimate = st.pending_tokens;
-    const server_cap = args.numbers.inputCap(assumed_completion);
     const server_actual = args.numbers.inputActual(assumed_completion);
-    const input_cap: u64 = server_cap orelse blk: {
-        // No numbers: the last accepted size is a lower bound any backend
-        // provides; a cold session only has its own estimate of what it sent.
-        if (anchor_before) |a| break :blk @intCast(a.context_tokens);
-        break :blk @intCast(local_estimate);
-    };
-    const source: context_caps.Source = if (server_cap != null) .server_message else .observed;
-    const learn = context_caps.learnInputCap(endpoint, model, input_cap, source);
+    const limit = args.numbers.serverLimit();
+    const measurement: context_caps.Measurement = if (limit) |l|
+        .reported(l, args.numbers.completion orelse assumed_completion)
+    else
+        .{ .observed = if (anchor_before) |a| a.context_tokens else local_estimate };
+    const learn = context_caps.learn(endpoint, model, measurement);
     const pressure = pressureFor(provider, args.model_override, null, local_estimate);
-    log.warn("agent", "context window exceeded turn={d} attempt={d} model={s} server_limit={?d} server_actual={?d} input_cap={d} cap_source={s} learn={s} anchor={?d} local_estimate={d} catalog_effective={d} effective={d} auto_threshold={d}", .{
+    log.warn("agent", "context window exceeded turn={d} attempt={d} model={s} server_limit={?d} server_actual={?d} input_cap={?d} cap_source={s} learn={s} anchor={?d} local_estimate={d} catalog_effective={d} effective={d} auto_threshold={d}", .{
         args.turn_number,
         st.attempts,
         model,
-        args.numbers.input_limit orelse args.numbers.total_limit orelse args.numbers.unspecified_limit,
+        if (limit) |l| l.tokens else null,
         server_actual,
-        input_cap,
-        source.label(),
+        pressure.learned_input_cap,
+        @tagName(measurement),
         @tagName(learn),
         if (anchor_before) |a| @as(?usize, a.context_tokens) else null,
         local_estimate,
@@ -8474,13 +8488,13 @@ test "context-window admission blocks the exact threshold and reserves output on
     var fake = ContextRecoveryFixture.FakeProvider{ .allocator = std.testing.allocator };
     const provider = fake.provider();
     var state = ContextRecoveryState{ .cap = 1, .pending_tokens = 164_999 };
-    try std.testing.expect(!state.pressure(provider, null).isAtBlockingLimit());
+    try std.testing.expect(!state.admission(provider, null).pressure.isAtBlockingLimit());
     state.pending_tokens += 1;
-    try std.testing.expect(state.pressure(provider, null).isAtBlockingLimit());
+    try std.testing.expect(state.admission(provider, null).pressure.isAtBlockingLimit());
     state.numbers = .{ .total_limit = 100_000 };
-    try std.testing.expectEqual(@as(usize, 65_000), state.pressure(provider, null).blocking_limit);
+    try std.testing.expectEqual(@as(usize, 65_000), state.admission(provider, null).pressure.blocking_limit);
     state.numbers = .{ .input_limit = 100_000 };
-    try std.testing.expectEqual(@as(usize, 97_000), state.pressure(provider, null).blocking_limit);
+    try std.testing.expectEqual(@as(usize, 97_000), state.admission(provider, null).pressure.blocking_limit);
 }
 
 test "context-window admission checks the pending request after skipped or successful compaction" {
@@ -8506,7 +8520,7 @@ test "context-window admission checks the pending request after skipped or succe
         var fp = ContextRecoveryFixture.FakeProvider{ .allocator = a, .reject_first = false };
         if (case == .fits) {
             fp.endpoint = "https://observed-window.test";
-            _ = context_caps.learnInputCap(fp.endpoint, "fake", 40_000, .observed);
+            _ = context_caps.learn(fp.endpoint, "fake", .{ .observed = 40_000 });
         }
         defer if (case == .fits) context_caps.resetForTest();
         var cap = ContextRecoveryFixture.Capture{ .allocator = a };
@@ -8578,8 +8592,8 @@ test "context-window rejection with nothing to compact trims the oldest pair and
     try std.testing.expectEqualStrings("oldest context", c.messages.items[0].blocks[0].text);
     // No numbers in the rejection: the wall is recorded from the local size, as an observation.
     const learned = context_caps.lookup("https://fake.endpoint", "fake") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(context_caps.Source.observed, learned.source);
-    try std.testing.expect(learned.input_cap > 0);
+    try std.testing.expect(learned.server == null);
+    try std.testing.expect(learned.observed.? > 0);
 }
 
 test "context-window rejection forces a summary compaction, keeps the first request verbatim, then retries" {
@@ -8649,10 +8663,10 @@ test "context-window rejection with server numbers learns the stated cap for the
     try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
 
     const learned = context_caps.lookup("https://gateway.example/v1", "fake") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u64, 150_000), learned.input_cap);
-    try std.testing.expectEqual(context_caps.Source.server_message, learned.source);
+    try std.testing.expectEqual(@as(u64, 150_000), learned.server.?.limit.tokens);
+    try std.testing.expectEqual(.input, learned.server.?.limit.kind);
     // The same model on another endpoint learned nothing.
-    try std.testing.expectEqual(@as(?u64, null), context_caps.learnedInputCap("https://other.example", "fake"));
+    try std.testing.expectEqual(@as(?u64, null), context_caps.learnedInputCap("https://other.example", "fake", 0));
     // With the wall learned, the pressure model now sits inside it.
     const p = pressureFor(fp.provider(), null, null, 0);
     try std.testing.expectEqual(@as(?usize, 150_000), p.learned_input_cap);

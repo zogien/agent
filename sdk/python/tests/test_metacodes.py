@@ -265,6 +265,81 @@ class PythonSdkTest(unittest.TestCase):
             self.assertNotIn("max_tokens", provider.requests[0])
             self.assertNotIn("max_completion_tokens", provider.requests[0])
 
+    def test_declared_context_window_reserves_output_once(self):
+        profile = [dict(model="mock-model", max_input_tokens=128_000, max_tokens=32_000)]
+        with MockProvider([("text", "accepted")]) as provider, metacodes.Runtime(tools=()) as runtime:
+            with self.session(runtime, provider, model_capabilities=profile) as first:
+                self.assertEqual(first.run("x" * 348_000).text, "accepted")
+                self.assertEqual(len(provider.requests), 1)
+                self.assertEqual(provider.requests[0]["max_tokens"], 32_000)
+            with self.session(runtime, provider, model_capabilities=profile) as second:
+                error = second.run("x" * 368_000).model_error
+                self.assertEqual(error.category, "context_window")
+                self.assertEqual(error.context_window["origin"], "local")
+                self.assertEqual(error.context_window["blocking_limit"], 93_000)
+                self.assertAlmostEqual(error.context_window["estimated_input_tokens"], 95_000, delta=2_000)
+                self.assertEqual(len(provider.requests), 1)
+
+    def test_cached_total_window_uses_the_new_sessions_output_reserve(self):
+        failure = ("status", 400, {}, {"error": {"message": "maximum context length is 128000 tokens"}})
+        with MockProvider([failure]) as provider, metacodes.Runtime(tools=()) as runtime:
+            def session(output):
+                profile = [dict(model="mock-model", max_input_tokens=1_000_000, max_tokens=output)]
+                return self.session(runtime, provider, model_capabilities=profile)
+
+            with session(32_000) as first:
+                self.assertEqual(first.run("x" * 400_000).model_error.context_window["origin"], "provider")
+                self.assertEqual(first.describe()["max_input_tokens"], 96_000)
+                self.assertEqual(len(provider.requests), 1)
+            with session(80_000) as second:
+                error = second.run("x" * 288_000).model_error
+                self.assertEqual(len(provider.requests), 1)
+                self.assertEqual(error.category, "context_window")
+                self.assertEqual(error.context_window["origin"], "local")
+                self.assertEqual(error.context_window["server_limit"], {"tokens": 128_000, "kind": "total"})
+                self.assertEqual(error.context_window["blocking_limit"], 45_000)
+                self.assertAlmostEqual(error.context_window["estimated_input_tokens"], 76_000, delta=2_000)
+                self.assertEqual(second.describe()["max_input_tokens"], 48_000)
+
+    def test_observation_advances_compaction_and_preserves_reported_admission_limit(self):
+        def failure(message):
+            return ("status", 400, {}, {"error": {"message": message}})
+
+        profile = [dict(model="mock-model", max_input_tokens=1_000_000)]
+        script = ([failure("prompt is too long: 300000 tokens > 64000 maximum"), ("text", "x" * 140_000)]
+                  + [("text", "ok")] * 5 + [failure("prompt is too long"), ("text", "summary"), ("text", "done")])
+        with MockProvider(script) as provider, metacodes.Runtime(tools=()) as runtime:
+            def session():
+                return self.session(runtime, provider, model_capabilities=profile)
+
+            with session() as first:
+                self.assertEqual(first.run("x" * 1_200_000).model_error.context_window["origin"], "provider")
+            with session() as history:
+                for _ in range(6):
+                    self.assertEqual(history.run("continue").stop_reason, "end_turn")
+                self.assertEqual(len(provider.requests), 7)
+                with session() as short:
+                    self.assertEqual(short.run("short").model_error.context_window["origin"], "provider")
+                self.assertEqual(len(provider.requests), 8)
+                with session() as fresh:
+                    error = fresh.run("x" * 1_200_000).model_error
+                    self.assertEqual(len(provider.requests), 8)
+                    self.assertEqual(error.category, "context_window")
+                    self.assertEqual(error.context_window["origin"], "local")
+                    self.assertEqual(error.context_window["server_limit"], {"tokens": 64_000, "kind": "input"})
+                    self.assertAlmostEqual(error.context_window["estimated_input_tokens"], 303_000, delta=2_000)
+                    report = fresh.describe()
+                    self.assertEqual(report["max_input_tokens"], 64_000)
+                    self.assertEqual(report["per_result_bytes"], 8192)
+                    self.assertEqual(report["per_turn_bytes"], 76_800)
+                events = []
+                self.assertEqual(history.run("continue", on_event=events.append).text, "done")
+                self.assertEqual(len(provider.requests), 10)
+                self.assertIn("Summarize this conversation", str(provider.requests[8]["messages"]))
+                compact, = [event["auto_compact"] for event in events if "auto_compact" in event]
+                self.assertLess(compact["before_tokens"], 64_000 - 13_000)
+                self.assertGreater(compact["dropped"], 0)
+
     def test_server_input_limit_survives_reapplying_the_host_profile(self):
         failure = ("status", 400, {}, {"error": {"type": "invalid_request_error",
                                                 "message": "prompt is too long: 300000 tokens > 64000 maximum"}})
