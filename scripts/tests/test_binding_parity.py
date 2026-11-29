@@ -51,6 +51,28 @@ class BindingParityTest(unittest.TestCase):
         path.write_text(json.dumps(manifest), encoding="utf-8")
         self.assertEqual(check(self.root), ["node mcp.describe: missing from manifest"])
 
+    def test_new_model_profile_field_requires_raw_bindings_and_manifests(self):
+        path = self.root / "sdk/metask/agentcore.h"
+        end = "} metask_agentcore_model_profile_v1;"
+        header = path.read_text(encoding="utf-8").replace(end, "    uint64_t new_limit;\n" + end)
+        path.write_text(header, encoding="utf-8")
+        key = "model_profile_v1.new_limit"
+        self.assertCountEqual(check(self.root), [
+            f"zig missing {key}", f"rust missing {key}",
+            f"node {key}: missing from manifest", f"python {key}: missing from manifest",
+        ])
+
+    def test_missing_model_capability_manifest_field(self):
+        key = "model_capability_v1.profile"
+        for language in ("node", "python"):
+            path = self.root / f"sdk/{language}/abi-coverage.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            del manifest[key]
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertCountEqual(check(self.root), [
+            f"node {key}: missing from manifest", f"python {key}: missing from manifest",
+        ])
+
     def test_every_run_options_field_is_required(self):
         header = (self.root / "sdk/metask/agentcore.h").read_text(encoding="utf-8")
         _, configs, _ = inventory(header)
