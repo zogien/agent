@@ -119,6 +119,34 @@ closes the prompt.
 A question ends with `InputAborted`. A permission prompt denies that call
 with a recoverable explanation, and the Run continues.
 
+Both `tool` and `streamTool` accept an optional positive integer `timeoutMs`.
+The deadline starts when the SDK dispatches the call, including time spent
+waiting for the JS thread. On expiry the model receives `HOST_FAILED` detail
+`<name> timed out`. The handler's `context.signal` aborts when JS can run,
+and the SDK discards a late result. A handler that starts after expiry
+receives an already-aborted signal. Omit `timeoutMs` for unlimited time.
+
+```js
+const { streamTool } = require('@zogien/agent-sdk');
+const exportRows = streamTool({
+  name: 'export_rows', mediaType: 'text', timeoutMs: 30000,
+  async handler({ rows }, { signal }, sink) {
+    for (const row of rows) {
+      signal.throwIfAborted();
+      await sink.write(row + '\n');
+    }
+  },
+  inputSchema: { type: 'object', properties: { rows: { type: 'array', items: { type: 'string' } } }, required: ['rows'] },
+});
+```
+
+Register the descriptor in `hostTools`. Use `text`, `json` or `binary` for
+`mediaType`. Each `await sink.write(chunk)` accepts a Buffer or UTF-8 string
+and rejects on a sink failure. Completion commits one artifact of up to
+128 MiB and returns its receipt to the model, which can use `ReadArtifact`
+to read a range. A thrown `ToolError` uses the same status and detail as
+a buffered tool and discards partial output.
+
 On macOS and Linux, load a pinned process tool package with
 `new Runtime({ processPlugins: [{ root: './review', layer: 'project' }] })`.
 The SDK resolves the package root against the current directory. Choose

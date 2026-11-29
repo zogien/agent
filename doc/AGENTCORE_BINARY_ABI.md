@@ -676,6 +676,13 @@ bounded UTF-8 ownership contract and is released exactly once; success detail
 is illegal. A callback should stop producing immediately after a non-OK sink
 status. `session_run_input` remains the callback quiescence boundary.
 
+Node's `streamTool` transfers each JS write to the waiting SDK callback
+thread and resolves the write promise after the sink responds. Python's
+`stream_tool` writes directly on that thread. In Node, an optional
+`timeoutMs` on either host tool form starts at dispatch to JavaScript.
+An expired call returns `HOST_FAILED` with UTF-8 detail `<name> timed out`
+and aborts the handler's signal. Late completions are discarded.
+
 Each contributed provider name is the reversible namespaced global tool name,
 is classified as native `execute`, and remains subject to Session selection,
 Permission, budget and abort. Permission identity uses the existing public
