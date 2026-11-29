@@ -23,6 +23,8 @@ pub const Code = enum {
     timeout,
     aborted,
     spawn_failed,
+    host_tool_failed,
+    host_tool_rejected,
     /// 会话工作目录进不去了(改名/删除):platform/process 的子进程报告通道认定的
     /// chdir 失败。换命令重试无意义 —— 每次 Bash 都在这个目录里起。
     working_dir_unavailable,
@@ -50,6 +52,8 @@ pub const Code = enum {
             .timeout => "timeout",
             .aborted => "aborted",
             .spawn_failed => "spawn_failed",
+            .host_tool_failed => "HostToolFailed",
+            .host_tool_rejected => "HostToolRejected",
             .working_dir_unavailable => "working_dir_unavailable",
             .path_traversal => "path_traversal",
             .invalid_args => "invalid_args",
@@ -130,6 +134,8 @@ const ErrorSpec = struct {
 };
 
 const ERROR_MAP = [_]ErrorSpec{
+    .{ .name = "HostToolFailed", .code = .host_tool_failed, .category = .system_error, .recoverable = true },
+    .{ .name = "HostToolRejected", .code = .host_tool_rejected, .category = .system_error, .recoverable = true },
     .{ .name = "JavaScriptError", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "SourceTooLarge", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "UnresolvedPromise", .code = .invalid_args, .category = .user_error, .recoverable = true },

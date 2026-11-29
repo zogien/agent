@@ -12519,6 +12519,8 @@ const RunInputProbe = struct {
     session: ?*wire.SessionHandle = null,
     on_stream: []const RunInputSubmission = &.{},
     on_ui: []const RunInputSubmission = &.{},
+    cancel_permission: bool = false,
+    cancelled_provenance: bool = false,
     hook: ?*const fn (*RunInputProbe, u64) void = null,
     /// Sees every known event, for tests that submit at a specific edge.
     event_hook: ?*const fn (*RunInputProbe, u64, sdk.CoreEvent) void = null,
@@ -12569,6 +12571,8 @@ const RunInputProbe = struct {
             .known => |known| known,
             .unknown => return wire.EVENT_CONTINUE,
         };
+        if (value == .permission_provenance and value.permission_provenance.callback_outcome == .user_cancelled)
+            self.cancelled_provenance = true;
         if (self.event_hook) |hook| hook(self, run.run_id, value);
         switch (value) {
             .output_segment_begin => |segment| if (segment.turn == 1 and !self.streamed) {
@@ -12597,6 +12601,7 @@ const RunInputProbe = struct {
             .permission => |value| value,
             else => return wire.UI_FATAL,
         };
+        if (self.cancel_permission) return wire.UI_CANCELLED;
         // Input submitted while the approval waits is queued; it never stands
         // in for the answer, which this callback still gives.
         if (!self.ui_submitted) {
@@ -12734,6 +12739,33 @@ fn runInputApi() !sdk.Api {
 fn requestBody(server: *harness.MockServer, index: usize) ![]const u8 {
     const captured = server.requestAt(index) orelse return error.MissingProviderRequest;
     return captured.body();
+}
+
+test "L2 cancelled permission denies only that tool call" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bodies = [_][]const u8{ HOST_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(std.testing.allocator);
+    defer std.testing.allocator.free(url);
+    var probe = RunInputProbe{ .api = try runInputApi(), .cancel_permission = true };
+    var fixture: RunInputFixture = undefined;
+    try fixture.init(root, url, &probe, null);
+    defer fixture.deinit();
+
+    var result: wire.RunResultV1 = undefined;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(1, "invoke HostEcho", &result));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(probe.cancelled_provenance);
+    try std.testing.expectEqual(@as(u32, 0), probe.host_calls);
+    const body = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, body, "'HostEcho' did not run: an interrupt or a close cancelled its permission request before anyone answered. The user did not decline it; you may offer to ask again.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\\\"recoverable\\\":true") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(2, "continue", &result));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
 }
 
 test "L2 Revision 20 input submitted during the stream and during a Permission wait joins the next request in order (#270)" {
