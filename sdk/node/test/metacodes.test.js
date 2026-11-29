@@ -485,6 +485,33 @@ test('checkpoint restores history, Run identity and readable tool artifacts in a
   await assert.rejects(fresh.restoreSession(snapshot, options), /integrity/);
 });
 
+test('checkpoint limits reach the codec on export and restore', { skip }, async t => {
+  const provider = await withProvider(t, [['text', 'saved'], ['text', 'continued']]);
+  const { session, runtime } = open(t, { tools: [] }, provider, workspace(t));
+  await session.run([{ type: 'text', text: 'a'.repeat(200) }, { type: 'text', text: 'b'.repeat(200) }]);
+  const root = workspace(t);
+  const snapshot = path.join(root, 'snapshot');
+  for (const limits of [
+    { hardBytes: 256 }, { maxSectionBytes: 256, maxStringBytes: 256 },
+    { maxStringBytes: 100 }, { maxMessages: 1 }, { maxBlocksPerMessage: 1n },
+    { hardBytes: (1n << 30n) + 1n }, { chunkBytes: (1 << 20) + 1 },
+  ]) {
+    await assert.rejects(session.exportCheckpoint(snapshot, { limits }), { code: 'RESOURCE_LIMIT' });
+    assert.equal(fs.existsSync(snapshot), false);
+  }
+  const standard = await session.exportCheckpoint(snapshot);
+  const smallChunks = path.join(root, 'small-chunks');
+  const chunked = await session.exportCheckpoint(smallChunks, { limits: { chunkBytes: 7 } });
+  assert.ok(chunked.chunkCount > standard.chunkCount);
+  session.close();
+  const options = { workspace: workspace(t), baseUrl: provider.baseUrl, apiKey: 'test' };
+  await assert.rejects(runtime.restoreSession(smallChunks, { ...options, limits: { hardBytes: 256 } }),
+    { code: 'RESOURCE_LIMIT' });
+  const restored = await runtime.restoreSession(smallChunks, options);
+  assert.equal((await restored.run('continue')).text, 'continued');
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /a{200}/);
+});
+
 test('checkpoint export reports an artifact the session references but no longer stores', { skip }, async (t) => {
   const bytes = 'y'.repeat(180000) + 'vanished-result';
   const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -1029,6 +1056,31 @@ test('submit hands the active Run more input', { skip, timeout: TIMEOUT }, async
   assert.match(JSON.stringify(provider.requests[1].messages), /and mention the weather/);
 });
 
+test('submitted input IDs correlate adoption within each Run', { skip, timeout: TIMEOUT }, async t => {
+  const runs = require('../../fixtures/submitted-input-ids.json');
+  const provider = await withProvider(t, runs.flatMap(() => [['tool', 'send', {}], ['text', 'done']]));
+  let requested, receipts;
+  const send = metacodes.tool({ name: 'send', handler: () => {
+    for (const id of requested) {
+      try { receipts.push(id === null ? session.submit('auto') : session.submit('chosen', { inputId: id })); }
+      catch (error) { receipts.push(error.code); }
+    }
+    return 'sent';
+  } });
+  const { session } = open(t, { tools: [], hostTools: [send] }, provider, workspace(t), { permissionMode: 'full_access' });
+  for (const run of runs) {
+    requested = run.requested;
+    receipts = [];
+    const adopted = [];
+    const result = await session.run('send inputs', { onEvent: event => {
+      if (event.input_adopted) adopted.push(event.input_adopted.input_id);
+    } });
+    assert.equal(result.stopReason, 'end_turn');
+    assert.deepEqual(receipts, run.receipts);
+    assert.deepEqual(adopted, run.adopted.map(BigInt));
+  }
+});
+
 test('updateCredential from a tool changes the next request', { skip, timeout: TIMEOUT }, async (t) => {
   let session;
   const rotate = metacodes.tool({
@@ -1323,6 +1375,20 @@ test('compact summarizes prior messages on a worker thread', { skip, timeout: TI
   assert.ok(provider.requests.at(-1).messages.length < provider.requests[HISTORY_RUNS - 1].messages.length);
   assert.match(JSON.stringify(provider.requests.at(-1).messages), /short summary/);
   assert.doesNotMatch(JSON.stringify(provider.requests.at(-1).messages), /A{128}/);
+});
+
+test('compact accepts host IDs and can continue after a rejected ID', { skip }, async t => {
+  const provider = await withProvider(t, [['text', 'continued']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  await session.compact({ compactId: 7 });
+  assert.equal(session.describe().last_compact_id, 7n);
+  await session.compact();
+  assert.equal(session.describe().last_compact_id, 8n);
+  await assert.rejects(session.compact({ compactId: 3n }), { code: 'STALE_COMPACT' });
+  await assert.rejects(session.compact({ compactId: 0 }), { code: 'INVALID_ARGUMENT' });
+  await session.compact();
+  assert.equal(session.describe().last_compact_id, 9n);
+  assert.equal((await session.run('continue')).text, 'continued');
 });
 
 test('abortCompact cancels a pending summary while JS remains responsive', { skip, timeout: TIMEOUT }, async t => {

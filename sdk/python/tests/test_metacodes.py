@@ -1096,6 +1096,31 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual((result.input_accepted, result.input_adopted), (1, 1))
         self.assertIn("and mention the weather", str(provider.requests[1]["messages"]))
 
+    def test_submitted_input_ids_correlate_adoption_within_each_run(self):
+        fixture = Path(__file__).resolve().parents[2] / "fixtures/submitted-input-ids.json"
+        runs = json.loads(fixture.read_text(encoding="utf-8"))
+
+        @metacodes.tool()
+        def send(_arguments):
+            for input_id in run["requested"]:
+                try:
+                    sequence = session.submit("auto") if input_id is None else session.submit("chosen", input_id=input_id)
+                    receipts.append(sequence)
+                except metacodes.AgentCoreError as error:
+                    receipts.append(error.status_name)
+            return "sent"
+
+        script = [("tool", "send", {}), ("text", "done")] * len(runs)
+        with MockProvider(script) as provider, metacodes.Runtime(tools=(), host_tools=[send]) as runtime:
+            session = self.session(runtime, provider, permission_mode="full_access")
+            for run in runs:
+                events, receipts = [], []
+                result = session.run("send inputs", on_event=events.append)
+                self.assertEqual(result.stop_reason, "end_turn")
+                self.assertEqual(receipts, run["receipts"])
+                adopted = [event["input_adopted"]["input_id"] for event in events if "input_adopted" in event]
+                self.assertEqual(adopted, run["adopted"])
+
     def test_update_credential_from_a_tool_changes_the_next_request(self) -> None:
         @metacodes.tool(
             description="Rotate the provider key.",
