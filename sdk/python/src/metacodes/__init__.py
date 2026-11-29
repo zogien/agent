@@ -22,6 +22,8 @@ from ._client import (
     Session,
     SessionDescription,
     Tool,
+    ToolContext,
+    ToolError,
     UiRequest,
     tool,
 )
@@ -42,6 +44,8 @@ __all__ = [
     "Session",
     "SessionDescription",
     "Tool",
+    "ToolContext",
+    "ToolError",
     "UiRequest",
     "candidate_library_paths",
     "tool",

@@ -8,6 +8,8 @@ import os
 import queue
 import threading
 import time
+from contextvars import ContextVar
+from enum import Enum
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypedDict, Union
@@ -184,6 +186,25 @@ _API_KEY_ENV = {
 }
 
 
+class ToolError(Exception):
+    def __init__(self, text: str, *, rejected: bool = False):
+        super().__init__(text)
+        self.rejected = rejected
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    session_id: str
+    run_id: int
+
+    @staticmethod
+    def current() -> "ToolContext":
+        return _tool_context.get()
+
+
+_tool_context: ContextVar[ToolContext] = ContextVar("metacodes_tool_context")
+
+
 @dataclass
 class Tool:
     """A tool the embedding program implements in Python.
@@ -219,6 +240,10 @@ def tool(
     return wrap
 
 
+class _UiOutcome(Enum):
+    CANCELLED = "cancelled"
+
+
 @dataclass
 class UiRequest:
     """A request the agent needs answered: a permission or a question."""
@@ -240,6 +265,9 @@ class UiRequest:
                 raise ValueError("this request offers no session-scoped answer")
             response["rule_id"] = candidate["rule_id"]
         return response
+
+    def cancel(self) -> _UiOutcome:
+        return _UiOutcome.CANCELLED
 
     def allow_once(self) -> Dict[str, Any]:
         return self._permission("allow_once")
@@ -293,6 +321,11 @@ class RunResult:
     input_accepted: int = 0
     input_adopted: int = 0
     model_error: Optional[ModelError] = None
+    run_id: int = 0
+    checkpoint_outcome: str = 'none'
+    durable_usage_bytes: int = 0
+    required_checkpoint_bytes: int = 0
+    compaction_recommended: bool = False
 
 
 class _RunState:
@@ -363,6 +396,7 @@ class Runtime:
         library: Optional[str] = None,
         preview: bool = False,
         enable_teams: bool = False,
+        process_plugins: Sequence[dict] = (),
     ) -> None:
         if not isinstance(preview, bool):
             raise TypeError("preview must be a boolean")
@@ -410,8 +444,21 @@ class Runtime:
             config.host_tool_count = len(tool_structs)
         handle = ctypes.c_void_p()
         diagnostic = n.OwnedBytes()
+        if len(process_plugins) > 64:
+            raise ValueError("process_plugins allows up to 64 sources")
+        sources = (n.ProcessPluginSource * len(process_plugins))()
+        plugin_arena = n.ViewArena()
+        layers = ("builtin", "personal", "project", "session", "managed")
+        for source, spec in zip(sources, process_plugins):
+            if not spec["root"] or spec["layer"] not in layers:
+                raise ValueError("invalid process plugin root or layer")
+            source.struct_size = ctypes.sizeof(n.ProcessPluginSource)
+            source.root = plugin_arena.view(str(Path(spec["root"]).resolve()))
+            source.layer_code = layers.index(spec["layer"]) + 1
+        plugins = n.RuntimePluginConfig(struct_size=ctypes.sizeof(n.RuntimePluginConfig),
+                                        process_plugins=sources, process_plugin_count=len(sources))
         status = self._lib.api.runtime.contents.create(
-            ctypes.byref(config), None, ctypes.byref(handle), ctypes.byref(diagnostic)
+            ctypes.byref(config), ctypes.byref(plugins) if sources else None, ctypes.byref(handle), ctypes.byref(diagnostic)
         )
         self._lib.check("runtime.create", status, diagnostic)
         self._handle = handle
@@ -438,7 +485,12 @@ class Runtime:
     def _make_execute(self, host_tool: Tool) -> Callable[..., int]:
         def execute(_ctx: Any, run: Any, arguments: n.BytesView, out: Any) -> int:
             with _InCallback(run.contents.session if run else None):
-                return run_tool(arguments, out)
+                context = ToolContext(n.view_bytes(run.contents.session_id).decode(), run.contents.run_id)
+                token = _tool_context.set(context)
+                try:
+                    return run_tool(arguments, out)
+                finally:
+                    _tool_context.reset(token)
 
         def run_tool(arguments: n.BytesView, out: Any) -> int:
             try:
@@ -448,6 +500,9 @@ class Runtime:
                 text = value if isinstance(value, str) else json.dumps(value)
                 self._publish(out.contents, text.encode("utf-8"))
                 return n.HOST_OK
+            except ToolError as error:
+                self._publish(out.contents, str(error).encode("utf-8"))
+                return n.HOST_REJECTED if error.rejected else n.HOST_FAILED
             except Exception as error:  # the model sees the message as a tool error
                 message = "%s: %s" % (type(error).__name__, error)
                 self._publish(out.contents, message.encode("utf-8"))
@@ -602,7 +657,7 @@ class Session:
         ask: Sequence[str] = (),
         deny: Sequence[str] = (),
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
-        on_ui_request: Optional[Callable[[UiRequest], Optional[Dict[str, Any]]]] = None,
+        on_ui_request: Optional[Callable[[UiRequest], Union[Dict[str, Any], _UiOutcome, None]]] = None,
     ) -> None:
         if provider not in n.PROVIDERS:
             raise ValueError("provider must be one of %s" % ", ".join(n.PROVIDERS))
@@ -759,6 +814,8 @@ class Session:
             else:
                 request = UiRequest("permission", data.get("permission", data))
             answer = self._on_ui_request(request)
+            if answer is _UiOutcome.CANCELLED:
+                return n.UI_CANCELLED
             if answer is None:
                 return n.UI_UNAVAILABLE
             encoded = json.dumps(answer).encode("utf-8")
@@ -803,6 +860,7 @@ class Session:
         self,
         prompt: RunInput,
         *,
+        run_id: Optional[int] = None,
         max_turns: Optional[int] = None,
         stream_retry_budget: int = 0,
         time_context: str = "system",
@@ -862,8 +920,10 @@ class Session:
                 options.context_blocks, options.context_block_count = blocks, len(blocks)
             result = n.RunResult(struct_size=ctypes.sizeof(n.RunResult))
             diagnostic = n.OwnedBytes()
-            run_id = self._next_run_id
-            self._next_run_id += 1
+            run_id = _integer64(self._next_run_id if run_id is None else run_id)
+            if run_id < self._next_run_id:
+                raise ValueError('run_id must be positive and strictly increasing')
+            self._next_run_id = run_id + 1
             self._state = _RunState()
             self._run_on_event = on_event
             self._callback_error = None
@@ -916,10 +976,15 @@ class Session:
             input_accepted=result.input_accepted_count,
             input_adopted=result.input_adopted_count,
             model_error=state.model_error,
+            run_id=run_id,
+            checkpoint_outcome=n.CHECKPOINT_OUTCOMES[result.checkpoint_outcome_code],
+            durable_usage_bytes=result.durable_usage_bytes,
+            required_checkpoint_bytes=result.required_checkpoint_bytes,
+            compaction_recommended=bool(result.result_flags & n.RUN_RESULT_COMPACTION_RECOMMENDED),
         )
 
     def stream(
-        self, prompt: RunInput, *, max_turns: Optional[int] = None, stream_retry_budget: int = 0,
+        self, prompt: RunInput, *, run_id: Optional[int] = None, max_turns: Optional[int] = None, stream_retry_budget: int = 0,
         time_context: str = "system", utc_offset_minutes: int = 0, context_blocks: Sequence[dict] = (),
     ) -> "EventStream":
         """Run ``prompt`` on a background thread and iterate over its events.
@@ -928,7 +993,7 @@ class Session:
         ``stream.result`` holds the :class:`RunResult`. ``stream_retry_budget``
         is :meth:`run`'s.
         """
-        return EventStream(self, prompt, max_turns, stream_retry_budget, time_context=time_context,
+        return EventStream(self, prompt, max_turns, stream_retry_budget, run_id=run_id, time_context=time_context,
                            utc_offset_minutes=utc_offset_minutes, context_blocks=context_blocks)
 
     def abort(self) -> None:
@@ -1167,7 +1232,7 @@ class EventStream:
 
     def __init__(
         self, session: Session, prompt: RunInput, max_turns: Optional[int], stream_retry_budget: int = 0,
-        *, time_context: str = "system", utc_offset_minutes: int = 0, context_blocks: Sequence[dict] = (),
+        *, run_id: Optional[int] = None, time_context: str = "system", utc_offset_minutes: int = 0, context_blocks: Sequence[dict] = (),
     ) -> None:
         self.result: Optional[RunResult] = None
         self._queue: "queue.Queue[Any]" = queue.Queue()
@@ -1178,6 +1243,7 @@ class EventStream:
             try:
                 self.result = session.run(
                     prompt,
+                    run_id=run_id,
                     max_turns=max_turns,
                     stream_retry_budget=stream_retry_budget,
                     time_context=time_context,

@@ -7,6 +7,7 @@ METACODES_PY_SDK_REQUIRE_LIB=1, which CI sets so a missing library fails.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -60,6 +61,84 @@ class PythonSdkTest(unittest.TestCase):
             self.assertIn("UTC+05:45", user)
             self.assertIn("requested change", user)
             self.assertEqual(len(provider.requests), 2)
+
+    def test_host_run_ids_reach_tool_context(self):
+        ids = []
+
+        @metacodes.tool()
+        def record(_):
+            ids.append(metacodes.ToolContext.current().run_id)
+            return "ok"
+
+        script = [("tool", "record", {}), ("echo",)] * 2 + [("text", "ok")]
+        with MockProvider(script) as provider, metacodes.Runtime(tools=[], host_tools=[record]) as runtime:
+            session = self.session(runtime, provider, permission_mode="full_access")
+            stream = session.stream("first", run_id=5)
+            list(stream)
+            self.assertEqual(stream.result.run_id, 5)
+            self.assertEqual(session.run("next").run_id, 6)
+            self.assertEqual(ids, [5, 6])
+            with self.assertRaisesRegex(ValueError, "strictly increasing"):
+                session.run("stale", run_id=3)
+            self.assertEqual(session.run("again").run_id, 7)
+
+    def test_typed_host_tool_failures(self):
+        detail = 'line 1\n引号 " and NUL \0'
+        errors = [metacodes.ToolError(detail, rejected=True), metacodes.ToolError(detail), ValueError("ordinary")]
+
+        @metacodes.tool()
+        def broken(_):
+            raise errors.pop(0)
+
+        script = [("tool", "broken", {}), ("echo",)] * 3
+        with MockProvider(script) as provider, metacodes.Runtime(tools=[], host_tools=[broken]) as runtime:
+            session = self.session(runtime, provider, permission_mode="full_access")
+            for code, text in [("HostToolRejected", detail), ("HostToolFailed", detail), ("HostToolFailed", "ValueError: ordinary")]:
+                self.assertEqual(session.run("try").stop_reason, "end_turn")
+                error = json.loads(last_tool_result(provider.requests[-1]))["error"]
+                self.assertEqual((error["code"], error["detail"]), (code, text))
+
+    @unittest.skipIf(os.name == "nt", "AgentCore process plugins require POSIX")
+    def test_process_plugin(self):
+        name = "acme_dreview__Echo"
+        root = os.path.relpath(Path(__file__).resolve().parents[2] / "fixtures/process-echo")
+        with MockProvider([("tool", name, {}), ("echo",)]) as provider:
+            with metacodes.Runtime(tools=[], process_plugins=[{"root": root, "layer": "project"}]) as runtime:
+                session = self.session(runtime, provider, tools=[name], permission_mode="full_access")
+                self.assertEqual(session.run("call").text, "saw: process fixture reply")
+                self.assertIn(name, [t["name"] for t in provider.requests[0]["tools"]])
+
+    def test_checkpoint_pressure_and_recommendation(self):
+        budget = dict(hard_bytes=32768, soft_bytes=256, input_cap_bytes=512, provider_request_cap_bytes=16384,
+                      tool_result_cap_bytes=512, mcp_result_cap_bytes=512, audit_reserve_bytes=512, terminal_reserve_bytes=512)
+        with MockProvider([("text", "X" * 1000)] * 2) as provider, metacodes.Runtime(tools=[]) as runtime:
+            for cap, outcome in [(32, "resource_limit"), (5000, "none")]:
+                session = self.session(runtime, provider, durable_budget=dict(budget, provider_result_cap_bytes=cap))
+                result = session.run("hi")
+                self.assertEqual(result.checkpoint_outcome, outcome)
+                self.assertEqual(result.required_checkpoint_bytes > 0, outcome == "resource_limit")
+                self.assertGreaterEqual(result.durable_usage_bytes, 256)
+                self.assertTrue(result.compaction_recommended)
+
+    def test_ui_cancel_reaches_the_model(self):
+        question = {"question": "Which?", "header": "Colour", "multiSelect": False,
+                    "options": [{"label": "Red", "description": "warm"}, {"label": "Blue", "description": "cool"}]}
+        for name, args in [("Write", {"file_path": "cancel.txt", "content": "x"}),
+                           ("AskUserQuestion", {"questions": [question]})]:
+            with MockProvider([("tool", name, args), ("echo",), ("text", "next")]) as provider:
+                with metacodes.Runtime(tools=[name]) as runtime:
+                    session = self.session(runtime, provider, on_ui_request=lambda request: request.cancel())
+                    self.assertEqual(session.run("try").stop_reason, "end_turn")
+                    text = last_tool_result(provider.requests[-1])
+                    if name == "Write":
+                        error = json.loads(text)["error"]
+                        self.assertEqual(error["code"], "permission_denied")
+                        self.assertEqual(error["detail"], "'Write' did not run: an interrupt or a close cancelled its permission request before anyone answered. The user did not decline it; you may offer to ask again.")
+                        self.assertTrue(error["recoverable"])
+                        self.assertFalse((self.root / "cancel.txt").exists())
+                    else:
+                        self.assertIn("InputAborted", text)
+                    self.assertEqual(session.run("continue").text, "next")
 
     def test_goal_lifecycle_and_continuation(self):
         with MockProvider([("text", "progress")]) as provider, metacodes.Runtime(tools=()) as runtime:

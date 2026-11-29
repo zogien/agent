@@ -484,6 +484,8 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.host_tool_count = host_count;
     config.preview = preview ? 1 : 0;
     metask_agentcore_mcp_catalog_limits_v1 limits = {.struct_size = sizeof(limits)};
+    metask_agentcore_process_plugin_source_v1 sources[METASK_AGENTCORE_MAX_PROCESS_PLUGIN_SOURCES_V1] = {0};
+    metask_agentcore_runtime_plugin_config_v1 plugins = {.struct_size = sizeof(plugins)};
     if (argc == 4) {
         napi_value opts = argv[3], catalog = node_field(env, opts, "limits");
         napi_valuetype type;
@@ -496,13 +498,31 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
             napi_throw_type_error(env, NULL, "invalid runtime MCP or team options");
             goto fail;
         }
+        napi_value array = node_field(env, opts, "plugins");
+        uint32_t count;
+        if (!array || napi_get_array_length(env, array, &count) != napi_ok || count > METASK_AGENTCORE_MAX_PROCESS_PLUGIN_SOURCES_V1) {
+            napi_throw_type_error(env, NULL, "invalid process plugin list");
+            goto fail;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            napi_value item;
+            sources[i].struct_size = sizeof(sources[i]);
+            if (napi_get_element(env, array, i, &item) != napi_ok ||
+                !get_property_u32(env, item, "layer", &sources[i].layer_code) ||
+                !buffer_view(env, item, "root", &sources[i].root)) {
+                napi_throw_type_error(env, NULL, "invalid process plugin source");
+                goto fail;
+            }
+        }
+        plugins.process_plugins = count ? sources : NULL;
+        plugins.process_plugin_count = count;
         config.enable_teams = teams;
         config.mcp_catalog_limits = type == napi_null ? NULL : &limits;
         config.mcp_servers = servers.items;
         config.mcp_server_count = servers.count;
     }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
+    uint32_t status = g_api->runtime->create(&config, plugins.process_plugin_count ? &plugins : NULL, &runtime->handle, &diagnostic);
     free_servers(&servers);
     free_list(&builtin);
     free(host_tools);
@@ -969,6 +989,12 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         } else {
             napi_create_uint32(env, message->result.stop_reason_code, &value);
             napi_set_named_property(env, result, "stopReasonCode", value);
+            napi_create_uint32(env, message->result.checkpoint_outcome_code, &value);
+            node_set_field(env, result, "checkpointOutcomeCode", value);
+            napi_get_boolean(env, (message->result.result_flags & METASK_AGENTCORE_RUN_RESULT_COMPACTION_RECOMMENDED) != 0, &value);
+            node_set_field(env, result, "compactionRecommended", value);
+            node_set_field(env, result, "durableUsageBytes", node_unsigned(env, message->result.durable_usage_bytes));
+            node_set_field(env, result, "requiredCheckpointBytes", node_unsigned(env, message->result.required_checkpoint_bytes));
             napi_create_uint32(env, message->result.turns, &value);
             napi_set_named_property(env, result, "turns", value);
             napi_create_uint32(env, message->result.tool_calls, &value);
@@ -1107,9 +1133,19 @@ static napi_value session_export(napi_env env, napi_callback_info info) {
     metask_agentcore_checkpoint_export_result_v1 result = {.struct_size = sizeof(result)};
     metask_agentcore_owned_bytes_v1 diagnostic = {0};
     uint32_t status = g_api->session_control->export_checkpoint(session->handle, &config, &result, &diagnostic);
-    if (status) throw_status(env, "session.export_checkpoint", status, &diagnostic);
-    else g_api->buffer_release(&diagnostic);
-    return NULL;
+    if (status) {
+        throw_status(env, "session.export_checkpoint", status, &diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&diagnostic);
+    napi_value report, digest;
+    if (napi_create_object(env, &report) != napi_ok ||
+        napi_create_buffer_copy(env, sizeof(result.digest), result.digest, NULL, &digest) != napi_ok) return NULL;
+    node_set_field(env, report, "digest", digest);
+    node_set_field(env, report, "generation", node_unsigned(env, result.checkpoint_generation));
+    node_set_field(env, report, "totalBytes", node_unsigned(env, result.total_bytes));
+    node_set_field(env, report, "chunkCount", node_unsigned(env, result.chunk_count));
+    return report;
 }
 
 typedef struct {

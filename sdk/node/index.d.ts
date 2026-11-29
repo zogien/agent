@@ -30,9 +30,15 @@ export function tool<Args = Record<string, unknown>>(spec: {
   handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
 }): Tool<Args>;
 
+export class ToolError extends Error {
+  constructor(text: string, options?: { rejected?: boolean });
+  readonly rejected: boolean;
+}
+
 export class UiRequest {
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
+  cancel(): object;
   allowOnce(): object;
   allowSession(): object;
   denyOnce(): object;
@@ -73,6 +79,10 @@ export interface RunResult {
   runId: bigint;
   text: string;
   stopReason: string;
+  checkpointOutcome: 'none' | 'budget_required' | 'budget_exhausted' | 'resource_limit';
+  durableUsageBytes: bigint;
+  requiredCheckpointBytes: bigint;
+  compactionRecommended: boolean;
   turns: number;
   toolCalls: number;
   usage: {
@@ -159,6 +169,7 @@ export interface SessionOptions {
 }
 
 export interface RunOptions {
+  runId?: number | bigint;
   timeContext?: 'system' | 'utc_offset' | 'off';
   utcOffsetMinutes?: number;
   contextBlocks?: readonly { label: string; text: string }[];
@@ -192,6 +203,10 @@ export interface SessionDescription extends Record<string, unknown> {
 }
 
 export interface CheckpointExport {
+  generation: bigint;
+  totalBytes: bigint;
+  chunkCount: bigint;
+  digest: string;
   missingArtifacts: string[];
 }
 
@@ -236,6 +251,7 @@ export class Session {
 }
 
 export interface RuntimeOptions {
+  processPlugins?: readonly { root: string; layer: 'builtin' | 'personal' | 'project' | 'session' | 'managed' }[];
   enableTeams?: boolean;
   mcpServers?: readonly McpServer[];
   mcpCatalogLimits?: { maxServers: number; maxNamespaceBytes: number; maxIssues: number };

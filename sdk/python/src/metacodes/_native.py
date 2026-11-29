@@ -86,8 +86,12 @@ EVENT_CONTINUE = 0
 EVENT_FATAL = 1
 UI_ANSWERED = 0
 UI_UNAVAILABLE = 1
+UI_CANCELLED = 3
 HOST_OK = 0
 HOST_FAILED = 1
+HOST_REJECTED = 2
+RUN_RESULT_COMPACTION_RECOMMENDED = 1
+CHECKPOINT_OUTCOMES = ('none', 'budget_required', 'budget_exhausted', 'resource_limit')
 MAX_TURNS = 1000
 # Revision 28: RunOptions.stream_retry_budget runs from 0 to this.
 MAX_STREAM_RETRY_BUDGET = 8
@@ -148,6 +152,27 @@ class HostTool(ctypes.Structure):
         ("execute", HostExecuteFn),
         ("release_result", HostReleaseFn),
         ("reserved", ctypes.c_uint64 * 2),
+    ]
+
+
+class ProcessPluginSource(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("layer_code", ctypes.c_uint32),
+        ("root", BytesView),
+        ("reserved", ctypes.c_uint64 * 3),
+    ]
+
+
+class RuntimePluginConfig(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("process_plugins", ctypes.POINTER(ProcessPluginSource)),
+        ("process_plugin_count", ctypes.c_uint64),
+        ("host_stream_tools", ctypes.c_void_p),
+        ("host_stream_tool_count", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 4),
     ]
 
 
@@ -378,7 +403,7 @@ _DIAG = ctypes.POINTER(OwnedBytes)
 RuntimeCreateFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32,
     ctypes.POINTER(RuntimeConfig),
-    _P,
+    ctypes.POINTER(RuntimePluginConfig),
     ctypes.POINTER(ctypes.c_void_p),
     _DIAG,
 )
