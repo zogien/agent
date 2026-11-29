@@ -46,3 +46,20 @@ jobs:
         run: |
           node sdk/node/scripts/build.js --target ${{ matrix.target }} --artifact zig-out/node-addons
           node --test sdk/node/test/metacodes.test.js
+      - name: Test the Python SDK with the built library
+        shell: python
+        env:
+          METACODES_PY_SDK_REQUIRE_LIB: '1'
+          PYTHONPATH: sdk/python/src
+        run: |
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          manifest_path, = Path("zig-out/agentcore").glob("*/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          library = manifest_path.parent / manifest["shared_library"]["path"]
+          os.environ["METACODES_AGENTCORE_LIB"] = str(library.resolve(strict=True))
+          subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "sdk/python/tests"], check=True)

@@ -5,7 +5,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIGS = ("runtime_config_v1", "session_host_config_v1", "session_create_config_v1", "run_options_v1", "run_input_v1")
+CONFIGS = (
+    "runtime_config_v1", "session_host_config_v1", "session_create_config_v1",
+    "model_capability_v1", "model_profile_v1", "run_options_v1", "run_input_v1",
+)
 
 
 def inventory(header):
