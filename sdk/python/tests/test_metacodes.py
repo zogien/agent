@@ -101,6 +101,19 @@ class PythonSdkTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             metacodes.ToolError("invalid", rejected=True)
 
+    def test_stream_tool_text_utf8_receipt_and_rejected_text(self):
+        def write(_, sink):
+            sink.write("雪" * (64 * 1024))
+
+        schema = {"type": "object"}
+        with self.assertRaises(ValueError):
+            metacodes.stream_tool("spool", "Write text", schema, "text", write)
+        tool = metacodes.stream_tool("spool", "Write text", schema, "text_utf8", write)
+        with MockProvider([("tool", "spool", {}), ("echo",)]) as provider, metacodes.Runtime(tools=[], host_tools=[tool]) as runtime:
+            session = self.session(runtime, provider, permission_mode="full_access")
+            self.assertEqual(session.run("write").stop_reason, "end_turn")
+            self.assertEqual(json.loads(last_tool_result(provider.requests[1]))["media_type"], "text/plain; charset=utf-8")
+
     def test_stream_tool_artifact_can_be_read_by_model(self):
         fixture_path = Path(__file__).resolve().parents[2] / "fixtures/host-tool-stream.json"
         fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
@@ -152,7 +165,7 @@ class PythonSdkTest(unittest.TestCase):
                 errors.append(str(error))
                 raise
 
-        tool = metacodes.stream_tool("spool", "Write in chunks", {"type": "object"}, "text", spool)
+        tool = metacodes.stream_tool("spool", "Write in chunks", {"type": "object"}, "text_utf8", spool)
         with MockProvider([("tool", "spool", {}), ("text", "again")]) as provider:
             with metacodes.Runtime(tools=[], host_tools=[tool]) as runtime:
                 session = self.session(runtime, provider, permission_mode="full_access")

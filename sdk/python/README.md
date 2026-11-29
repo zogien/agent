@@ -116,12 +116,12 @@ def export_rows(arguments, sink):
 
 schema = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "string"}}},
           "required": ["rows"]}
-export = metacodes.stream_tool("export_rows", "Export rows", schema, "text", export_rows)
+export = metacodes.stream_tool("export_rows", "Export rows", schema, "text_utf8", export_rows)
 runtime = metacodes.Runtime(host_tools=[export])
 ```
 
 `stream_tool(name, description, input_schema, media_type, handler)` accepts
-`text`, `json` or `binary` for `media_type`. Call `sink.write(data)` on the
+`text_utf8`, `json` or `binary` for `media_type`. Call `sink.write(data)` on the
 synchronous handler's thread with bytes or a UTF-8 string. A failed write
 raises an exception. On success the model receives an artifact receipt
 with the SHA-256 and length, and can read ranges with `ReadArtifact`.

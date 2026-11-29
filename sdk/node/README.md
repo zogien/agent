@@ -129,7 +129,7 @@ receives an already-aborted signal. Omit `timeoutMs` for unlimited time.
 ```js
 const { streamTool } = require('@zogien/agent-sdk');
 const exportRows = streamTool({
-  name: 'export_rows', mediaType: 'text', timeoutMs: 30000,
+  name: 'export_rows', mediaType: 'text_utf8', timeoutMs: 30000,
   async handler({ rows }, { signal }, sink) {
     for (const row of rows) {
       signal.throwIfAborted();
@@ -140,7 +140,7 @@ const exportRows = streamTool({
 });
 ```
 
-Register the descriptor in `hostTools`. Use `text`, `json` or `binary` for
+Register the descriptor in `hostTools`. Use `text_utf8`, `json` or `binary` for
 `mediaType`. Each `await sink.write(chunk)` accepts a Buffer or UTF-8 string
 and rejects on a sink failure. Completion commits one artifact of up to
 128 MiB and returns its receipt to the model, which can use `ReadArtifact`

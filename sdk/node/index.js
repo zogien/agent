@@ -234,8 +234,8 @@ function toolTimeout(ms) {
 }
 
 function streamMediaCode(mediaType) {
-  const code = ['text', 'json', 'binary'].indexOf(mediaType) + 1;
-  if (!code) throw new TypeError('mediaType must be text, json or binary');
+  const code = ['text_utf8', 'json', 'binary'].indexOf(mediaType) + 1;
+  if (!code) throw new TypeError('mediaType must be text_utf8, json or binary');
   return code;
 }
 

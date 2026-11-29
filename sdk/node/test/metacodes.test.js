@@ -641,7 +641,7 @@ test('tool deadlines include time queued behind synchronous JavaScript', { skip 
       aborted = signal.aborted;
       return 'handler value';
     } };
-    const ticket = stream ? metacodes.streamTool({ ...spec, mediaType: 'text' }) : metacodes.tool(spec);
+    const ticket = stream ? metacodes.streamTool({ ...spec, mediaType: 'text_utf8' }) : metacodes.tool(spec);
     const provider = await withProvider(t, [['tool', 'ticket', {}], ['echo']]);
     const { session } = open(t, { tools: [], hostTools: [ticket] }, provider, workspace(t), { permissionMode: 'full_access' });
     const result = await session.run('call ticket', { onEvent(event) {
@@ -665,7 +665,7 @@ test('tool deadlines include time queued behind synchronous JavaScript', { skip 
 test('a running stream handler observes deadline cancellation and loses its sink', { skip, timeout: 10000 }, async t => {
   let signalObserved;
   const observed = new Promise(resolve => { signalObserved = resolve; });
-  const slow = metacodes.streamTool({ name: 'slow', mediaType: 'text', timeoutMs: 1000,
+  const slow = metacodes.streamTool({ name: 'slow', mediaType: 'text_utf8', timeoutMs: 1000,
     async handler(_, { signal }, sink) {
       await sink.write('partial');
       if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
@@ -677,6 +677,16 @@ test('a running stream handler observes deadline cancellation and loses its sink
   assert.equal((await session.run('go')).stopReason, 'end_turn');
   assert.equal(JSON.parse(lastToolResult(provider.requests[1])).error.detail, 'slow timed out');
   assert.match(await observed, /aborted/);
+});
+
+test('stream tool accepts text_utf8 for UTF-8 receipts and rejects text', { skip }, async t => {
+  const spec = { name: 'spool', handler: (_, context, sink) => sink.write('雪'.repeat(64 * 1024)) };
+  assert.throws(() => metacodes.streamTool({ ...spec, mediaType: 'text' }), TypeError);
+  const spool = metacodes.streamTool({ ...spec, mediaType: 'text_utf8' });
+  const provider = await withProvider(t, [['tool', 'spool', {}], ['echo']]);
+  const { session } = open(t, { tools: [], hostTools: [spool] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('write')).stopReason, 'end_turn');
+  assert.equal(JSON.parse(lastToolResult(provider.requests[1])).media_type, 'text/plain; charset=utf-8');
 });
 
 test('stream tool publishes a multi-chunk artifact readable by the model', { skip }, async t => {
@@ -704,7 +714,7 @@ test('stream tool publishes a multi-chunk artifact readable by the model', { ski
 
 test('aborting a stream rejects writes and leaves the session usable', { skip }, async t => {
   let writeResult;
-  const spool = metacodes.streamTool({ name: 'spool', mediaType: 'text', async handler(_, context, sink) {
+  const spool = metacodes.streamTool({ name: 'spool', mediaType: 'text_utf8', async handler(_, context, sink) {
     await sink.write('partial');
     session.abort();
     writeResult = sink.write('during abort').then(() => 'wrote', e => e.message);

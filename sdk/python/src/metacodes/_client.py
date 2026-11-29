@@ -253,16 +253,16 @@ class StreamTool:
     name: str
     description: str
     input_schema: Dict[str, Any]
-    media_type: Literal["text", "json", "binary"]
+    media_type: Literal["text_utf8", "json", "binary"]
     handler: Callable[[Dict[str, Any], StreamSink], None]
 
     def __post_init__(self) -> None:
-        if self.media_type not in ("text", "json", "binary"):
-            raise ValueError("media_type must be text, json or binary")
+        if self.media_type not in ("text_utf8", "json", "binary"):
+            raise ValueError("media_type must be text_utf8, json or binary")
 
 
 def stream_tool(name: str, description: str, input_schema: Dict[str, Any],
-                media_type: Literal["text", "json", "binary"],
+                media_type: Literal["text_utf8", "json", "binary"],
                 handler: Callable[[Dict[str, Any], StreamSink], None]) -> StreamTool:
     return StreamTool(name, description, input_schema, media_type, handler)
 
@@ -545,7 +545,7 @@ class Runtime:
                     _tool_context.reset(token)
 
         if isinstance(host_tool, StreamTool):
-            code = ("text", "json", "binary").index(host_tool.media_type) + 1
+            code = ("text_utf8", "json", "binary").index(host_tool.media_type) + 1
             stream_handler = host_tool.handler
 
             def execute_stream(_ctx: Any, run: Any, arguments: n.BytesView, native: Any, media: Any, out: Any) -> int:

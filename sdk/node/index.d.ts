@@ -33,7 +33,7 @@ export function tool<Args = Record<string, unknown>>(spec: {
 }): Tool<Args>;
 
 export interface StreamTool<Args = Record<string, unknown>> extends Omit<Tool<Args>, 'handler'> {
-  mediaType: 'text' | 'json' | 'binary';
+  mediaType: 'text_utf8' | 'json' | 'binary';
   handler(args: Args, context: ToolContext, sink: { write(chunk: Buffer | string): Promise<void> }): void | Promise<void>;
 }
 
