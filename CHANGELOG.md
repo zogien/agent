@@ -14,6 +14,10 @@ must do about it under `### Migration`.
 
 ### Added
 
+- Node checkpoint export and restore accept per-operation codec limits.
+  Node hosts can assign a compaction ID. Node and Python hosts can assign
+  IDs to submitted input and match them to adoption events.
+
 - Node `tool` and `streamTool` accept `timeoutMs`, including time queued
   for JavaScript. Node `streamTool` and Python `stream_tool` write chunks
   into a single artifact that the model can retrieve with `ReadArtifact`.

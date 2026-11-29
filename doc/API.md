@@ -43,7 +43,10 @@ packages, and expose checkpoint pressure in Run results. A UI callback can
 return `UI_CANCELLED` to close a question or permission prompt. Tool handlers
 can raise `ToolError(text)` for `HOST_FAILED` or `ToolError(text, HOST_REJECTED)`
 for a rejection. Both statuses produce a model-visible `other` error.
-Node checkpoint exports include generation,
+Hosts can correlate submitted input with its `input_adopted` event using Node
+`submit(text, { inputId })` or Python `submit(text, input_id=...)`.
+Node hosts can also assign a `compactId` and pass per-operation checkpoint
+`limits` to `exportCheckpoint` and `restoreSession`. Exports include generation,
 size, chunk count and SHA-256 digest. [Node SDK](../sdk/node/README.md#run-context-cancellation-and-checkpoints) · [Python SDK](../sdk/python/README.md#tools-written-in-python)
 
 Node `streamTool` and Python `stream_tool` accept a media type and a handler

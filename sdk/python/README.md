@@ -150,8 +150,12 @@ callback. `RunResult.text` is the final answer rebuilt from the
 `output_segment_*` events (commentary and discarded output are excluded); the
 event vocabulary is listed in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
-`session.abort()` stops the active run and `session.submit(text)` adds user
-input to it; both may be called from another thread. Each run executes on its
+`session.abort()` stops the active run. `session.submit(text, input_id=42)` adds
+user input and returns its acceptance sequence. The `input_adopted` event
+carries `input_id=42`. IDs are nonzero unsigned 64-bit integers and must be
+unique within the run. Omit `input_id` to assign 1 for the first input or
+one more than the largest accepted ID. A new run can reuse 42.
+Both methods may be called from another thread. Each run executes on its
 own thread; Ctrl+C while `run()` waits aborts the run and waits for it to stop.
 `session.update_credential(api_key)` replaces the provider key in place, while
 idle or during a run, from any thread or from inside a tool or handler: every
