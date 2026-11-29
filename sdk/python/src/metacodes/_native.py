@@ -13,7 +13,7 @@ import ctypes
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Final, Optional
 
 ABI_V1 = 1
 ABI_REVISION = 29
@@ -86,10 +86,10 @@ EVENT_CONTINUE = 0
 EVENT_FATAL = 1
 UI_ANSWERED = 0
 UI_UNAVAILABLE = 1
-UI_CANCELLED = 3
+UI_CANCELLED: Final = 3
 HOST_OK = 0
-HOST_FAILED = 1
-HOST_REJECTED = 2
+HOST_FAILED: Final = 1
+HOST_REJECTED: Final = 2
 RUN_RESULT_COMPACTION_RECOMMENDED = 1
 CHECKPOINT_OUTCOMES = ('none', 'budget_required', 'budget_exhausted', 'resource_limit')
 MAX_TURNS = 1000

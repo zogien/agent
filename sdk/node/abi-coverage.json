@@ -114,12 +114,12 @@
   "EVENT_FATAL": {
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
   },
-  "HOST_FAILED": "ToolError.constructor",
+  "HOST_FAILED": "HOST_FAILED",
   "HOST_FATAL": {
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
   },
   "HOST_OK": "RuntimeOptions.hostTools",
-  "HOST_REJECTED": "ToolError.constructor",
+  "HOST_REJECTED": "HOST_REJECTED",
   "HOST_SINK_ABORTED": {
     "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
   },
@@ -168,7 +168,7 @@
   "RUN_JOURNAL_EPHEMERAL": "SessionOptions.runJournalMode",
   "RUN_RESULT_COMPACTION_RECOMMENDED": "RunResult.compactionRecommended",
   "UI_ANSWERED": "SessionOptions.onUiRequest",
-  "UI_CANCELLED": "UiRequest.cancel",
+  "UI_CANCELLED": "UI_CANCELLED",
   "UI_FATAL": {
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
   },

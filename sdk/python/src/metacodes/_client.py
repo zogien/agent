@@ -9,10 +9,9 @@ import queue
 import threading
 import time
 from contextvars import ContextVar
-from enum import Enum
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypedDict, Union
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, TypedDict, Union
 
 from . import _native as n
 
@@ -187,9 +186,15 @@ _API_KEY_ENV = {
 
 
 class ToolError(Exception):
-    def __init__(self, text: str, *, rejected: bool = False):
+    def __init__(self, text: str, status: Literal[1, 2] = n.HOST_FAILED):
         super().__init__(text)
-        self.rejected = rejected
+        if type(status) is not int or status not in (n.HOST_FAILED, n.HOST_REJECTED):
+            raise TypeError("ToolError status must be HOST_FAILED or HOST_REJECTED")
+        self._status = status
+
+    @property
+    def status(self) -> Literal[1, 2]:
+        return self._status
 
 
 @dataclass(frozen=True)
@@ -240,10 +245,6 @@ def tool(
     return wrap
 
 
-class _UiOutcome(Enum):
-    CANCELLED = "cancelled"
-
-
 @dataclass
 class UiRequest:
     """A request the agent needs answered: a permission or a question."""
@@ -265,9 +266,6 @@ class UiRequest:
                 raise ValueError("this request offers no session-scoped answer")
             response["rule_id"] = candidate["rule_id"]
         return response
-
-    def cancel(self) -> _UiOutcome:
-        return _UiOutcome.CANCELLED
 
     def allow_once(self) -> Dict[str, Any]:
         return self._permission("allow_once")
@@ -502,7 +500,7 @@ class Runtime:
                 return n.HOST_OK
             except ToolError as error:
                 self._publish(out.contents, str(error).encode("utf-8"))
-                return n.HOST_REJECTED if error.rejected else n.HOST_FAILED
+                return error.status
             except Exception as error:  # the model sees the message as a tool error
                 message = "%s: %s" % (type(error).__name__, error)
                 self._publish(out.contents, message.encode("utf-8"))
@@ -657,7 +655,7 @@ class Session:
         ask: Sequence[str] = (),
         deny: Sequence[str] = (),
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
-        on_ui_request: Optional[Callable[[UiRequest], Union[Dict[str, Any], _UiOutcome, None]]] = None,
+        on_ui_request: Optional[Callable[[UiRequest], Union[Dict[str, Any], Literal[3], None]]] = None,
     ) -> None:
         if provider not in n.PROVIDERS:
             raise ValueError("provider must be one of %s" % ", ".join(n.PROVIDERS))
@@ -814,7 +812,7 @@ class Session:
             else:
                 request = UiRequest("permission", data.get("permission", data))
             answer = self._on_ui_request(request)
-            if answer is _UiOutcome.CANCELLED:
+            if type(answer) is int and answer == n.UI_CANCELLED:
                 return n.UI_CANCELLED
             if answer is None:
                 return n.UI_UNAVAILABLE

@@ -40,8 +40,10 @@ limit the server reported.
 
 The Node and Python SDKs accept host-assigned Run IDs, load process tool
 packages, and expose checkpoint pressure in Run results. A UI callback can
-cancel a question or permission prompt. Tool handlers can report a failure or
-rejection with their own detail. Node checkpoint exports include generation,
+return `UI_CANCELLED` to close a question or permission prompt. Tool handlers
+can raise `ToolError(text)` for `HOST_FAILED` or `ToolError(text, HOST_REJECTED)`
+for a rejection. Both statuses produce a model-visible `other` error.
+Node checkpoint exports include generation,
 size, chunk count and SHA-256 digest. [Node SDK](../sdk/node/README.md#run-context-cancellation-and-checkpoints) · [Python SDK](../sdk/python/README.md#tools-written-in-python)
 
 ## Node Session controls

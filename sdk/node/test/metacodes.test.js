@@ -14,7 +14,7 @@ const { once } = require('node:events');
 const { createHash } = require('node:crypto');
 
 const metacodes = require('..');
-const { startMockProvider } = require('./mock_provider');
+const { lastToolResult, startMockProvider } = require('./mock_provider');
 
 const addon = path.join(__dirname, '..', 'prebuilds', `${process.platform}-${process.arch}`, 'metacodes.node');
 const available = fs.existsSync(addon) && metacodes.candidateLibraryPaths().some((candidate) => fs.existsSync(candidate));
@@ -624,17 +624,53 @@ test('host-selected run IDs reach the tool and preserve the next automatic ID', 
   assert.equal((await session.run('still usable')).runId, 7n);
 });
 
-test('host tool failures preserve the typed detail and ordinary error prefix', { skip }, async t => {
-  const detail = 'line 1\n引号 " and NUL \0';
-  const errors = [new metacodes.ToolError(detail, { rejected: true }), new metacodes.ToolError(detail), new Error('ordinary')];
+function toolFailureCases() {
+  const text = 'line 1\n引号 " and NUL \0';
+  return [
+    [new Error('ordinary'), metacodes.HOST_FAILED, 'Error: ordinary'],
+    [new metacodes.ToolError(text), metacodes.HOST_FAILED, text],
+    [new metacodes.ToolError(text, metacodes.HOST_REJECTED), metacodes.HOST_REJECTED, text],
+  ];
+}
+
+test('ToolError accepts only the two host error statuses', () => {
+  assert.deepEqual([metacodes.HOST_FAILED, metacodes.HOST_REJECTED, metacodes.UI_CANCELLED], [1, 2, 3]);
+  assert.equal(new metacodes.ToolError('failure', metacodes.HOST_FAILED).status, metacodes.HOST_FAILED);
+  for (const status of [0, metacodes.UI_CANCELLED, null, true, '2', { rejected: true }]) {
+    assert.throws(() => new metacodes.ToolError('invalid', status), TypeError);
+  }
+});
+
+test('tool dispatch passes status and UTF-8 detail to the native addon', async () => {
+  for (const [error, status, text] of toolFailureCases()) {
+    const session = Object.create(metacodes.Session.prototype);
+    session.runtime = { hostTools: [{ handler() { throw error; } }] };
+    session._active = { runId: 1n, calls: new Map() };
+    session._handle = 1;
+    const result = await new Promise(resolve => {
+      session._native = { completeCall(_handle, _id, code, detail) { resolve([code, Buffer.from(detail)]); } };
+      session._dispatch('tool', 1n, '{}', 0, 1n, 'session');
+    });
+    assert.deepEqual(result, [status, Buffer.from(text)]);
+  }
+});
+
+test('host tool results preserve model-visible code and detail', { skip }, async t => {
+  const cases = toolFailureCases();
+  const errors = cases.map(([error]) => error);
   const broken = metacodes.tool({ name: 'broken', handler: () => { throw errors.shift(); } });
-  const provider = await withProvider(t, Array.from({ length: 3 }, () => [['tool', 'broken', {}], ['echo']]).flat());
+  const provider = await withProvider(t, cases.flatMap(() => [['tool', 'broken', {}], ['echo']]));
   const { session } = open(t, { tools: [], hostTools: [broken] }, provider, workspace(t), { permissionMode: 'full_access' });
-  for (const [code, text] of [['HostToolRejected', detail], ['HostToolFailed', detail], ['HostToolFailed', 'Error: ordinary']]) {
-    const result = await session.run('go');
-    const { error } = JSON.parse(result.text.slice('saw: '.length));
-    assert.equal(error.code, code);
-    assert.equal(error.detail, text);
+  for (const [error, , text] of cases) {
+    assert.equal((await session.run('go')).stopReason, 'end_turn');
+    const raw = lastToolResult(provider.requests.at(-1));
+    const result = JSON.parse(raw).error;
+    assert.equal(result.code, 'other');
+    assert.deepEqual(Buffer.from(result.detail), Buffer.from(text));
+    if (!(error instanceof metacodes.ToolError)) {
+      const baseline = '{"error":{"code":"other","category":"system_error","detail":"Error: ordinary","recoverable":true}}';
+      assert.deepEqual(Buffer.from(raw), Buffer.from(baseline));
+    }
   }
 });
 
@@ -1242,7 +1278,7 @@ test('UI cancellation sends a recoverable permission denial or an aborted questi
     ['AskUserQuestion', { questions: [question] }]]) {
     const provider = await withProvider(t, [['tool', name, args], ['echo'], ['text', 'next']]);
     const root = workspace(t);
-    const { session } = open(t, { tools: [name] }, provider, root, { onUiRequest: request => request.cancel() });
+    const { session } = open(t, { tools: [name] }, provider, root, { onUiRequest: () => metacodes.UI_CANCELLED });
     const result = await session.run('try');
     assert.equal(result.stopReason, 'end_turn');
     if (name === 'Write') {

@@ -27,7 +27,15 @@ from ._client import (
     UiRequest,
     tool,
 )
-from ._native import ABI_REVISION, BUILTIN_TOOLS, AgentCoreError, candidate_library_paths
+from ._native import (
+    ABI_REVISION,
+    BUILTIN_TOOLS,
+    HOST_FAILED,
+    HOST_REJECTED,
+    UI_CANCELLED,
+    AgentCoreError,
+    candidate_library_paths,
+)
 
 __version__ = "0.16.0+fork.2"
 
@@ -36,6 +44,9 @@ __all__ = [
     "AgentCoreError",
     "BUILTIN_TOOLS",
     "DEFAULT_TOOLS",
+    "HOST_FAILED",
+    "HOST_REJECTED",
+    "UI_CANCELLED",
     "EventStream",
     "ModelCapability",
     "ModelError",

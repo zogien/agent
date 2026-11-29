@@ -109,11 +109,13 @@ model as an ordinary tool error, and the run goes on. So is a result
 `onUiRequest` answer that cannot be encoded is not answered: the run's promise
 rejects with that error.
 
-Throw `new ToolError(text)` from a tool to send `HostToolFailed`, or
-`new ToolError(text, { rejected: true })` to send `HostToolRejected`.
-Import `ToolError` alongside `Runtime`. The model receives the supplied UTF-8
-detail within the ABI payload limit. Ordinary errors keep their name prefix.
-Return `request.cancel()` from `onUiRequest` when the user closes the prompt.
+Import `ToolError`, `HOST_FAILED`, `HOST_REJECTED` and `UI_CANCELLED` alongside
+`Runtime`. Use `throw new ToolError(text)` to report `HOST_FAILED` or
+`throw new ToolError(text, HOST_REJECTED)` to report a rejection.
+These are the two accepted tool statuses. Both pass the supplied UTF-8 detail
+to AgentCore, which reports code `other` to the model. Ordinary errors retain
+their name prefix. Return `UI_CANCELLED` from `onUiRequest` when the user
+closes the prompt.
 A question ends with `InputAborted`. A permission prompt denies that call
 with a recoverable explanation, and the Run continues.
 

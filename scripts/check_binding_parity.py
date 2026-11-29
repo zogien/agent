@@ -106,7 +106,12 @@ def typed_binding(root, language, tables, configs, inputs):
 
 def python_apis(root):
     source = (root / "sdk/python/src/metacodes/_client.py").read_text(encoding="utf-8")
-    result = set()
+    package = (root / "sdk/python/src/metacodes/__init__.py").read_text(encoding="utf-8")
+    result = {
+        name.asname or name.name
+        for statement in ast.parse(package).body if isinstance(statement, ast.ImportFrom)
+        for name in statement.names if (name.asname or name.name).isupper()
+    }
     for cls in ast.parse(source).body:
         if not isinstance(cls, ast.ClassDef):
             continue
@@ -123,7 +128,9 @@ def python_apis(root):
 def node_apis(root):
     source = (root / "sdk/node/index.js").read_text(encoding="utf-8")
     types = (root / "sdk/node/index.d.ts").read_text(encoding="utf-8")
-    result = set()
+    exported = scoped(source, r"module\.exports\s*=")
+    result = set(re.findall(r"^  ([A-Z][A-Z0-9_]+),", exported, re.M))
+    result.intersection_update(re.findall(r"^export const (\w+):", types, re.M))
     for interface in ("RunResult", "CheckpointExport", "ToolContext"):
         body = scoped(types, "export interface " + interface)
         result.update(f"{interface}.{field}" for field in re.findall(r"^  (\w+)\??:", body, re.M))

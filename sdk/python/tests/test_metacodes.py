@@ -7,6 +7,7 @@ METACODES_PY_SDK_REQUIRE_LIB=1, which CI sets so a missing library fails.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import sys
@@ -34,6 +35,15 @@ def _library_available() -> bool:
 REQUIRE = os.environ.get("METACODES_PY_SDK_REQUIRE_LIB") == "1"
 if not _library_available() and not REQUIRE:
     raise unittest.SkipTest("AgentCore shared library not found; set METACODES_AGENTCORE_LIB")
+
+
+def tool_failure_cases():
+    text = 'line 1\n引号 " and NUL \0'
+    return [
+        (ValueError("ordinary"), metacodes.HOST_FAILED, "ValueError: ordinary"),
+        (metacodes.ToolError(text), metacodes.HOST_FAILED, text),
+        (metacodes.ToolError(text, metacodes.HOST_REJECTED), metacodes.HOST_REJECTED, text),
+    ]
 
 
 class PythonSdkTest(unittest.TestCase):
@@ -82,21 +92,52 @@ class PythonSdkTest(unittest.TestCase):
                 session.run("stale", run_id=3)
             self.assertEqual(session.run("again").run_id, 7)
 
-    def test_typed_host_tool_failures(self):
-        detail = 'line 1\n引号 " and NUL \0'
-        errors = [metacodes.ToolError(detail, rejected=True), metacodes.ToolError(detail), ValueError("ordinary")]
+    def test_tool_error_status(self):
+        self.assertEqual((metacodes.HOST_FAILED, metacodes.HOST_REJECTED, metacodes.UI_CANCELLED), (1, 2, 3))
+        self.assertEqual(metacodes.ToolError("failure", metacodes.HOST_FAILED).status, metacodes.HOST_FAILED)
+        for status in (0, metacodes.UI_CANCELLED, None, True, 1.0, "2"):
+            with self.subTest(status=status), self.assertRaises(TypeError):
+                metacodes.ToolError("invalid", status)
+        with self.assertRaises(TypeError):
+            metacodes.ToolError("invalid", rejected=True)
+
+    def test_tool_callback_passes_status_and_utf8_detail_to_core(self):
+        @metacodes.tool()
+        def broken(_):
+            raise error
+
+        with metacodes.Runtime(tools=[], host_tools=[broken]) as runtime:
+            run = _native.RunContext(struct_size=ctypes.sizeof(_native.RunContext), run_id=1)
+            for error, status, text in tool_failure_cases():
+                out = _native.OwnedBytes()
+                actual = runtime._execute_fns[0](None, ctypes.byref(run), _native.BytesView(), ctypes.byref(out))
+                try:
+                    self.assertEqual(actual, status)
+                    self.assertEqual(ctypes.string_at(out.ptr, out.len), text.encode())
+                finally:
+                    runtime._release_fn(None, ctypes.byref(out))
+
+    def test_host_tool_results_preserve_model_visible_code_and_detail(self):
+        cases = tool_failure_cases()
+        errors = iter(error for error, _, _ in cases)
 
         @metacodes.tool()
         def broken(_):
-            raise errors.pop(0)
+            raise next(errors)
 
-        script = [("tool", "broken", {}), ("echo",)] * 3
+        script = [("tool", "broken", {}), ("echo",)] * len(cases)
         with MockProvider(script) as provider, metacodes.Runtime(tools=[], host_tools=[broken]) as runtime:
             session = self.session(runtime, provider, permission_mode="full_access")
-            for code, text in [("HostToolRejected", detail), ("HostToolFailed", detail), ("HostToolFailed", "ValueError: ordinary")]:
+            for error, _, text in cases:
                 self.assertEqual(session.run("try").stop_reason, "end_turn")
-                error = json.loads(last_tool_result(provider.requests[-1]))["error"]
-                self.assertEqual((error["code"], error["detail"]), (code, text))
+                raw = last_tool_result(provider.requests[-1])
+                result = json.loads(raw)["error"]
+                self.assertEqual(result["code"], "other")
+                self.assertEqual(result["detail"].encode(), text.encode())
+                if not isinstance(error, metacodes.ToolError):
+                    baseline = (b'{"error":{"code":"other","category":"system_error",'
+                                b'"detail":"ValueError: ordinary","recoverable":true}}')
+                    self.assertEqual(raw.encode(), baseline)
 
     @unittest.skipIf(os.name == "nt", "AgentCore process plugins require POSIX")
     def test_process_plugin(self):
@@ -127,7 +168,7 @@ class PythonSdkTest(unittest.TestCase):
                            ("AskUserQuestion", {"questions": [question]})]:
             with MockProvider([("tool", name, args), ("echo",), ("text", "next")]) as provider:
                 with metacodes.Runtime(tools=[name]) as runtime:
-                    session = self.session(runtime, provider, on_ui_request=lambda request: request.cancel())
+                    session = self.session(runtime, provider, on_ui_request=lambda _: metacodes.UI_CANCELLED)
                     self.assertEqual(session.run("try").stop_reason, "end_turn")
                     text = last_tool_result(provider.requests[-1])
                     if name == "Write":

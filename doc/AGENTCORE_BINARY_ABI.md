@@ -2781,8 +2781,8 @@ library and therefore cannot be recovered. Native/process tools and
 that raw buffer at all; only their optional failure/rejection detail uses the
 completed-buffer cap.
 
-A model-visible host tool failure carries `error.code` equal to
-`HostToolFailed` or `HostToolRejected` according to the callback status.
+Both `METASK_AGENTCORE_HOST_FAILED` and `METASK_AGENTCORE_HOST_REJECTED`
+produce a model-visible tool result with `error.code` equal to `other`.
 The optional nonempty UTF-8 detail appears in `error.detail` subject to the
 encoded payload limit. Empty or unrepresentable detail uses the kernel's
 fallback message.

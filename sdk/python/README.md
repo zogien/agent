@@ -102,9 +102,10 @@ runtime = metacodes.Runtime(tools=["Read"], host_tools=[lookup_order])
 An exception inside a tool is returned to the model as an ordinary tool error;
 the run goes on. Tools may be called from AgentCore worker threads, in parallel.
 
-Raise `metacodes.ToolError(text)` for `HostToolFailed` or
-`metacodes.ToolError(text, rejected=True)` for `HostToolRejected`. Both pass
-the supplied UTF-8 detail within the ABI payload limit. Ordinary exceptions
+Use `raise metacodes.ToolError(text)` to report `metacodes.HOST_FAILED` or
+`raise metacodes.ToolError(text, metacodes.HOST_REJECTED)` to report a rejection.
+These are the two accepted tool statuses. Both pass the supplied UTF-8 detail
+to AgentCore, which reports code `other` to the model. Ordinary exceptions
 keep their class-name prefix. Inside a handler,
 `metacodes.ToolContext.current()` exposes the native `run_id` and `session_id`.
 
@@ -203,7 +204,7 @@ session = runtime.session("…", on_ui_request=approve, allow=["Read"], deny=["B
 `full_access`; `shell` is `disabled`, `sandboxed` or `unrestricted`. `allow`,
 `ask` and `deny` take rules in the `Tool(specifier)` syntax.
 
-Return `request.cancel()` from `on_ui_request` when the user closes a prompt.
+Return `metacodes.UI_CANCELLED` from `on_ui_request` when the user closes a prompt.
 A question ends with `InputAborted`. A permission prompt denies that call
 with a recoverable explanation, and the Run continues.
 

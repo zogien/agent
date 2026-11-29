@@ -37,7 +37,6 @@ const API_KEY_ENV = {
 const HOST_OK = 0;
 const HOST_FAILED = 1;
 const HOST_REJECTED = 2;
-const CANCELLED = Object.freeze({});
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
 const UI_CANCELLED = 3;
@@ -228,9 +227,12 @@ function tool({ name, description, inputSchema, handler }) {
 }
 
 class ToolError extends Error {
-  constructor(text, { rejected = false } = {}) {
+  constructor(text, status = HOST_FAILED) {
     super(text);
-    this.rejected = rejected;
+    if (status !== HOST_FAILED && status !== HOST_REJECTED) {
+      throw new TypeError('ToolError status must be HOST_FAILED or HOST_REJECTED');
+    }
+    Object.defineProperty(this, 'status', { value: status });
   }
 }
 
@@ -254,7 +256,6 @@ class UiRequest {
     return response;
   }
 
-  cancel() { return CANCELLED; }
   allowOnce() { return this._permission('allow_once'); }
   allowSession() { return this._permission('allow_session'); }
   denyOnce() { return this._permission('deny_once'); }
@@ -567,7 +568,7 @@ class Session {
         .then(value => typeof value === 'string' ? value : toJson(value, hostTool.name + ' result'))
         .then(text => finish(HOST_OK, text), error => {
           try {
-            if (error instanceof ToolError) return finish(error.rejected ? HOST_REJECTED : HOST_FAILED, error.message);
+            if (error instanceof ToolError) return finish(error.status, error.message);
           } catch {}
           finish(HOST_FAILED, errorText(error));
         });
@@ -613,7 +614,7 @@ class Session {
     Promise.resolve()
       .then(() => this._onUiRequest(request))
       .then(answer => {
-        if (answer === CANCELLED) return finish(UI_CANCELLED, '');
+        if (answer === UI_CANCELLED) return finish(UI_CANCELLED, '');
         if (answer == null) return finish(UI_UNAVAILABLE, '');
         finish(UI_ANSWERED, encodeAnswer(answer));
       })
@@ -910,6 +911,9 @@ module.exports = {
   AgentCoreError,
   BUILTIN_TOOLS,
   DEFAULT_TOOLS,
+  HOST_FAILED,
+  HOST_REJECTED,
+  UI_CANCELLED,
   Runtime,
   Session,
   ToolError,

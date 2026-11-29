@@ -30,15 +30,20 @@ export function tool<Args = Record<string, unknown>>(spec: {
   handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
 }): Tool<Args>;
 
+export const HOST_FAILED: 1;
+export const HOST_REJECTED: 2;
+export const UI_CANCELLED: 3;
+
 export class ToolError extends Error {
-  constructor(text: string, options?: { rejected?: boolean });
-  readonly rejected: boolean;
+  constructor(text: string, status?: typeof HOST_FAILED | typeof HOST_REJECTED);
+  readonly status: typeof HOST_FAILED | typeof HOST_REJECTED;
 }
+
+type UiAnswer = object | typeof UI_CANCELLED | null | undefined;
 
 export class UiRequest {
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
-  cancel(): object;
   allowOnce(): object;
   allowSession(): object;
   denyOnce(): object;
@@ -165,7 +170,7 @@ export interface SessionOptions {
   ask?: string[];
   deny?: string[];
   onEvent?: (event: AgentEvent) => void;
-  onUiRequest?: (request: UiRequest) => object | null | undefined | Promise<object | null | undefined>;
+  onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
 }
 
 export interface RunOptions {

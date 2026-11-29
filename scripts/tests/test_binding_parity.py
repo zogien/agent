@@ -20,7 +20,7 @@ class BindingParityTest(unittest.TestCase):
             "sdk/metask/agentcore.h", "sdk/zig/types.zig", "sdk/zig/root.zig",
             "sdk/rust/src/lib.rs", "sdk/rust/src/raw.rs", "sdk/node/abi-coverage.json",
             "sdk/node/index.js", "sdk/node/src/addon.c", "sdk/node/index.d.ts", "sdk/python/abi-coverage.json",
-            "sdk/python/src/metacodes/_client.py",
+            "sdk/python/src/metacodes/_client.py", "sdk/python/src/metacodes/__init__.py",
         ):
             destination = self.root / filename
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -43,6 +43,13 @@ class BindingParityTest(unittest.TestCase):
         result = self.run_parity_cli()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "Binding parity OK")
+
+    def test_callback_constant_requires_public_export(self):
+        for language, filename in (("node", "sdk/node/index.js"), ("python", "sdk/python/src/metacodes/__init__.py")):
+            path = self.root / filename
+            source = path.read_text(encoding="utf-8").replace("  HOST_REJECTED,\n", "\n")
+            path.write_text(source, encoding="utf-8")
+            self.assertIn(f"{language} HOST_REJECTED: unknown API or invalid deferral 'HOST_REJECTED'", check(self.root))
 
     def test_missing_node_entry(self):
         path = self.root / "sdk/node/abi-coverage.json"
