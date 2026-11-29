@@ -75,7 +75,7 @@ class BindingParityTest(unittest.TestCase):
 
     def test_every_run_options_field_is_required(self):
         header = (self.root / "sdk/metask/agentcore.h").read_text(encoding="utf-8")
-        _, configs, _ = inventory(header)
+        _, configs, *_ = inventory(header)
         for language in ("node", "python"):
             path = self.root / f"sdk/{language}/abi-coverage.json"
             manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -109,6 +109,23 @@ class BindingParityTest(unittest.TestCase):
             "                          metask_agentcore_owned_bytes_v1 *);"
         )
 
+    def test_new_status_output_field_and_scalar(self):
+        path = self.root / "sdk/metask/agentcore.h"
+        header = path.read_text(encoding="utf-8")
+        header += "\n#define METASK_AGENTCORE_UI_PENDING 4u\n"
+        header = header.replace("} metask_agentcore_run_result_v1;",
+                                "    uint64_t new_count;\n} metask_agentcore_run_result_v1;")
+        header = header.replace("(*metask_agentcore_session_run_input_fn_v1)(",
+                                "(*metask_agentcore_session_run_input_fn_v1)(uint32_t,")
+        path.write_text(header, encoding="utf-8")
+        errors = check(self.root)
+        for key in ("UI_PENDING", "run_result_v1.new_count", "session.run_input.arg1", "session.run_input.arg3"):
+            for language in ("node", "python"):
+                self.assertIn(f"{language} {key}: missing from manifest", errors)
+        for language in ("zig", "rust"):
+            self.assertIn(f"{language} missing UI_PENDING", errors)
+            self.assertIn(f"{language} missing run_result_v1.new_count", errors)
+
     def test_unknown_api(self):
         for language in ("node", "python"):
             path = self.root / f"sdk/{language}/abi-coverage.json"
@@ -120,6 +137,10 @@ class BindingParityTest(unittest.TestCase):
     def test_node_requires_an_implementation(self):
         path = self.root / "sdk/node/abi-coverage.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
-        manifest["mcp.refresh"] = {"deferred": "#14"}
+        keys = ("mcp.refresh", "run_options_v1.max_turns", "RUN_INPUT_TEXT")
+        for key in keys:
+            manifest[key] = {"deferred": "Pending an implementation."}
         path.write_text(json.dumps(manifest), encoding="utf-8")
-        self.assertTrue(any(error.startswith("node mcp.refresh:") for error in check(self.root)))
+        errors = check(self.root)
+        for key in keys:
+            self.assertTrue(any(error.startswith(f"node {key}:") for error in errors))

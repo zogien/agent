@@ -142,5 +142,715 @@
   "RUN_INPUT_SKILL": {
     "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
   },
-  "RUN_INPUT_TEXT": "Session.run"
+  "RUN_INPUT_TEXT": "Session.run",
+  "ABORT_TIMEOUT": {
+    "deferred": "The kernel reports the same aborted stop reason as a user interrupt."
+  },
+  "ABORT_USER_REQUEST": "Session.abort",
+  "CHECKPOINT_IO_FAILED": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "CHECKPOINT_IO_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "CHECKPOINT_IO_OK": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "EVENT_CONTINUE": "Session.__init__.on_event",
+  "EVENT_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "HOST_FAILED": "ToolError.__init__",
+  "HOST_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "HOST_OK": "Runtime.__init__.host_tools",
+  "HOST_REJECTED": "ToolError.__init__",
+  "HOST_SINK_ABORTED": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_SINK_CLOSED": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_SINK_FAILED": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_SINK_OK": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_SINK_TOO_LARGE": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_STREAM_MEDIA_BINARY": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_STREAM_MEDIA_JSON": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "HOST_STREAM_MEDIA_TEXT_UTF8": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "MCP_EXCHANGE_AUTH_ERROR": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_EXCHANGE_CANCELLED": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_EXCHANGE_CHILD_EXIT": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_EXCHANGE_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "MCP_EXCHANGE_INDETERMINATE": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_EXCHANGE_NETWORK_ERROR": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_EXCHANGE_RESPONSE": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_EXCHANGE_SERVER_ERROR": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_EXCHANGE_TIMEOUT": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_NOTIFY_FAILED": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "MCP_NOTIFY_OK": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "PLUGIN_LAYER_BUILTIN": "Runtime.__init__.process_plugins",
+  "PLUGIN_LAYER_MANAGED": "Runtime.__init__.process_plugins",
+  "PLUGIN_LAYER_PERSONAL": "Runtime.__init__.process_plugins",
+  "PLUGIN_LAYER_PROJECT": "Runtime.__init__.process_plugins",
+  "PLUGIN_LAYER_SESSION": "Runtime.__init__.process_plugins",
+  "RUN_CHECKPOINT_BUDGET_EXHAUSTED": "RunResult.checkpoint_outcome",
+  "RUN_CHECKPOINT_BUDGET_REQUIRED": "RunResult.checkpoint_outcome",
+  "RUN_CHECKPOINT_NONE": "RunResult.checkpoint_outcome",
+  "RUN_CHECKPOINT_RESOURCE_LIMIT": "RunResult.checkpoint_outcome",
+  "RUN_JOURNAL_DURABLE_WORKSPACE": "Session.__init__.run_journal_mode",
+  "RUN_JOURNAL_EPHEMERAL": "Session.__init__.run_journal_mode",
+  "RUN_RESULT_COMPACTION_RECOMMENDED": "RunResult.compaction_recommended",
+  "UI_ANSWERED": "Session.__init__.on_ui_request",
+  "UI_CANCELLED": "UiRequest.cancel",
+  "UI_FATAL": {
+    "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
+  },
+  "UI_UNAVAILABLE": "Session.__init__.on_ui_request",
+  "bytes_view_v1.len": "Session.run",
+  "bytes_view_v1.ptr": "Session.run",
+  "checkpoint_export_config_v1.limits": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_config_v1.reserved": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_config_v1.reserved0": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_config_v1.sink": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_config_v1.struct_size": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_result_v1.checkpoint_generation": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_result_v1.chunk_count": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_result_v1.digest": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_result_v1.reserved": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_result_v1.reserved0": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_result_v1.struct_size": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_export_result_v1.total_bytes": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.chunk_bytes": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.hard_bytes": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.max_blocks_per_message": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.max_messages": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.max_section_bytes": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.max_string_bytes": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.reserved": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.reserved0": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.reserved1": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_limits_v1.struct_size": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_sink_v1.ctx": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_sink_v1.reserved": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_sink_v1.reserved0": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_sink_v1.struct_size": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_sink_v1.write": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_source_v1.ctx": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_source_v1.read": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_source_v1.reserved": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_source_v1.reserved0": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "checkpoint_source_v1.struct_size": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "compact_result_v1.after_context_tokens": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "compact_result_v1.before_context_tokens": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "compact_result_v1.cache_creation_input_tokens": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "compact_result_v1.cache_read_input_tokens": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "compact_result_v1.input_tokens": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "compact_result_v1.outcome_code": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "compact_result_v1.output_tokens": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "compact_result_v1.reserved": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "compact_result_v1.struct_size": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "context_block_v1.label": "Session.run.context_blocks",
+  "context_block_v1.reserved": "Session.run.context_blocks",
+  "context_block_v1.reserved0": "Session.run.context_blocks",
+  "context_block_v1.struct_size": "Session.run.context_blocks",
+  "context_block_v1.text": "Session.run.context_blocks",
+  "durable_budget_profile_v1.audit_reserve_bytes": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.hard_bytes": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.input_cap_bytes": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.mcp_result_cap_bytes": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.provider_request_cap_bytes": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.provider_result_cap_bytes": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.reserved": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.reserved0": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.soft_bytes": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.struct_size": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.terminal_reserve_bytes": "Session.__init__.durable_budget",
+  "durable_budget_profile_v1.tool_result_cap_bytes": "Session.__init__.durable_budget",
+  "goal_set_v1.objective": "Session.set_goal",
+  "goal_set_v1.reserved": "Session.set_goal",
+  "goal_set_v1.reserved0": "Session.set_goal",
+  "goal_set_v1.struct_size": "Session.set_goal",
+  "goal_set_v1.token_budget": "Session.set_goal",
+  "goal_update_v1.action_code": "Session.update_goal",
+  "goal_update_v1.fields": "Session.update_goal",
+  "goal_update_v1.objective": "Session.update_goal",
+  "goal_update_v1.reserved": "Session.update_goal",
+  "goal_update_v1.reserved0": "Session.update_goal",
+  "goal_update_v1.struct_size": "Session.update_goal",
+  "goal_update_v1.token_budget": "Session.update_goal",
+  "host_result_sink_v1.ctx": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.max_bytes": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.reserved": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.reserved0": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.struct_size": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_result_sink_v1.write": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.ctx": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.description": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.execute_stream": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.input_schema_json": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.name": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.release_detail": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.reserved": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.reserved0": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_stream_tool_v1.struct_size": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "host_tool_v1.ctx": "Runtime.__init__.host_tools",
+  "host_tool_v1.description": "Runtime.__init__.host_tools",
+  "host_tool_v1.execute": "Runtime.__init__.host_tools",
+  "host_tool_v1.input_schema_json": "Runtime.__init__.host_tools",
+  "host_tool_v1.name": "Runtime.__init__.host_tools",
+  "host_tool_v1.release_result": "Runtime.__init__.host_tools",
+  "host_tool_v1.reserved": "Runtime.__init__.host_tools",
+  "host_tool_v1.reserved0": "Runtime.__init__.host_tools",
+  "host_tool_v1.struct_size": "Runtime.__init__.host_tools",
+  "input_receipt_v1.reserved": "Session.submit",
+  "input_receipt_v1.sequence": "Session.submit",
+  "input_receipt_v1.struct_size": "Session.submit",
+  "mcp.refresh.arg2": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_apply_report_v1.active_revision": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_apply_report_v1.catalog_generation": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_apply_report_v1.desired_revision": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_apply_report_v1.disposition_code": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_apply_report_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_apply_report_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_cancellation_v1.ctx": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_cancellation_v1.is_cancelled": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_cancellation_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_cancellation_v1.reserved0": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_cancellation_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_catalog_limits_v1.max_issues": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_catalog_limits_v1.max_namespace_bytes": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_catalog_limits_v1.max_servers": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_catalog_limits_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_catalog_limits_v1.reserved0": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_catalog_limits_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_configuration_v1.desired_revision": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_configuration_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_configuration_v1.reserved0": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_configuration_v1.server_count": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_configuration_v1.servers": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_configuration_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.close": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.ctx": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.notify": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.open": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.release_connector": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.release_response": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.request": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.request_tool_stream": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.reserved0": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.retain_connector": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_connector_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_cursor_bytes": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_frame_bytes": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_json_depth": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_json_nodes": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_schema_bytes": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_text_bytes": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_tool_name_bytes": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_tools": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.max_versions": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.reserved0": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_protocol_limits_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_response_v1.body": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_response_v1.http_status": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_response_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_response_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selection_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selection_v1.reserved0": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selection_v1.selector_count": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selection_v1.selectors": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selection_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selector_v1.reserved": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selector_v1.reserved0": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selector_v1.server_binding_identity": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selector_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_selector_v1.tool_name": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.client_name": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.client_version": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.configuration_fingerprint": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.connector": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.namespace_": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.negotiation_policy_code": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.protocol_limits": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.reserved0": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.reserved1": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.server_binding_identity": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.struct_size": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.timeout_ms": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "mcp_server_v1.transport_code": {
+    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
+  },
+  "owned_bytes_v1.len": "Session.describe",
+  "owned_bytes_v1.ptr": "Session.describe",
+  "permission_rule_set_v1.allow": "Session.__init__.allow",
+  "permission_rule_set_v1.allow_count": "Session.update_permission_rules",
+  "permission_rule_set_v1.ask": "Session.__init__.ask",
+  "permission_rule_set_v1.ask_count": "Session.update_permission_rules",
+  "permission_rule_set_v1.deny": "Session.__init__.deny",
+  "permission_rule_set_v1.deny_count": "Session.update_permission_rules",
+  "permission_rule_set_v1.reserved": "Session.update_permission_rules",
+  "permission_rule_set_v1.reserved0": "Session.update_permission_rules",
+  "permission_rule_set_v1.struct_size": "Session.update_permission_rules",
+  "process_plugin_source_v1.layer_code": "Runtime.__init__.process_plugins",
+  "process_plugin_source_v1.reserved": "Runtime.__init__.process_plugins",
+  "process_plugin_source_v1.root": "Runtime.__init__.process_plugins",
+  "process_plugin_source_v1.struct_size": "Runtime.__init__.process_plugins",
+  "prompt_profile_v1.reserved": "Session.set_prompt_profile",
+  "prompt_profile_v1.reserved0": "Session.set_prompt_profile",
+  "prompt_profile_v1.section_count": "Session.set_prompt_profile",
+  "prompt_profile_v1.sections": "Session.set_prompt_profile",
+  "prompt_profile_v1.struct_size": "Session.set_prompt_profile",
+  "prompt_section_v1.id": "Session.set_prompt_profile",
+  "prompt_section_v1.interpolate": "Session.set_prompt_profile",
+  "prompt_section_v1.op_code": "Session.set_prompt_profile",
+  "prompt_section_v1.order": "Session.set_prompt_profile",
+  "prompt_section_v1.reserved": "Session.set_prompt_profile",
+  "prompt_section_v1.reserved0": "Session.set_prompt_profile",
+  "prompt_section_v1.struct_size": "Session.set_prompt_profile",
+  "prompt_section_v1.text": "Session.set_prompt_profile",
+  "run_context_v1.reserved": "Runtime.__init__.host_tools",
+  "run_context_v1.reserved0": "Runtime.__init__.host_tools",
+  "run_context_v1.run_id": "ToolContext.run_id",
+  "run_context_v1.session": "Runtime.__init__.host_tools",
+  "run_context_v1.session_id": "ToolContext.session_id",
+  "run_context_v1.struct_size": "Runtime.__init__.host_tools",
+  "run_input_part_v1.data": "Session.run",
+  "run_input_part_v1.kind_code": "Session.run",
+  "run_input_part_v1.media_type": "Session.run",
+  "run_input_part_v1.reserved": "Session.run",
+  "run_input_part_v1.struct_size": "Session.run",
+  "run_input_part_v1.text": "Session.run",
+  "run_result_v1.checkpoint_outcome_code": "RunResult.checkpoint_outcome",
+  "run_result_v1.durable_usage_bytes": "RunResult.durable_usage_bytes",
+  "run_result_v1.input_accepted_count": "RunResult.input_accepted",
+  "run_result_v1.input_adopted_count": "RunResult.input_adopted",
+  "run_result_v1.required_checkpoint_bytes": "RunResult.required_checkpoint_bytes",
+  "run_result_v1.reserved": "Session.run",
+  "run_result_v1.result_flags": "RunResult.compaction_recommended",
+  "run_result_v1.stop_reason_code": "RunResult.stop_reason",
+  "run_result_v1.struct_size": "Session.run",
+  "run_result_v1.tool_calls": "RunResult.tool_calls",
+  "run_result_v1.turns": "RunResult.turns",
+  "runtime_plugin_config_v1.host_stream_tool_count": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "runtime_plugin_config_v1.host_stream_tools": {
+    "deferred": "Streaming host tools and host tool deadlines are tracked in ZZ-45."
+  },
+  "runtime_plugin_config_v1.process_plugin_count": "Runtime.__init__.process_plugins",
+  "runtime_plugin_config_v1.process_plugins": "Runtime.__init__.process_plugins",
+  "runtime_plugin_config_v1.reserved": "Runtime.__init__.process_plugins",
+  "runtime_plugin_config_v1.reserved0": "Runtime.__init__.process_plugins",
+  "runtime_plugin_config_v1.struct_size": "Runtime.__init__.process_plugins",
+  "session.abort.arg2": "Session.abort",
+  "session.abort.arg3": "Session.abort",
+  "session.run_input.arg2": "Session.run.run_id",
+  "session.submit_input.arg2": "Session.submit",
+  "session_callbacks_v1.ctx": "Session.__init__.on_event",
+  "session_callbacks_v1.on_event": "Session.__init__.on_event",
+  "session_callbacks_v1.on_ui_request": "Session.__init__.on_ui_request",
+  "session_callbacks_v1.release_response": "Session.__init__.on_ui_request",
+  "session_callbacks_v1.reserved": "Session.__init__.on_event",
+  "session_callbacks_v1.reserved0": "Session.__init__.on_event",
+  "session_callbacks_v1.struct_size": "Session.__init__.on_event",
+  "session_control.abort_compact.arg2": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "session_control.compact.arg2": {
+    "deferred": "Compaction needs dedicated worker ownership and cancellation."
+  },
+  "session_control.rewind_to_user_message.arg2": "Session.rewind_to_user_message",
+  "session_control.update_permission_mode.arg2": "Session.set_permission_mode",
+  "session_restore_config_v1.host": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "session_restore_config_v1.limits": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "session_restore_config_v1.reserved": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "session_restore_config_v1.reserved0": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "session_restore_config_v1.source": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "session_restore_config_v1.struct_size": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "skill_catalog_query_v1.additional_source_count": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_catalog_query_v1.additional_sources": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_catalog_query_v1.default_user_source_priority": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_catalog_query_v1.default_workspace_source_priority": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_catalog_query_v1.reserved0": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_catalog_query_v1.struct_size": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_catalog_query_v1.workspace_epoch": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_catalog_query_v1.workspace_home": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_catalog_query_v1.workspace_root": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_policy_v1.granted_skill_id_count": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_policy_v1.granted_skill_ids": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_policy_v1.reserved": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_policy_v1.reserved0": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_policy_v1.struct_size": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_source_v1.priority": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_source_v1.reserved": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_source_v1.reserved0": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_source_v1.root": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_source_v1.scope_code": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_source_v1.source_instance_id": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "skill_source_v1.struct_size": {
+    "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
+  },
+  "submitted_input_v1.input_id": {
+    "deferred": "Session.submit allocates the input ID and returns its acceptance sequence. Choosing an input ID requires an additional API."
+  },
+  "submitted_input_v1.reserved": "Session.submit",
+  "submitted_input_v1.reserved0": "Session.submit",
+  "submitted_input_v1.struct_size": "Session.submit",
+  "submitted_input_v1.text": "Session.submit",
+  "team_config_v1.lead_session_id": "Session.__init__.team",
+  "team_config_v1.member_lease": "Session.__init__.team",
+  "team_config_v1.member_name": "Session.__init__.team",
+  "team_config_v1.reserved": "Session.__init__.team",
+  "team_config_v1.role_code": "Session.__init__.team",
+  "team_config_v1.struct_size": "Session.__init__.team",
+  "team_config_v1.team_name": "Session.__init__.team"
 }
