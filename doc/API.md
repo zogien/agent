@@ -47,9 +47,12 @@ Node checkpoint exports include generation,
 size, chunk count and SHA-256 digest. [Node SDK](../sdk/node/README.md#run-context-cancellation-and-checkpoints) · [Python SDK](../sdk/python/README.md#tools-written-in-python)
 
 Node `streamTool` and Python `stream_tool` accept a media type and a handler
-that writes chunks to a per-call sink. Success returns a content-addressed
-artifact receipt. Node hosts can set `timeoutMs` on buffered and streaming
-tools. Queue time counts toward this deadline and late results are discarded.
+that writes chunks to a per-call sink. Every successful call commits a
+content-addressed artifact. The model receives its full content when it fits
+the result budget. Otherwise it receives a receipt and can use `ReadArtifact`
+to read the full content in ranges. Node hosts can set `timeoutMs` on buffered
+and streaming tools. Queue time counts toward this deadline and late results
+are discarded.
 See the [streaming callback contract](AGENTCORE_BINARY_ABI.md#host-byte-zero-tool-result-streaming).
 
 ## Node Session controls

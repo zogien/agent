@@ -123,10 +123,12 @@ runtime = metacodes.Runtime(host_tools=[export])
 `stream_tool(name, description, input_schema, media_type, handler)` accepts
 `text_utf8`, `json` or `binary` for `media_type`. Call `sink.write(data)` on the
 synchronous handler's thread with bytes or a UTF-8 string. A failed write
-raises an exception. On success the model receives an artifact receipt
-with the SHA-256 and length, and can read ranges with `ReadArtifact`.
-The artifact limit is 128 MiB. Raising `ToolError` discards partial output
-and forwards the same status and detail as a buffered tool.
+raises an exception. On success, AgentCore commits all chunks as one artifact,
+up to 128 MiB. If the full content fits the result budget, the model sees it
+inline. Otherwise it receives a receipt with the SHA-256 and length, and can
+use `ReadArtifact` to read the full content in ranges.
+Raising `ToolError` discards partial output and forwards the same status and
+detail as a buffered tool.
 
 On macOS and Linux, load a pinned process tool package with
 `Runtime(process_plugins=[{"root": "./review", "layer": "project"}])`.

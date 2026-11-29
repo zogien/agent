@@ -142,9 +142,11 @@ const exportRows = streamTool({
 
 Register the descriptor in `hostTools`. Use `text_utf8`, `json` or `binary` for
 `mediaType`. Each `await sink.write(chunk)` accepts a Buffer or UTF-8 string
-and rejects on a sink failure. Completion commits one artifact of up to
-128 MiB and returns its receipt to the model, which can use `ReadArtifact`
-to read a range. A thrown `ToolError` uses the same status and detail as
+and rejects on a sink failure. On success, AgentCore commits all chunks as
+one artifact, up to 128 MiB. If the full content fits the result budget,
+the model sees the content inline. Otherwise it receives a receipt and can
+use `ReadArtifact` with the SHA-256 artifact ID to read the full content
+in ranges. A thrown `ToolError` uses the same status and detail as
 a buffered tool and discards partial output.
 
 On macOS and Linux, load a pinned process tool package with

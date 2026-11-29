@@ -689,6 +689,26 @@ test('stream tool accepts text_utf8 for UTF-8 receipts and rejects text', { skip
   assert.equal(JSON.parse(lastToolResult(provider.requests[1])).media_type, 'text/plain; charset=utf-8');
 });
 
+test('short stream output is stored and readable by SHA-256', { skip }, async t => {
+  const expected = Buffer.from('雪だより第二块 🙂');
+  const digest = createHash('sha256').update(expected).digest('hex');
+  const artifactId = 'sha256:' + digest;
+  const spool = metacodes.streamTool({ name: 'spool', mediaType: 'text_utf8', async handler(_, context, sink) {
+    await sink.write('雪だより');
+    await sink.write('第二块 🙂');
+  } });
+  const provider = await withProvider(t, [['tool', 'spool', {}],
+    ['tool', 'ReadArtifact', { artifact_id: artifactId }], ['echo']]);
+  const root = workspace(t);
+  const { session } = open(t, { tools: [], hostTools: [spool] }, provider, root, { permissionMode: 'full_access' });
+  assert.equal((await session.run('write and read spool')).stopReason, 'end_turn');
+  const sessionRoot = path.join(root, '.metacodes', 'agentcore', 'sessions', session.describe().session_id);
+  assert.deepEqual(fs.readFileSync(path.join(sessionRoot, 'tool-results', 'sha256', digest + '.blob')), expected);
+  const read = JSON.parse(lastToolResult(provider.requests[2]));
+  assert.equal(read.artifact_id, artifactId);
+  assert.deepEqual(Buffer.from(read.data), expected);
+});
+
 test('stream tool publishes a multi-chunk artifact readable by the model', { skip }, async t => {
   const fixture = require('../../fixtures/host-tool-stream.json');
   let retained;

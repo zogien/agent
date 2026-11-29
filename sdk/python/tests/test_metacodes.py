@@ -8,6 +8,7 @@ METACODES_PY_SDK_REQUIRE_LIB=1, which CI sets so a missing library fails.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import sys
@@ -113,6 +114,26 @@ class PythonSdkTest(unittest.TestCase):
             session = self.session(runtime, provider, permission_mode="full_access")
             self.assertEqual(session.run("write").stop_reason, "end_turn")
             self.assertEqual(json.loads(last_tool_result(provider.requests[1]))["media_type"], "text/plain; charset=utf-8")
+
+    def test_short_stream_output_is_stored_and_readable_by_sha256(self):
+        expected = "雪だより第二块 🙂".encode("utf-8")
+        digest = hashlib.sha256(expected).hexdigest()
+        artifact_id = "sha256:" + digest
+
+        def spool(_, sink):
+            sink.write("雪だより")
+            sink.write("第二块 🙂")
+
+        tool = metacodes.stream_tool("spool", "Write short text", {"type": "object"}, "text_utf8", spool)
+        script = [("tool", "spool", {}), ("tool", "ReadArtifact", {"artifact_id": artifact_id}), ("echo",)]
+        with MockProvider(script) as provider, metacodes.Runtime(tools=[], host_tools=[tool]) as runtime:
+            session = self.session(runtime, provider, permission_mode="full_access")
+            self.assertEqual(session.run("write and read spool").stop_reason, "end_turn")
+            session_root = self.root / ".metacodes/agentcore/sessions" / session.describe()["session_id"]
+            self.assertEqual((session_root / "tool-results/sha256" / (digest + ".blob")).read_bytes(), expected)
+            read = json.loads(last_tool_result(provider.requests[2]))
+            self.assertEqual(read["artifact_id"], artifact_id)
+            self.assertEqual(read["data"].encode("utf-8"), expected)
 
     def test_stream_tool_artifact_can_be_read_by_model(self):
         fixture_path = Path(__file__).resolve().parents[2] / "fixtures/host-tool-stream.json"
