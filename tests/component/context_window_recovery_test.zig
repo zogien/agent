@@ -120,8 +120,8 @@ test "L2 context recovery: HTTP overflow with numbers → learned cap, one summa
 
     // The wall was learned for this endpoint from the server's own number.
     const learned = context_caps.lookup(url, "test-model") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u64, 150_000), learned.input_cap);
-    try std.testing.expectEqual(context_caps.Source.server_message, learned.source);
+    try std.testing.expectEqual(@as(u64, 150_000), learned.server.?.limit.tokens);
+    try std.testing.expectEqual(.input, learned.server.?.limit.kind);
     // ...and the pressure model now triggers below it instead of at the catalog's 155K.
     const p = cc.core_context_pressure.ContextPressure.fromModelWithCap(200_000, 32_000, null, 0, 150_000);
     try std.testing.expect(p.auto_compact_threshold < 150_000);
@@ -171,6 +171,6 @@ test "L2 context recovery: SSE overflow frame carries the numbers too" {
     try std.testing.expectEqualStrings("context_window_exceeded_recovery", cap.last_cause);
     const learned = context_caps.lookup(url, "test-model") orelse return error.TestUnexpectedResult;
     // total 262144 − completion 64000 = the prompt cap.
-    try std.testing.expectEqual(@as(u64, 198_144), learned.input_cap);
-    try std.testing.expectEqual(context_caps.Source.server_message, learned.source);
+    try std.testing.expectEqual(@as(u64, 198_144), learned.server.?.limit.inputCap(64_000));
+    try std.testing.expectEqual(.total, learned.server.?.limit.kind);
 }
