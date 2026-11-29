@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.16.0-fork.2 — 2026-11-29
+
 ### Fixed
 
 - Corrected the model profile guidance from #15. Hosts should declare the
