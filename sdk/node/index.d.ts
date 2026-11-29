@@ -20,6 +20,7 @@ export interface Tool<Args = Record<string, unknown>> {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  timeoutMs?: number;
   handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
 }
 
@@ -27,8 +28,18 @@ export function tool<Args = Record<string, unknown>>(spec: {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  timeoutMs?: number;
   handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
 }): Tool<Args>;
+
+export interface StreamTool<Args = Record<string, unknown>> extends Omit<Tool<Args>, 'handler'> {
+  mediaType: 'text' | 'json' | 'binary';
+  handler(args: Args, context: ToolContext, sink: { write(chunk: Buffer | string): Promise<void> }): void | Promise<void>;
+}
+
+export function streamTool<Args = Record<string, unknown>>(
+  spec: Omit<StreamTool<Args>, 'description' | 'inputSchema'> & { description?: string; inputSchema?: Record<string, unknown> }
+): StreamTool<Args>;
 
 export const HOST_FAILED: 1;
 export const HOST_REJECTED: 2;
@@ -261,7 +272,7 @@ export interface RuntimeOptions {
   mcpServers?: readonly McpServer[];
   mcpCatalogLimits?: { maxServers: number; maxNamespaceBytes: number; maxIssues: number };
   tools?: string[];
-  hostTools?: Tool<any>[];
+  hostTools?: (Tool<any> | StreamTool<any>)[];
   library?: string;
   preview?: boolean;
 }
@@ -364,7 +375,7 @@ export class Runtime {
   describeMcp(): Promise<McpCatalog>;
   constructor(options?: RuntimeOptions);
   readonly tools: string[];
-  readonly hostTools: Tool<any>[];
+  readonly hostTools: (Tool<any> | StreamTool<any>)[];
   resolveWorkspaceSkillCatalog(query?: SkillCatalogQuery): SkillCatalog;
   releaseCatalog(catalog: SkillCatalog): void;
   session(model: string, options?: SessionOptions): Session;

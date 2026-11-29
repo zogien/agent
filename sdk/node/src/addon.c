@@ -253,16 +253,22 @@ typedef struct pending_s {
     int done;
     uint32_t status;
     owned_t result;
+    uint64_t deadline;
+    bool streaming;
+    struct message_s *first_write, *last_write;
 } pending_t;
 
 static mutex_t gate = MUTEX_INITIALIZER;
 
-enum message_kind { MSG_COMPACT = 5, MSG_EVENT = 1, MSG_UI = 2, MSG_DONE = 3, MSG_TOOL = 4 };
+enum message_kind { MSG_EVENT = 1, MSG_UI, MSG_DONE, MSG_TOOL, MSG_COMPACT, MSG_TIMEOUT, MSG_WRITE };
 
-typedef struct {
+typedef struct message_s {
     enum message_kind kind;
     owned_t data;           /* event JSON, UI request JSON, tool arguments */
     uint64_t call_id;
+    uint64_t deadline;
+    struct message_s *next_write;
+    napi_deferred write_promise;
     uint64_t run_id;
     owned_t session_id;
     uint32_t tool_index;    /* MSG_TOOL */
@@ -362,6 +368,8 @@ struct runtime_s;
 typedef struct {
     struct runtime_s *runtime;
     uint32_t index;
+    uint32_t media_code;
+    uint64_t timeout_ms;
 } tool_ctx_t;
 
 typedef struct runtime_s {
@@ -377,6 +385,9 @@ typedef struct runtime_s {
 
 static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
                              metask_agentcore_bytes_view_v1 arguments, metask_agentcore_owned_bytes_v1 *out);
+static uint32_t host_stream_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
+                                    metask_agentcore_bytes_view_v1 arguments, const metask_agentcore_host_result_sink_v1 *sink,
+                                    uint32_t *media, metask_agentcore_owned_bytes_v1 *out);
 
 static void host_release(void *ctx, metask_agentcore_owned_bytes_v1 *owned) {
     (void)ctx;
@@ -439,6 +450,8 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     napi_get_array_length(env, argv[1], &host_count);
     runtime_t *runtime = (runtime_t *)calloc(1, sizeof(runtime_t));
     metask_agentcore_host_tool_v1 *host_tools = NULL;
+    metask_agentcore_host_stream_tool_v1 *stream_tools = NULL;
+    uint32_t buffered_count = 0, stream_count = 0;
     mcp_servers_t servers = {0};
     if (runtime == NULL) {
         free_list(&builtin);
@@ -449,7 +462,8 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         runtime->tool_contexts = (tool_ctx_t *)calloc(host_count, sizeof(tool_ctx_t));
         runtime->tool_strings = (owned_t *)calloc((size_t)host_count * 3, sizeof(owned_t));
         host_tools = (metask_agentcore_host_tool_v1 *)calloc(host_count, sizeof(metask_agentcore_host_tool_v1));
-        if (runtime->tool_contexts == NULL || runtime->tool_strings == NULL || host_tools == NULL) {
+        stream_tools = calloc(host_count, sizeof(*stream_tools));
+        if (!runtime->tool_contexts || !runtime->tool_strings || !host_tools || !stream_tools) {
             napi_throw_error(env, NULL, "out of memory");
             goto fail;
         }
@@ -457,20 +471,33 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     for (uint32_t i = 0; i < host_count; i++) {
         napi_value spec;
         napi_get_element(env, argv[1], i, &spec);
+        runtime->tool_count = i + 1;
         if (!get_property_string(env, spec, "name", &runtime->tool_strings[i * 3]) ||
             !get_property_string(env, spec, "description", &runtime->tool_strings[i * 3 + 1]) ||
             !get_property_string(env, spec, "schema", &runtime->tool_strings[i * 3 + 2]))
             goto fail;
-        runtime->tool_count = i + 1;
-        runtime->tool_contexts[i].runtime = runtime;
-        runtime->tool_contexts[i].index = i;
-        host_tools[i].struct_size = (uint32_t)sizeof(host_tools[i]);
-        host_tools[i].ctx = &runtime->tool_contexts[i];
-        host_tools[i].name = view_of(&runtime->tool_strings[i * 3]);
-        host_tools[i].description = view_of(&runtime->tool_strings[i * 3 + 1]);
-        host_tools[i].input_schema_json = view_of(&runtime->tool_strings[i * 3 + 2]);
-        host_tools[i].execute = host_execute;
-        host_tools[i].release_result = host_release;
+        tool_ctx_t *ctx = &runtime->tool_contexts[i];
+        ctx->runtime = runtime;
+        ctx->index = i;
+        if (!get_property_u32(env, spec, "mediaCode", &ctx->media_code) ||
+            !read_u64(env, spec, "timeoutMs", &ctx->timeout_ms)) {
+            napi_throw_type_error(env, NULL, "invalid host tool options");
+            goto fail;
+        }
+        metask_agentcore_bytes_view_v1 name = view_of(&runtime->tool_strings[i * 3]);
+        metask_agentcore_bytes_view_v1 description = view_of(&runtime->tool_strings[i * 3 + 1]);
+        metask_agentcore_bytes_view_v1 schema = view_of(&runtime->tool_strings[i * 3 + 2]);
+        if (ctx->media_code) {
+            stream_tools[stream_count++] = (metask_agentcore_host_stream_tool_v1){
+                .struct_size = sizeof(*stream_tools), .ctx = ctx, .name = name, .description = description,
+                .input_schema_json = schema, .execute_stream = host_stream_execute, .release_detail = host_release,
+            };
+        } else {
+            host_tools[buffered_count++] = (metask_agentcore_host_tool_v1){
+                .struct_size = sizeof(*host_tools), .ctx = ctx, .name = name, .description = description,
+                .input_schema_json = schema, .execute = host_execute, .release_result = host_release,
+            };
+        }
     }
 
     atomic_init(&runtime->refs, 1);
@@ -481,11 +508,13 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.builtin_tools = builtin.views;
     config.builtin_tool_count = builtin.count;
     config.host_tools = host_tools;
-    config.host_tool_count = host_count;
+    config.host_tool_count = buffered_count;
     config.preview = preview ? 1 : 0;
     metask_agentcore_mcp_catalog_limits_v1 limits = {.struct_size = sizeof(limits)};
     metask_agentcore_process_plugin_source_v1 sources[METASK_AGENTCORE_MAX_PROCESS_PLUGIN_SOURCES_V1] = {0};
     metask_agentcore_runtime_plugin_config_v1 plugins = {.struct_size = sizeof(plugins)};
+    plugins.host_stream_tools = stream_count ? stream_tools : NULL;
+    plugins.host_stream_tool_count = stream_count;
     if (argc == 4) {
         napi_value opts = argv[3], catalog = node_field(env, opts, "limits");
         napi_valuetype type;
@@ -522,10 +551,12 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         config.mcp_server_count = servers.count;
     }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->runtime->create(&config, plugins.process_plugin_count ? &plugins : NULL, &runtime->handle, &diagnostic);
+    uint32_t status = g_api->runtime->create(&config, plugins.process_plugin_count || stream_count ? &plugins : NULL, &runtime->handle, &diagnostic);
     free_servers(&servers);
     free_list(&builtin);
     free(host_tools);
+    free(stream_tools);
+    stream_tools = NULL;
     host_tools = NULL;
     if (status != METASK_AGENTCORE_STATUS_OK) {
         throw_status(env, "runtime.create", status, &diagnostic);
@@ -541,6 +572,7 @@ fail:
     free_list(&builtin);
 fail_after_list:
     free(host_tools);
+    free(stream_tools);
     for (uint32_t i = 0; i < runtime->tool_count * 3; i++) free(runtime->tool_strings[i].ptr);
     free(runtime->tool_strings);
     free(runtime->tool_contexts);
@@ -866,25 +898,79 @@ static uint32_t session_on_event(void *ctx, const metask_agentcore_run_context_v
     return METASK_AGENTCORE_EVENT_CONTINUE;
 }
 
+static owned_t timeout_detail(const tool_ctx_t *tool) {
+    const owned_t *name = &tool->runtime->tool_strings[tool->index * 3];
+    const char suffix[] = " timed out";
+    size_t len = name->len + sizeof(suffix) - 1;
+    uint8_t *ptr = malloc(len);
+    if (!ptr) return (owned_t){0};
+    memcpy(ptr, name->ptr, name->len);
+    memcpy(ptr + name->len, suffix, sizeof(suffix) - 1);
+    return (owned_t){ptr, len};
+}
+
+static void process_write(session_t *session, pending_t *pending, const metask_agentcore_host_result_sink_v1 *sink) {
+    message_t *write = pending->first_write;
+    pending->first_write = write->next_write;
+    if (!pending->first_write) pending->last_write = NULL;
+    if (session->cancel_requested) {
+        write->status = METASK_AGENTCORE_HOST_SINK_ABORTED;
+    } else if (pending->done && pending->status != METASK_AGENTCORE_HOST_OK) {
+        write->status = METASK_AGENTCORE_HOST_SINK_CLOSED;
+    } else {
+        mutex_unlock(&gate);
+        write->status = sink->write(sink->ctx, view_of(&write->data));
+        mutex_lock(&gate);
+    }
+    free(write->data.ptr);
+    write->data = (owned_t){0};
+    enqueue(session, write);
+}
+
 static uint32_t dispatch_request(session_t *session, const metask_agentcore_run_context_v1 *run,
-                                 enum message_kind kind, uint32_t index, metask_agentcore_bytes_view_v1 input,
+                                 tool_ctx_t *tool, const metask_agentcore_host_result_sink_v1 *sink, metask_agentcore_bytes_view_v1 input,
                                  metask_agentcore_owned_bytes_v1 *out) {
-    uint32_t unavailable = kind == MSG_UI ? METASK_AGENTCORE_UI_UNAVAILABLE : METASK_AGENTCORE_HOST_FAILED;
+    uint32_t unavailable = tool ? METASK_AGENTCORE_HOST_FAILED : METASK_AGENTCORE_UI_UNAVAILABLE;
     *out = (metask_agentcore_owned_bytes_v1){0};
     if (!session || session->detached || session->cancel_requested || session->next_call == UINT64_MAX) return unavailable;
     message_t *message = calloc(1, sizeof(*message));
     if (!message) return unavailable;
     pending_t pending = {.id = ++session->next_call, .status = unavailable, .next = session->pending};
-    message->kind = kind;
-    message->tool_index = index;
+    pending.streaming = sink != NULL;
+    message_t *timeout = NULL;
+    if (tool && tool->timeout_ms) {
+        timeout = calloc(1, sizeof(*timeout));
+        if (!timeout) { free_message(message); return unavailable; }
+        timeout->kind = MSG_TIMEOUT;
+        timeout->call_id = pending.id;
+        message->deadline = pending.deadline = monotonic_ms() + tool->timeout_ms;
+    }
+    message->kind = tool ? MSG_TOOL : MSG_UI;
+    message->tool_index = tool ? tool->index : 0;
     message->run_id = run->run_id;
     message->call_id = pending.id;
     message->session_id = copy_bytes(run->session_id.ptr, run->session_id.len);
     message->data = copy_bytes(input.ptr, input.len);
-    if (!enqueue(session, message)) return unavailable;
+    if (!enqueue(session, message)) { free(timeout); return unavailable; }
     session->pending = &pending;
     cond_init(&pending.cond);
-    while (!pending.done) cond_wait(&pending.cond, &gate);
+    for (;;) {
+        uint64_t now = pending.deadline ? monotonic_ms() : 0;
+        if (!pending.done && pending.deadline && now >= pending.deadline) {
+            pending.result = timeout_detail(tool);
+            pending.done = 1;
+            enqueue(session, timeout);
+            timeout = NULL;
+        }
+        if (pending.first_write) {
+            process_write(session, &pending, sink);
+        } else if (pending.done) break;
+        else if (pending.deadline) {
+            uint64_t remaining = pending.deadline - now;
+            cond_wait_ms(&pending.cond, &gate, remaining > INT32_MAX ? INT32_MAX : (unsigned)remaining);
+        } else cond_wait(&pending.cond, &gate);
+    }
+    free(timeout);
     pending_t **link = &session->pending;
     while (*link != &pending) link = &(*link)->next;
     *link = pending.next;
@@ -894,29 +980,38 @@ static uint32_t dispatch_request(session_t *session, const metask_agentcore_run_
     return pending.status;
 }
 
-static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
-                             metask_agentcore_bytes_view_v1 arguments, metask_agentcore_owned_bytes_v1 *out) {
+static uint32_t host_stream_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
+                                    metask_agentcore_bytes_view_v1 arguments, const metask_agentcore_host_result_sink_v1 *sink,
+                                    uint32_t *media, metask_agentcore_owned_bytes_v1 *out) {
     tool_ctx_t *tool = ctx;
     mutex_lock(&gate);
     session_t *session = tool->runtime->sessions;
     while (session && session->handle != run->session) session = session->next;
-    uint32_t status = dispatch_request(session, run, MSG_TOOL, tool->index, arguments, out);
+    uint32_t status = dispatch_request(session, run, tool, sink, arguments, out);
     mutex_unlock(&gate);
+    if (media) *media = status == METASK_AGENTCORE_HOST_OK ? tool->media_code : 0;
     return status;
+}
+
+static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
+                             metask_agentcore_bytes_view_v1 arguments, metask_agentcore_owned_bytes_v1 *out) {
+    return host_stream_execute(ctx, run, arguments, NULL, NULL, out);
 }
 
 static uint32_t session_on_ui_request(void *ctx, const metask_agentcore_run_context_v1 *run,
                                       metask_agentcore_bytes_view_v1 request_json, metask_agentcore_owned_bytes_v1 *out) {
     mutex_lock(&gate);
-    uint32_t status = dispatch_request(ctx, run, MSG_UI, 0, request_json, out);
+    uint32_t status = dispatch_request(ctx, run, NULL, NULL, request_json, out);
     mutex_unlock(&gate);
     return status;
 }
 
-static void answer(session_t *session, uint64_t id, uint32_t status, owned_t text) {
+static bool answer(session_t *session, uint64_t id, uint32_t status, owned_t text) {
+    bool accepted = false;
     mutex_lock(&gate);
     for (pending_t *p = session->pending; p; p = p->next) {
-        if (p->id == id && !p->done) {
+        if (p->id == id && !p->done && (!p->deadline || monotonic_ms() < p->deadline)) {
+            accepted = true;
             p->result = text;
             text.ptr = NULL;
             p->status = status;
@@ -927,6 +1022,7 @@ static void answer(session_t *session, uint64_t id, uint32_t status, owned_t tex
     }
     mutex_unlock(&gate);
     free(text.ptr);
+    return accepted;
 }
 
 static void session_release_response(void *ctx, metask_agentcore_owned_bytes_v1 *owned) {
@@ -959,9 +1055,19 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
     }
     napi_value undefined;
     napi_get_undefined(env, &undefined);
-    napi_value argv[6];
+    napi_value argv[7];
     size_t argc = 0;
-    if (message->kind == MSG_EVENT) {
+    if (message->kind == MSG_WRITE) {
+        napi_value status;
+        napi_create_uint32(env, message->status, &status);
+        napi_resolve_deferred(env, message->write_promise, status);
+        free_message(message);
+        return;
+    } else if (message->kind == MSG_TIMEOUT) {
+        napi_create_string_utf8(env, "timeout", NAPI_AUTO_LENGTH, &argv[0]);
+        argv[1] = node_unsigned(env, message->call_id);
+        argc = 2;
+    } else if (message->kind == MSG_EVENT) {
         napi_create_string_utf8(env, "event", NAPI_AUTO_LENGTH, &argv[0]);
         argv[1] = make_string(env, &message->data);
         argc = 2;
@@ -972,7 +1078,8 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         napi_create_uint32(env, message->tool_index, &argv[3]);
         argv[4] = node_unsigned(env, message->run_id);
         argv[5] = make_string(env, &message->session_id);
-        argc = 6;
+        napi_get_boolean(env, message->deadline && monotonic_ms() >= message->deadline, &argv[6]);
+        argc = 7;
     } else {
         session->running = 0;
         napi_unref_threadsafe_function(env, session->tsfn);
@@ -2025,8 +2132,47 @@ static napi_value complete_call(napi_env env, napi_callback_info info) {
     owned_t text;
     if (!session || !get_id(env, argv[1], &id) ||
         napi_get_value_uint32(env, argv[2], &status) != napi_ok || !get_string(env, argv[3], &text)) return NULL;
-    answer(session, id, status, text);
-    return NULL;
+    napi_value accepted;
+    napi_get_boolean(env, answer(session, id, status, text), &accepted);
+    return accepted;
+}
+
+static napi_value write_chunk(napi_env env, napi_callback_info info) {
+    size_t argc = 3, len;
+    napi_value argv[3], promise;
+    void *bytes;
+    uint64_t id;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (!session || !get_id(env, argv[1], &id) || napi_get_buffer_info(env, argv[2], &bytes, &len) != napi_ok) return NULL;
+    message_t *write = calloc(1, sizeof(*write));
+    if (!write || (len && !(write->data = copy_bytes(bytes, len)).ptr)) {
+        free(write);
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
+    write->kind = MSG_WRITE;
+    if (napi_create_promise(env, &write->write_promise, &promise) != napi_ok) {
+        free_message(write);
+        return NULL;
+    }
+    mutex_lock(&gate);
+    for (pending_t *p = session->pending; p; p = p->next) {
+        if (p->id == id && p->streaming && !p->done) {
+            if (p->last_write) p->last_write->next_write = write;
+            else p->first_write = write;
+            p->last_write = write;
+            cond_wake(&p->cond);
+            mutex_unlock(&gate);
+            return promise;
+        }
+    }
+    mutex_unlock(&gate);
+    napi_value closed;
+    napi_create_uint32(env, METASK_AGENTCORE_HOST_SINK_CLOSED, &closed);
+    napi_resolve_deferred(env, write->write_promise, closed);
+    free_message(write);
+    return promise;
 }
 
 typedef struct {
@@ -2228,6 +2374,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);
     EXPORT("sessionDestroy", session_destroy);
     EXPORT("completeCall", complete_call);
+    EXPORT("writeChunk", write_chunk);
     EXPORT("lockPath", lock_file);
     EXPORT("unlockPath", unlock_file);
     napi_value revision;
