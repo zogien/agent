@@ -2552,6 +2552,12 @@ and `recoverable: false`. The C ABI's types, statuses and callback contract
 are unchanged; `permission_provenance` remains the typed record of the
 callback outcome.
 
+A Permission callback returning `METASK_AGENTCORE_UI_CANCELLED` with empty
+output records `user_cancelled` in `permission_provenance`. The tool does
+not execute. Its result has code `permission_denied`, `recoverable: true`,
+and the interrupt-or-close detail from the wire protocol. The Run continues
+and the Session accepts the next Run. [Wire protocol §1.4](WIRE_PROTOCOL.md#14-requests-nobody-answered)
+
 ### Completion boundary
 
 Revision 29 exposes no Completion handle, DTO, status, or function slot.
@@ -2774,6 +2780,12 @@ library and therefore cannot be recovered. Native/process tools and
 `HostStreamToolV1` callbacks that use the byte-zero spool avoid constructing
 that raw buffer at all; only their optional failure/rejection detail uses the
 completed-buffer cap.
+
+A model-visible host tool failure carries `error.code` equal to
+`HostToolFailed` or `HostToolRejected` according to the callback status.
+The optional nonempty UTF-8 detail appears in `error.detail` subject to the
+encoded payload limit. Empty or unrepresentable detail uses the kernel's
+fallback message.
 
 Every AgentCore Session stores artifacts under
 `<workspace.home|root>/.metacodes/agentcore/sessions/<logical_session_id>`.

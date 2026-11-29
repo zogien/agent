@@ -38,6 +38,12 @@ it ends with `STOP_API_ERROR` and a `context_window` model error whose
 includes the estimated input, blocking threshold, compaction outcome and any
 limit the server reported.
 
+The Node and Python SDKs accept host-assigned Run IDs, load process tool
+packages, and expose checkpoint pressure in Run results. A UI callback can
+cancel a question or permission prompt. Tool handlers can report a failure or
+rejection with their own detail. Node checkpoint exports include generation,
+size, chunk count and SHA-256 digest. [Node SDK](../sdk/node/README.md#run-context-cancellation-and-checkpoints) · [Python SDK](../sdk/python/README.md#tools-written-in-python)
+
 ## Node Session controls
 
 The Node SDK accepts ordered text and image parts in `session.run` and
