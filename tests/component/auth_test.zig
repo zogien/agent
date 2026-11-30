@@ -5,7 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 // 可移植 env 写入走 platform.paths(POSIX setenv / Windows _putenv_s)。
 // 保留 POSIX 调用形状的薄壳,免改下面二十多个调用点。

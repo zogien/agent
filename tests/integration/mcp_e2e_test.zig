@@ -420,14 +420,15 @@ fn elicitAcceptHandler(ctx: *anyopaque, _: []const u8, alloc: std.mem.Allocator)
 test "MCP P0.3: elicitation 往返 — server 发 elicitation/create,client handler accept,tool 完成" {
     const a = std.testing.allocator;
     const argv = [_]?[*:0]const u8{ mock_mcp_path, null };
-    var client = core.mcp_client.McpClient.connect(a, argv[0..]) catch |err| {
+    var handler_called = false;
+    var client = core.mcp_client.McpClient.connectWith(a, .{
+        .spawn = .{ .argv = argv[0..] },
+        .elicit = .{ .ctx = @ptrCast(&handler_called), .handleFn = elicitAcceptHandler },
+    }) catch |err| {
         std.debug.print("connect failed: {s}\n", .{@errorName(err)});
         return err;
     };
     defer client.close();
-
-    var handler_called = false;
-    client.elicit = .{ .ctx = @ptrCast(&handler_called), .handleFn = elicitAcceptHandler };
     // callTool "elicit" → server 中途发 elicitation/create → client handler 应答 accept → server 回结果。
     const result = try client.callTool("elicit", "{}");
     defer a.free(result);

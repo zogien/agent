@@ -3,7 +3,7 @@ const pfs = @import("platform").fs;
 const paths = @import("platform").paths;
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 const tinykg_binary = @import("tinykg_binary.zig");
 
 const FORMAL_TOOL_SSE_TEMPLATE =

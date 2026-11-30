@@ -2,7 +2,8 @@
 
 metacodes keeps its own Skills and MCP configuration under its state root
 (`~/.metacodes` unless `--state-dir`, `METACODES_HOME` or the install manifest
-chooses another), and also reads what Claude Code and Codex users already have,
+chooses another), and also reads what Claude Code, Codex and Metacode users
+already have,
 with each tool's own semantics. This page is the contract for the CLI hosts
 (terminal REPL and headless CLI). AgentCore keeps the narrower,
 `.agents/skills`-only policy described in
@@ -20,7 +21,7 @@ frozen policy format.
 ### Where Skills are found
 
 Every root below is a *compat* source (`catalog.Profile.compat` in
-`src/skills/runtime/catalog.zig`). A name defined in several places takes the
+`packages/coding/src/skills/runtime/catalog.zig`). A name defined in several places takes the
 highest tier, as in Claude Code — enterprise, then personal, then project — so a
 checked-out repository cannot shadow a Skill the user installed.
 
@@ -46,7 +47,7 @@ Discovery follows what both tools do:
 
 ### `SKILL.md`
 
-The frontmatter is YAML (`src/skills/runtime/frontmatter.zig`): quoted
+The frontmatter is YAML (`packages/coding/src/skills/runtime/frontmatter.zig`): quoted
 strings, folded `>` and literal `|` blocks, block and flow lists, nested maps,
 comments, CRLF and a BOM all parse. As in Codex, a one-line value that only
 looks like a flow collection (`argument-hint: [pr] [priority]`) stays text, and
@@ -96,14 +97,38 @@ dropped (names stay). Activating a Skill returns its rendered body preceded by
 directory.
 
 For compat sources that directory is the live Skill directory, as in Claude
-Code and Codex: only `SKILL.md` and `agents/openai.yaml` are read at startup,
-so Skills that carry a virtualenv, `node_modules` or large assets work.
-(AgentCore's canonical sources still snapshot and materialize the whole tree.)
+Code and Codex: only `SKILL.md` and `agents/openai.yaml` are read when the
+Skills are loaded, so Skills that carry a virtualenv, `node_modules` or large
+assets work. (AgentCore's canonical sources still snapshot and materialize the
+whole tree.)
+
+### Changes during a session
+
+A session watches every compat Skill root (present or not), each entry in it,
+and that entry's `SKILL.md`, `sealed.json` and `agents/openai.yaml`. Before
+each request of a top-level Run (at most once a second, one stat each) it
+reads the Skills again when one of them changed. From then on a new Skill can
+be activated, an edited one runs its new `SKILL.md`, and a removed one is
+refused, with no restart.
+
+The listings in the system prompt and the `Skill` tool stay byte for byte as
+they were, so the prompt cache holds. The model is told in a system reminder
+which Skills are new (with their description), which are gone and which
+changed; like the MCP reminder it is read back from the system prompt and the
+reminders still in the conversation, so compaction and `/clear` tell it again.
+A session that started without a model-invocable Skill gains the `Skill` tool
+when the first one appears, and that request misses the prompt cache once.
+
+Plugin Skills are not watched: their package is a fixed generation. An
+activation already running keeps the Skill it started with, and a background
+agent or teammate keeps the Skill list it started with; nothing they hold is
+freed before the session ends. Completion of `/` commands, `/skills` and
+`/doctor` show the Skills as they are now.
 
 ### `skillOverrides`
 
 Claude Code's per-Skill setting, read from the same files
-(`src/skills/overrides.zig`): `~/.claude/settings.json` <
+(`packages/coding/src/skills/overrides.zig`): `~/.claude/settings.json` <
 `<project>/.claude/settings.json` < `<project>/.claude/settings.local.json`,
 where the project is the repository root or, outside one, the working
 directory.
@@ -197,7 +222,7 @@ credentials of its own.
 
 ### Sources and precedence
 
-`src/mcp/config.zig` reads, highest precedence first; a server name takes the
+`packages/coding/src/mcp/config.zig` reads, highest precedence first; a server name takes the
 whole entry from the highest source (fields never merge):
 
 | Source | Format | Child environment | `${VAR}` expansion |
@@ -209,8 +234,10 @@ whole entry from the highest source (fields never merge):
 | `~/.claude.json` `mcpServers` | Claude Code user scope | inherited | yes |
 | `<dir>/.codex/config.toml` `[mcp_servers.*]` | Codex project layer, trusted projects only | Codex allowlist | no |
 | `$CODEX_HOME/config.toml` `[mcp_servers.*]` | Codex user layer | Codex allowlist | no |
+| `~/.metacode/config.toml` `[mcp_servers.*]` | Metacode user layer (Codex format) | Codex allowlist | no |
 
-`"mcpImport": {"claude": false, "codex": false}` turns the foreign sources off;
+`"mcpImport": {"claude": false, "codex": false, "metacode": false}` turns the
+foreign sources off;
 an entry `{"enabled": false}` without a command or URL disables that name in
 every lower source.
 
@@ -221,6 +248,68 @@ per-project state in `~/.claude.json`. `disabledMcpjsonServers` anywhere wins,
 and the shared `.claude/settings.json` can reject but not approve. A Codex
 project layer is read only when `$CODEX_HOME/config.toml` marks the project
 `trust_level = "trusted"`.
+
+### Adding and removing servers
+
+`metacodes mcp add` writes one entry into `mcpServers` of
+`<state root>/config.json`, the first source above, and `metacodes mcp remove`
+takes it out again (`apps/cli/src/app/mcp_config_edit.zig`):
+
+```sh
+metacodes mcp add docs https://example.com/mcp --header X-Team=core
+metacodes mcp add linear --type sse https://mcp.linear.app/sse
+metacodes mcp add github --env 'GITHUB_PERSONAL_ACCESS_TOKEN=${GITHUB_TOKEN}' -- npx -y @modelcontextprotocol/server-github
+metacodes mcp add-json tracker '{"type":"http","url":"https://t.example/mcp","oauth":{"clientId":"cli"}}'
+metacodes mcp remove docs
+```
+
+A URL (positional or `--url`) makes an HTTP server (Streamable HTTP, or
+`--type sse`) and takes `--header <name>=<value>`; a command makes a stdio
+server and takes `--env <name>=<value>`. Claude Code's and Codex's spellings
+of the same command work as well (`-t/--transport`, `-e`, `-H "Name: value"`,
+`-s user|local`, `--bearer-token-env-var`, `--client-id`, `--callback-port`),
+so a command copied from a server's install page for either of them installs
+the server here. `-s project` is refused with a pointer to `.mcp.json`, and
+`--client-secret` is refused because metacodes logs in as a public client.
+`add-json` takes the whole entry as one JSON object, in the shape of
+[Entry fields](#entry-fields). Values may name `${VAR}`, expanded when a
+session starts, so a token need not be written into the file.
+
+Before writing, `add` reads the entry the way a session will and refuses one
+no session could use (exit 2), naming the loader's problem. The edit is a
+read-modify-write under the file's lock: only that one member changes, every
+other key (`jev`, a legacy `mcp_servers` array, provider settings) keeps its
+value and place, and the file is replaced atomically with mode 0600. A name
+already configured — in that file, its legacy array, or another source the
+entry would shadow — is refused unless `--force`. `remove` edits only
+`mcpServers`: a legacy entry or another program's file is explained, not
+changed. It also forgets the server's stored login, unless a server of the
+same name and URL is still configured.
+
+After writing, `add` connects the server once, as a session would (its stored
+login included, its log left alone), and prints what happened: the number of
+tools, or for a 401 the `mcp login` command to run (`--no-check` skips the
+check). A running session picks the change up before its next request (see
+"Changes during a session"); a new session connects the server when it
+starts. `metacodes mcp list` shows each configured server, the
+file it comes from, its transport, how a URL server authenticates
+(`auth: configured`, `auth: OAuth (<issuer>)`, an expired login, or
+`auth: not logged in`, which says no credential is stored, not that the server
+needs none) and, unless `--no-check`, whether it connects now. Every hint
+these commands print names the command that ran them (`metacodes-dev mcp login`
+for a side-by-side install), as the other next-step hints do (#482).
+
+The interactive and headless CLI tell the model the same in the environment
+section of the system prompt: that its command is the one that started it
+(not `metacode`, a different product, nor any other similarly named program),
+that `<command> mcp add`, `mcp login` and `mcp list` manage MCP servers, and
+that a server added, changed or logged in to during a session is connected
+before the next request, with a system reminder listing its tools, unless it
+is defined inside the working directories, where it waits for the user's
+`/mcp reconnect <name>`. The lines name the command only;
+they carry no path or server, so they stay the same for every session of an
+install. A host that builds an App without the CLI's command name (the daemon,
+an embedder) gets no such lines.
 
 ### Entry fields
 
@@ -275,8 +364,8 @@ repository may carry, and the flow is PKCE for a public client.
   and the Windows equivalents) plus the CA-bundle variables, then `env_vars`,
   then `env`. A bare command is looked up on the child's own `PATH`; a relative
   path resolves against `cwd` (default: the session's working directory).
-- **Timeouts.** The handshake has 30 s by default; a server that does not
-  answer is reported and the others start anyway (all servers start in
+- **Timeouts.** The handshake has 30 s by default, connecting (DNS, TCP,
+  TLS) included; a server that does not answer is reported and the others start anyway (all servers start in
   parallel). Tool calls are unbounded unless a tool timeout is configured
   (Codex entries default to 300 s); an expired call is cancelled with
   `notifications/cancelled`.
@@ -320,7 +409,7 @@ starts it; it does not allow its tools. `ListMcpResourcesTool` and
 
 ### Protocol
 
-The client (`src/mcp/client.zig`, the one implementation every entry point
+The client (`packages/coding/src/mcp/client.zig`, the one implementation every entry point
 runs; see [MCP_ARCHITECTURE.md](MCP_ARCHITECTURE.md)) speaks MCP 2026-07-28 and
 the handshake revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05:
 
@@ -334,26 +423,34 @@ the handshake revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05:
   Over stdio, a server that exits or stays silent on the probe is restarted for
   the handshake. Over HTTP, a timeout, a network failure or 401/403 is an error,
   not a reason to fall back.
-- The handshake answers server `ping`s and form-mode elicitation requests;
-  undeclared requests get `method_not_found`. `tools/list` follows
-  `nextCursor` (an empty string is a cursor too).
+- The handshake answers server `ping`s and form-mode elicitation requests,
+  echoing the request's id whether it is a number or a string; undeclared
+  requests get `method_not_found`. Elicitation is declared only when the
+  connection was given a handler: the CLI has no elicitation UI yet, so it
+  declares none and declines an elicitation a server sends anyway.
+  `tools/list` follows `nextCursor` (an empty string is a cursor too).
 - Streamable HTTP POSTs every message with `Accept: application/json,
   text/event-stream`, reads JSON or SSE responses (a mid-stream server request
   is answered on its own POST), keeps the handshake's `MCP-Session-Id` and
-  `MCP-Protocol-Version` (DELETE on close), and sends `Mcp-Method`, `Mcp-Name`
+  `MCP-Protocol-Version` (DELETE on close, given at most 1 s; a 404 to a request carrying the
+  session id means the server ended the session, so the client sends a new
+  `initialize` without it, adopts the revision the server selects, and repeats
+  the request once in the new session), and sends `Mcp-Method`, `Mcp-Name`
   and `Mcp-Param-*` (from `x-mcp-header`; a tool with an invalid annotation is
   dropped) on 2026-07-28. An SSE response that ends before its answer is
   resumed when the server numbered its events: after the stream's `retry`
   delay (1 s by default, 10 s at most), a GET with `Last-Event-ID` (the id of
   the last event received whole) and the session headers reopens it and the server replays the rest (2025-03-26
-  through 2025-11-25; at most 3 attempts that bring nothing new). On
+  through 2025-11-25; at most 3 consecutive attempts that bring no new event
+  id, so a polling server whose every stream opens with a fresh priming event
+  keeps the call open until it answers or the request times out). On
   2026-07-28 the answer is lost instead, and the client reports the call as
   indeterminate rather than sending it again.
 - A `tools/call` is sent once. A failure after the request left (a timeout, a
   dropped connection, a server exit) tells the model that the call may have
   executed and to check its effect before repeating it. A POST whose body was
-  never fully written, or that a 401 refused, is known not to have run and is
-  retried. A `tools/call` does not reuse an HTTP connection idle for more than
+  never fully written, that a 401 refused, or that a 404 refused for an
+  expired session, is known not to have run and is retried. A `tools/call` does not reuse an HTTP connection idle for more than
   a second, since the race with a server closing it could not be retried.
 - **HTTP+SSE** (`type: "sse"`, revision 2024-11-05, which many hosted
   servers still offer at an `/sse` URL): a long-lived `GET <url>`
@@ -387,7 +484,7 @@ An HTTP or SSE server that answers 401 is `needs authentication` in `/mcp`
 and the footer. `metacodes mcp login <server>` logs in once; every session
 after that sends the token and keeps it fresh. The flow is the MCP
 authorization specification's (2025-06-18 / 2025-11-25, with the 2025-03-26
-fallback), in `src/mcp/oauth.zig`:
+fallback), in `packages/coding/src/mcp/oauth.zig`:
 
 1. **Discovery.** An unauthenticated request in the server's own transport
    (a POST of `initialize`, or the SSE stream's GET) earns a 401 whose
@@ -414,9 +511,30 @@ fallback), in `src/mcp/oauth.zig`:
    `resource` (the canonical server URL). The redirect is
    `http://localhost:<port>/callback`, Claude Code's path, on a
    kernel-chosen port, or `oauth.callbackPort` for a client whose redirect is
-   registered in advance.
+   registered in advance. In an SSH session (`SSH_CONNECTION` or `SSH_TTY`
+   set), where that redirect lands on this machine and the browser is on
+   another one, the CLI prints the forward the callback needs, with the port
+   it bound: `ssh -L <port>:127.0.0.1:<port> <you>@<this machine>`. A
+   browser on another computer ends on a page that does not load: paste that
+   page's address at the prompt and the login finishes here. The address is
+   judged as the callback would be (path, `state`, `code`, `error`), so one
+   from another login is refused and the wait goes on. The CLI waits at most
+   `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` (ten minutes by default, `0` for no
+   limit), then exits 1 having stored nothing (#740). A redirect that
+   carries the login's `state` and an `error`, as a denial on the
+   authorization page does, ends the login: the CLI prints what the
+   authorization server said and exits 1 having stored nothing (#749).
 4. **Token.** The code is exchanged with its verifier and the same
-   `resource`; the answer is stored in
+   `resource`. Before it is stored, the new token is tried with one
+   authenticated request in the server's own transport (an `initialize`, or
+   the SSE stream's GET; a session it opens is ended with `DELETE`). A 401
+   or 403 fails the login and stores nothing: the CLI prints the server's
+   answer (`error`, `error_description`, the scope it asks for, a body
+   excerpt) and the scope requested and granted. Any other status, or no
+   answer, stores the token and says it is unverified. A token response
+   whose `scope` is `""` is recorded as no scope granted. A refused
+   registration or token request prints the authorization server's `error`
+   and `error_description`. The answer is stored in
    `<state root>/mcp-oauth/<server>-<hash>.json` (mode 0600, written
    atomically), keyed to the server name and URL so a token never reaches
    another URL.
@@ -445,9 +563,67 @@ the negotiated revision, needs authentication — with the `metacodes mcp login`
 command that fixes it — or why it failed), tool count and log, followed by project servers awaiting approval, disabled names and
 configuration problems. While servers are still connecting it shows each one's
 state so far (`connecting… 3s`), without waiting for them.
-The tool list is fixed for a session (it is part of the cached prompt); when a
-server announces `notifications/tools/list_changed`, `/mcp` says so and the new
-list applies after a restart.
+The model is told as well: when ToolSearch finds nothing, or the model calls
+an `mcp__…` tool that does not exist, the result names the configured servers
+that give no tools with the reason `/mcp` shows (for a 401, the
+`metacodes mcp login` command; for one still connecting, that it is), and asks
+the model to tell the user instead of reaching the server another way. The
+same result reads the configuration again at that moment and names a server
+added since the session last read it; that one is connected before the next
+request. Nothing about them enters the system prompt. A `-p` run prints one
+`warning: MCP server '<name>' did not connect: <reason>` line per such server
+to stderr before it starts, and `--json` adds them to the result line as
+`mcp_unavailable`.
+
+### Changes during a session
+
+A session watches every file its MCP configuration is read from (each source
+above, present or not) and `<state root>/mcp-oauth`. Before each request of a
+top-level Run (the first request of a Run and every one after a batch of tool
+calls) it looks at them, at most once a second and with one stat each. Only
+when one changed does it read the configuration again and compare it server
+by server with what the session is using:
+
+- A server added, or one whose entry changed (any field that affects how it
+  connects), connects on a worker thread. The request waits up to 5 s for it;
+  one that takes longer is published before a later request.
+- A server that needed a login connects again once its stored login changes
+  (`metacodes mcp login`), not on every later change to the configuration.
+- A server removed from the configuration, or disabled, is disconnected. A
+  call that a background agent has in flight on it finishes first.
+- A server that announces `notifications/tools/list_changed` has its tool list
+  read again.
+
+A configuration file that cannot be parsed as it stands (half written, say)
+holds every change back until it can be; the servers it listed stay as they
+are.
+
+The system prompt and the tool schemas already sent stay byte for byte as they
+were, so the prompt cache holds. The model learns of the change from a system
+reminder appended to the conversation: the new MCP tools with a one-line
+summary each (loaded with ToolSearch, like every deferred tool), the ones that
+are gone, and one line per server whose state changed (connected, failed and
+why, needs a login, not connected automatically). What the model has been told
+is read back from the system prompt and the reminders still in the
+conversation, so after compaction, `/clear` or a resume it is told again, and
+it is never told twice. A tool the model had already loaded keeps its schema
+in the requests after its server goes; calling it fails and says why.
+
+A server added or changed in a file inside the session's working directories
+(the current directory, `--add-dir` directories and the sandbox's
+`allowWrite`) is not connected automatically, because a command the session
+ran could have written that file. The reminder and `/mcp` name
+`/mcp reconnect <name>`, which connects it. Project `.mcp.json` servers still
+need approval first. Removals and logins always apply.
+
+`/mcp reconnect` goes the same way: `/mcp reconnect` connects every configured
+server that is not connected, and `/mcp reconnect <name>` closes that server's
+connection, if it has one, and connects it again. The spinner reads
+`Reconnecting MCP servers`; Esc or Ctrl+C cancels the connects that have not
+finished, and the outcome is published either way. Neither rebuilds the system
+prompt, and both run while a background agent or an in-process teammate runs:
+nothing those hold is freed before the session ends, and a background agent
+keeps the tool list it started with.
 
 ## Tests and evaluations
 

@@ -5,13 +5,13 @@
 //! that gap).
 //!
 //! The two halves are written against the same contract but never met until
-//! here: `src/kg/kgd/` synthesizes the envelope and `src/kg/transport.zig`
+//! here: `packages/coding/src/kg/kgd/` synthesizes the envelope and `packages/coding/src/kg/transport.zig`
 //! validates it field by field. This drives a real `tinykgd`, over a real
 //! socket, with the real client, so a contract drift on either side fails here
 //! rather than in a degraded session.
 
 const std = @import("std");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 const platform = @import("platform");
 const pfs = platform.fs;
 const tinykg_binary = @import("tinykg_binary.zig");
@@ -470,7 +470,7 @@ test "Kgd: a planted symlink cannot capture a markdown import" {
         owned.deinit(a);
     } else |_| {}
 
-    const after = @import("metacodes-core").test_support.swarm_team.readFileAlloc(a, std.mem.span(victim.ptr)).?;
+    const after = @import("cc").swarm_team.readFileAlloc(a, std.mem.span(victim.ptr)).?;
     defer a.free(after);
     try std.testing.expectEqualStrings("untouched", after);
 }

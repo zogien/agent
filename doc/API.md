@@ -14,11 +14,22 @@ The Zig `sandbox_exec` namespace exposes platform discovery; no C ABI fields
 or wire layouts change. See [sandbox execution](SANDBOX_DESIGN.md) for the
 helper contract and the current network-policy limits.
 
+The CLI uses Bash for workspace file discovery and text search. Use `rg --files`
+to list matching paths and `rg -n -F` to locate literal text, then Read the
+matching lines. Supply the resulting paths when delegating to the read-only
+Explore or Plan agent. Use Edit and Write for file changes. CodeMap outlines a source file or glob,
+and FindSymbol locates named definitions across files. Both use the project's
+language server and are deferred: the initial request lists their names and
+purposes; use `ToolSearch` to load their schemas before calling them. Read also
+accepts `outline=true` for one file. For captured output, page with ReadArtifact
+using the returned artifact ID and next offset. Embedded hosts can opt in to
+Bash for workspace searches. The minimal profile provides Read.
+
 ## Compatibility matrix
 
 | Interface | Entry point | Status | Compatibility rule |
 |---|---|---|---|
-| Provider control plane | `src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
+| Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
 | AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 29 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
@@ -107,6 +118,8 @@ Preview features default to disabled, and each has its own switch:
 | `execute_code` | The `ExecuteCode` JavaScript orchestration tool |
 | `teamwork` | Teamwork runtime and Manager MCP execution |
 | `comment_guard` | The no-comment instruction and the editors' comment check |
+| `background_watchdog` | A time limit on background Bash jobs (`timeout`, default 30 minutes, at most 2 hours) and a one-time notice when a background job seems to wait for interactive input |
+| `monitor_events` | `Monitor` pushes each batch of stdout lines to the model as a `<task-notification>` event |
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
@@ -128,6 +141,25 @@ text with a known baseline and up to 512 KiB on each side. It uses the bundled
 highlighter's string and comment rules, so language-specific constructs can be
 misclassified. It skips Bash sources containing `<<`, and YAML and CSS files entirely. Writes by shell commands,
 external tools and edits to unsupported formats rely on the prompt guidance.
+
+`monitor_events` turns `Monitor` from a job the model polls with `BashOutput`
+into an event stream. Each non-empty stdout line of the monitored command is an
+event (stderr is not); the lines found at a turn boundary, or while the agent
+loop waits after the model ends its turn, form one notification:
+`<task-notification><task-id>…</task-id><summary>Monitor event: "<description>"
+…</summary><event>…</event></task-notification>`. Lines are cut at 500 bytes
+and an event at 3000 bytes. A token bucket (10 notifications, one more every
+2 s) limits the rate; batches over it are dropped and the next event starts
+with `[N events suppressed — output rate too high]`, and a monitor that stays
+over it for 30 s is stopped. The schema gains `timeout_ms` (default 300000,
+1000 to 3600000): at that age the monitor is killed and the model gets one
+notice to re-arm it; `persistent: true` removes the timeout. Its exit gives a
+final notice (`stream ended`, `script failed (exit N)`) instead of the generic
+background-job exit text. Unlike job exit notifications, events carry child
+output into a user-role message, so the event text is XML-escaped, kept inside
+`<event>` and labelled as output of the monitored command, not instructions
+from the user. With the feature off, the `Monitor` schema, description and
+results are unchanged.
 
 ## JavaScript tool orchestration
 
@@ -207,13 +239,14 @@ normative model; the entry points are:
 | `--offer <offer-id>` | pin one exact reproducible route |
 | `--base-url <url>` | validated against the selected profile and route policy before any request URL is built |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
+| `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
 | `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring entirely) is shut down by the client's monitor and retried as a transient network error. Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
 | `METACODES_STREAM_BODY_IDLE_TIMEOUT_MS` | stream liveness, **body phase** (response head accepted): unset = automatic, `clamp(max_tokens × 100 ms, 600000, 1800000)` — a gateway may generate an entire tool call before writing a byte of it, so the tolerated silence scales with the response the request allows; an explicit value is a flat limit in ms; 0 disables body-phase monitoring. Past the limit the client shuts down the connection and the turn ends with `StreamStalled`. The headless CLI reports an unsuccessful run. A stall, a stream that ended without a stop report, or a dropped connection before any visible output can be retried once. Independently of this limit, once an endpoint has been seen to send keepalives mid-stream (three pings or SSE comments, each ending a silence of at least 2 s), a streamed body with no byte at all, keepalives included, for max(4 × the longest such interval, 2 minutes) is judged a dead connection and reported as `连接已断: <n> ms 内无任何字节,连 keepalive 也没有…`; 0 here disables that rule as well |
 | `metacodes login --provider <id> --oauth-token-json <file>` | import an OAuth token into that provider's own store; refresh, single flight, and rotated-refresh persistence then run themselves |
 | `metacodes login --provider <id> [--key-page <page>] [--api-key-stdin] [--no-check]` | for a provider that declares key pages and no sign-in it can run — every built-in vendor but Metask: `openai`, `gemini`, `qwen`, `minimax`, `kimi`, `deepseek`, `zai-coding-plan`, `kimi-code`, `bedrock` (OpenAI's OAuth sign-in runs instead once an OAuth client is configured for it, or with `--client-id`): open the key page (the one for the default channel's region; `--key-page` picks another), read the pasted key with echo off (or from stdin, or `--api-key <key>`), check it with a GET the provider does not bill, the key placed where the provider's requests carry it (Gemini's `x-goog-api-key`), and store it in `<state root>/keys/<id>.json` (0600). A 401/403, or what the provider words as a wrong key (Gemini's 400 `API_KEY_INVALID`), refuses it; nothing is stored then. Only that provider's resolution reads the file, after its environment aliases: when one of them is set in the shell or in `.env`, the login says so by the variable's name (`warning: DASHSCOPE_API_KEY is set in your shell and is used before the stored key: …`); `metacodes logout --provider <id>` removes it. `METACODES_KEY_CHECK_URL` (https, or http to a loopback host) replaces the check URL for a local mock |
 | `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets` and `directory_presets` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as deferred `mcp__<id>__<tool>` (listed under the prompt's `# Deferred tools`, activated with `ToolSearch select:mcp__<id>__<tool>`), `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
-| `src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
+| `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
 
 A committed route is broadcast on the UI event stream as `config_changed` →
 `route`, carrying provider, channel, protocol, wire model id, offer id,
@@ -308,9 +341,13 @@ previous version. It exits 0 when restoration succeeds or nothing is recorded,
 `metacodes mcp login <server> [--no-browser]` runs the MCP OAuth flow for a
 configured HTTP or SSE server and stores the token that later sessions send and
 refresh; `metacodes mcp logout <server>` forgets it and `metacodes mcp list`
-prints each configured server's transport and how it authenticates; they exit
+prints each configured server's transport, how it authenticates and, unless
+`--no-check`, whether it connects; they exit
 0 on success, 1 when the server is unknown, is not a URL server, already sends
-a configured `Authorization`, or the login fails, and 2 for a usage error
+a configured `Authorization`, or the login fails (including a server that
+answers the new token with 401 or 403, and a browser that does not come back
+within `METACODES_LOGIN_CALLBACK_TIMEOUT_MS`; nothing is stored then), and 2
+for a usage error
 ([SKILLS_AND_MCP.md](SKILLS_AND_MCP.md#authorization-oauth)).
 The flag surface is fail-closed: an unknown flag or positional argument exits with code
 2 and names the offender — nothing is silently ignored, because evaluation
@@ -346,7 +383,14 @@ the executable belongs to up to date from the source its install record names
   or repair is available.
 - **`--json` result:** one document on stdout,
   `{action, source, from, to, prefix, origin, sdk, checked_only,
-  stopped_services, running_sessions, notes}`.
+  stopped_services, running_sessions, sessions, services, notes}`.
+  - `stopped_services` and `running_sessions` are what a real run did: the
+    TinyKG service pids it stopped and the session pids it left running
+    (`--ignore-running`). They are always empty under `--check`.
+  - `sessions` and `services` are what `--check` found when an update or
+    repair is available: the session pids that would refuse the update and
+    the TinyKG service pids a real run would stop. The exit code stays 3
+    either way. They are always empty without `--check`.
   - `action` is `up_to_date`, `newer_installed`, `upgrade`, `downgrade`,
     `repair` or `rebuild`.
   - `source` is `release` or `checkout`.
@@ -366,7 +410,12 @@ includes `usage_status:"known"|"unknown"`: `unknown` means the successful
 provider response supplied no readable usage object (including a usage tail
 lost after a reported stop), so its numeric usage and cost fields are
 placeholders rather than a claim of free work. Explicit numeric zero usage is
-`known`. Flag removals or semantic changes require a changelog entry.
+`known`. When a configured MCP server did not connect, the result line carries
+`mcp_unavailable: [{"name", "detail"}]` (the reason `/mcp` shows, with the
+`metacodes mcp login` command for a server that answered 401), and the run
+writes one `warning: MCP server '<name>' did not connect: <detail>` line per
+server to stderr before it starts; with every server connected, neither
+appears. Flag removals or semantic changes require a changelog entry.
 
 ### System-One memory advisor (optional)
 
@@ -448,6 +497,30 @@ route, including GLM behind the Metask gateway). `--reasoning-effort max`
 is accepted as an alias for `xhigh`.
 Explicit `effort:` in an agent definition wins over the tier's effort. The
 built-in `Explore` agent pins the `low` tier.
+
+### Model prices
+
+Cost estimates (the session's cost line, `/cost`, evaluation budgets, the
+isolated verifier and the Teamwork ledger) use metacodes' built-in price
+table, which charges a model it does not know at the Sonnet fallback rates.
+`~/.metacodes/config.json` can price models itself, in USD per million
+tokens:
+
+```json
+"model_prices": {
+  "DeepSeek-V4.1-Flash-1017": {"input": 0.15, "output": 0.6, "cached_input": 0.003}
+}
+```
+
+A key matches the session's model case-insensitively: the full model id
+first, then the id without its first `provider/` segment
+(`gateway/acme/model` matches `acme/model`, never `model`; with keys for
+both `model` and `acme/model`, the session model `acme/model` takes the
+latter). `input` and `output` are required; `cached_input` and
+`cache_write` default to `input`. A malformed table (an unknown field, a
+negative or non-numeric price) is ignored with a warning, and costs keep the
+built-in table. A configured price is a declaration, not a bill: its
+evaluation provenance is `user_config_model_prices`.
 
 ### Multimodal image input
 
@@ -648,17 +721,11 @@ what made it oversized.
 A structured result that cannot be shrunk — one whose bulk is not in its
 strings — is left oversized rather than mangled, and the generic text
 truncation is reserved for content that was never structured. Being one request
-too large is recoverable; an unparseable result is not. `clearToolResultAt`
-already refuses to erase a result's only recovery capability for the same
-reason.
+too large is recoverable; an unparseable result is not. The microcompact
+clear pass already refuses to erase a result's only recovery capability for
+the same reason.
 
-Recovery has two primitives rather than one. `ReadArtifact` returns byte
-ranges, which costs one round trip per `MAX_READ_BYTES` and cannot answer a
-question about the content; `Grep` therefore accepts `artifact_id` in place of
-`path` and searches the stored blob directly. The store path is never exposed:
-filename output is suppressed, `files_with_matches` — whose entire output would
-be that path — is rejected for artifact searches, and the child's stderr is
-scrubbed of it before it can reach a tool error.
+`ReadArtifact` returns bounded byte ranges from a stored result. The model receives the artifact ID and offset.
 
 `ReadArtifact` remains exempt from result projection, but its recovery cost is
 bounded per turn. Before the batch executes, the agent loop walks the turn's
@@ -782,13 +849,7 @@ requests, and destroys sessions before their owning runtime generation.
 sessions. Existing sessions remain pinned to their old generation. Failed staging
 does not consume a generation or mutate the active runtime.
 
-Runtime creation validates tool availability, not only tool names: built-ins
-that execute through an external binary (`Glob`/`Grep` → ripgrep) fail
-creation with `error.ToolDependencyUnavailable` when that executable cannot be
-resolved, instead of entering the catalog and failing on their first
-invocation. A host can probe the dependency up front with
-`mc.util_toolchain.ripgrepPath()` and select a tool set without `Glob`/`Grep`
-when it is absent.
+Runtime creation rejects unrecognized built-in names. The minimal profile provides read-only workspace access with `Read`.
 
 The recommended high-level lifecycle is:
 
@@ -821,16 +882,16 @@ in one of five ways:
 
 | Class | Settings | How it changes |
 |---|---|---|
-| Idle-mutable | model, route (provider kind, endpoint, auth scheme, dialect, credential and model together), permission mode, imported permission rules, prompt profile, reasoning effort, additional directories | `setModel`, `setRoute`, `setPermissionMode`, `updatePermissionRules`, `setPromptProfile`, `setReasoningEffort`, `setAdditionalDirectories`. Only while idle (`error.SessionBusy` otherwise). Input is validated before the Session changes; on error the previous value stays in force. The next Run uses the new value; a Session that inherits this one's permissions (`inheritPermissions`, #445) decides its next tool call with the new rules and directories, and refuses its own `updatePermissionRules`/`setAdditionalDirectories` (`error.PermissionsInherited`). |
+| Idle-mutable | model, route (provider kind, OpenAI protocol, endpoint, auth scheme, dialect, credential and model together), permission mode, imported permission rules, prompt profile, reasoning effort, additional directories | `setModel`, `setRoute`, `setPermissionMode`, `updatePermissionRules`, `setPromptProfile`, `setReasoningEffort`, `setAdditionalDirectories`. Only while idle (`error.SessionBusy` otherwise). Input is validated before the Session changes; on error the previous value stays in force. The next Run uses the new value; a Session that inherits this one's permissions (`inheritPermissions`, #445) decides its next tool call with the new rules and directories, and refuses its own `updatePermissionRules`/`setAdditionalDirectories` (`error.PermissionsInherited`). |
 | Live-replaceable | API key (the provider credential) | `updateCredential`, idle or during a Run, from any thread or from the Session's own callbacks; never `error.SessionBusy`, and refused only for a poisoned Session or an invalid candidate. Create and restore apply the same rule to `SessionConfig.api_key` (1 to 16 KiB of printable ASCII; `error.InvalidCredentialByte`, `error.EmptyCredential`, `error.CredentialTooLong`). The candidate is validated and copied before anything changes; a refusal keeps the previous credential. A request reads the credential when it is sent (once it holds its connection slot), so every request sent after the call returns uses the new credential, retries, tool providers built earlier and requests still waiting for a connection included; one already sent keeps the old one. See [Credential updates](AGENTCORE_BINARY_ABI.md#credential-updates). |
 | Runtime generation | built-in tool set, static and process plugins, provider dialects | `RuntimeHost.replace`. Sessions created afterwards use the new generation; existing Sessions stay on theirs. To move a Session, persist it and restore it with `createRestoredSession` on the new generation. |
-| Fixed at create | provider kind, OpenAI protocol, auth scheme, base URL, workspace root/home/state root/shell, artifact store, run journal | Create a new Session, restoring the conversation from a checkpoint or transcript. |
+| Fixed at create | workspace root/home/state root/shell, artifact store, run journal | Create a new Session, restoring the conversation from a checkpoint or transcript. |
+| Identity | Session ID | Never; a restore reuses it. |
 
 Inherited permission decisions hold the lender lock and read a published rule
 header stored with that lock. Replacing the lead's own optional rule header
 does not change an in-progress decision; publication completes before the
 previous rule allocations are freed.
-| Identity | Session ID | Never; a restore reuses it. |
 
 `SessionConfig.reasoning_effort` is carried by every provider request and kept
 across `setModel`; a provider without an effort control (Gemini) refuses a
@@ -1085,7 +1146,7 @@ leaving every Host to rebuild them:
   Run, queued behind any work already there and journaled like a submission
   without a `trace_id`. The bundled daemon does the same for its `App` lead.
 - A Session that selected the cron tools (`CronCreate`, `CronDelete`,
-  `CronList`; admitted only with `RuntimeConfig.enable_cron`) has its
+  `CronList`, or `ScheduleWakeup`, admitted with `RuntimeConfig.enable_cron`) has its
   scheduled prompts fired by its driver, as the CLI fires them once it is
   back at the prompt: while its queue is empty and it has cron jobs, the
   driver calls `AgentSession.takeDueCronPrompts` at most every
@@ -1434,7 +1495,8 @@ stdin/stdout, and `serveFds(self, input: platform.fs.Fd, output: platform.fs.Fd)
 uses bounded NDJSON with protocol-only stdout and cancels live runs on EOF.
 
 The tools are `teamwork_status`, synchronous `teamwork_dispatch` (only
-implementer/reviewer and optional instructions), `teamwork_request_completion`
+implementer/reviewer and optional instructions), `teamwork_run_candidates`
+(parallel candidates and the judge, #525), `teamwork_request_completion`
 and `teamwork_cancel`. No tool starts or approves a run, replaces the approved
 request, changes configuration/budget/check command, or chooses a workspace.
 The runtime alone verifies review approval, independently audits and merges;

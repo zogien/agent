@@ -23,7 +23,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const http_connection = cc.api_http_connection;
 

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 const pfs = @import("platform").fs;
 
 const active = cc.rule_impact_operational_observation.ActiveIdentity{

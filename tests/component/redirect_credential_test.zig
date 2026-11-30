@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const SECRET = "redirect-test-secret-7f3a";
 
@@ -100,7 +100,7 @@ test "L2 redirect: the Messages client reports a redirect instead of taking its 
         try hop.expectHeld();
         // The user is told where it pointed: that URL is the fix.
         const said = takeLastError(&summary);
-        try std.testing.expect(std.mem.indexOf(u8, said, "端点重定向") != null);
+        try std.testing.expect(std.mem.indexOf(u8, said, "Endpoint redirect") != null);
         try std.testing.expect(std.mem.indexOf(u8, said, "/elsewhere") != null);
     }
 }
@@ -123,6 +123,7 @@ test "L2 redirect: the /v1/models probe does not follow a redirect with its key"
         hop.url,
         .{ .header = .{ .name = "x-api-key", .value = SECRET } },
         &status,
+        cc.client_mod.MODELS_PAGE_TIMEOUT_MS,
     ));
     try std.testing.expectEqual(@as(u16, 302), status);
     try hop.expectHeld();
@@ -144,7 +145,7 @@ test "L2 redirect: the OpenAI and Gemini clients name the redirect and keep thei
         _ = takeLastError(&summary);
         try expectRefused(client.provider().sendStream(&MESSAGES, null, null, null, null, null, ""));
         try hop.expectHeld();
-        try std.testing.expect(std.mem.indexOf(u8, takeLastError(&summary), "端点重定向") != null);
+        try std.testing.expect(std.mem.indexOf(u8, takeLastError(&summary), "Endpoint redirect") != null);
     }
     {
         var hop = try Hop.start(arena, "HTTP/1.1 307 Temporary Redirect");
@@ -155,7 +156,7 @@ test "L2 redirect: the OpenAI and Gemini clients name the redirect and keep thei
         _ = takeLastError(&summary);
         try expectRefused(client.provider().sendStream(&MESSAGES, null, null, null, null, null, ""));
         try hop.expectHeld();
-        try std.testing.expect(std.mem.indexOf(u8, takeLastError(&summary), "端点重定向") != null);
+        try std.testing.expect(std.mem.indexOf(u8, takeLastError(&summary), "Endpoint redirect") != null);
     }
 }
 
@@ -317,7 +318,7 @@ test "L2 redirect: a Location cut at the bound is quoted in neither the log nor 
         try expectAbsent(reported.logged(), lead);
         try expectAbsent(reported.summary(), lead);
         try expectPresent(reported.logged(), "too long to report");
-        try expectPresent(reported.summary(), "地址过长");
+        try expectPresent(reported.summary(), "too long to show");
     }
 }
 
@@ -337,7 +338,7 @@ test "L2 echoed credential: an error frame reaches neither the log nor the error
         try expectAbsent(reported.summary(), SECRET);
         // The rest of what the server said is still there to act on.
         try expectPresent(reported.logged(), "bad tenant [REDACTED] rejected");
-        try expectPresent(reported.summary(), "API 错误帧");
+        try expectPresent(reported.summary(), "API error frame");
         try expectPresent(reported.summary(), "bad tenant [REDACTED] rejected");
     }
 }
@@ -382,9 +383,9 @@ test "L2 redirect: the account key list does not follow a redirect with its bear
 
     var hop = try Hop.start(arena, "HTTP/1.1 301 Moved Permanently");
     defer hop.stop();
-    var catalog = cc.api_api_keys.Catalog.init(std.testing.allocator);
-    defer catalog.deinit();
-    try std.testing.expectError(error.HttpError, cc.api_api_keys.fetchInto(&catalog, std.testing.allocator, io_runtime.io(), hop.url, SECRET));
+    const keys_url = try cc.api_api_keys.endpointForMessagesUrl(std.testing.allocator, hop.url);
+    defer std.testing.allocator.free(keys_url);
+    try std.testing.expectError(error.HttpError, cc.api_api_keys.fetchList(std.testing.allocator, io_runtime.io(), keys_url, SECRET, cc.api_api_keys.LIST_TIMEOUT_MS));
     try hop.expectHeld();
 }
 
@@ -444,6 +445,7 @@ test "L2 redirect: every HTTP request in src names its redirect policy" {
         files.deinit(allocator);
     }
     try collectZigFiles(allocator, "src", &files);
+    try collectZigFiles(allocator, "packages", &files);
     try std.testing.expect(files.items.len > 100);
 
     var sites: usize = 0;
@@ -498,6 +500,13 @@ fn requestCall(text: []const u8, from: usize) ?RequestCall {
     return null;
 }
 
+/// `cli/tests/...` under apps/: a package's own tests, not product source.
+fn isPackageTest(path: []const u8) bool {
+    var parts = std.mem.tokenizeAny(u8, path, "/\\");
+    _ = parts.next();
+    return std.mem.eql(u8, parts.next() orelse "", "tests");
+}
+
 fn collectZigFiles(allocator: std.mem.Allocator, root: []const u8, out: *std.ArrayList([]u8)) !void {
     var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{ .iterate = true });
     defer dir.close(std.testing.io);
@@ -505,6 +514,7 @@ fn collectZigFiles(allocator: std.mem.Allocator, root: []const u8, out: *std.Arr
     defer walker.deinit();
     while (try walker.next(std.testing.io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        if (!std.mem.eql(u8, root, "src") and isPackageTest(entry.path)) continue;
         try out.append(allocator, try std.fs.path.join(allocator, &.{ root, entry.path }));
     }
 }

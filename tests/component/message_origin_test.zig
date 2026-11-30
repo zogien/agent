@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const Origin = cc.message.Message.Origin;
 const CONTINUATION_PREFIX = "Your previous response was cut off by the token limit.";

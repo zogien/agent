@@ -12,7 +12,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const core = @import("metacodes-core");
-const failure_fixture = @import("../_harness/openai_responses_failure.zig");
+const failure_fixture = @import("../openai_responses_failure.zig");
 
 const agent_loop = core.agent_loop;
 const openai = core.api_openai;

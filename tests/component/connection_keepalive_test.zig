@@ -26,7 +26,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const LossyProxy = harness.LossyProxy;
 
@@ -37,7 +37,7 @@ const MODEL = "keepalive-model";
 const KEY = "keepalive-test-key";
 
 /// How long a test waits for the server to see the client close.
-const CLOSE_WAIT_MS: i64 = 4_000;
+const CLOSE_WAIT_MS: i64 = LossyProxy.HOLD_MS + 1_000;
 /// The client must let go well within the server's hold: it closes when the
 /// stream is released, not when the server gives up.
 const CLOSE_WITHIN_MS: i64 = 2_000;
@@ -343,7 +343,7 @@ test "L2 #573 ③: the models list asks to keep the connection open and is read 
     var http_client: std.http.Client = .{ .allocator = a, .io = io_rt.io() };
     defer http_client.deinit();
     var status: u16 = 0;
-    const got = try cc.client_mod.getModelsList(a, &http_client, url, .{ .header = .{ .name = "x-api-key", .value = KEY } }, &status);
+    const got = try cc.client_mod.getModelsList(a, &http_client, url, .{ .header = .{ .name = "x-api-key", .value = KEY } }, &status, cc.client_mod.MODELS_PAGE_TIMEOUT_MS);
     defer a.free(got);
     try std.testing.expectEqualStrings(list, got);
     try std.testing.expectEqual(@as(u16, 200), status);
@@ -391,10 +391,10 @@ test "L2 #573 ④: a 204 answer is reported at once, not read to the end of a co
 /// ask the server to keep the connection open, or std writes
 /// `connection: close` for it.
 const MODEL_CLIENT_FILES = [_][]const u8{
-    "src/client.zig",
-    "src/api/openai_client.zig",
-    "src/api/gemini_client.zig",
-    "src/api/bedrock_client.zig",
+    "packages/ai/src/client.zig",
+    "packages/ai/src/api/openai_client.zig",
+    "packages/ai/src/api/gemini_client.zig",
+    "packages/ai/src/api/bedrock_client.zig",
 };
 
 /// Occurrences of `needle` outside whole-line comments.

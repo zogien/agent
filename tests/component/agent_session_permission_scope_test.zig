@@ -13,7 +13,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const core = @import("metacodes-core");
-const fixture = @import("../_harness/agent_session_fixture.zig");
+const fixture = @import("../agent_session_fixture.zig");
 
 const AllowAlways = fixture.AllowAlways(core, core.protocol.ui_request);
 const subdir = fixture.subdir;

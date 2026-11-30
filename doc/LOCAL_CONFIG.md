@@ -61,8 +61,13 @@ Preview features are set by the root `preview` field in the state root's
 every preview feature, `false` (the default) disables them all, and an object
 enables only the features set to `true`, for example
 `{"preview": {"execute_code": true, "teamwork": true}}`. The features are
-`execute_code`, `teamwork` and `comment_guard` (the instruction to avoid adding
-code comments and the matching check in the built-in file editors).
+`execute_code`, `teamwork`, `comment_guard` (the instruction to avoid adding
+code comments and the matching check in the built-in file editors),
+`background_watchdog` (background Bash jobs stop at a time limit, 30 minutes
+unless `timeout` sets another up to 2 hours, and the model is told once when a
+background job seems to wait for interactive input) and `monitor_events`
+(`Monitor` pushes its stdout lines to the model as events instead of being
+polled).
 
 Hosts set the effective features through [the runtime API](API.md#preview-features).
 HarnessMM and RSI have independent runtime settings. See
@@ -111,7 +116,7 @@ first one is the one to use; the others are accepted too):
 | MiniMax (`minimax`) | `MINIMAX_API_KEY` |
 | Amazon Bedrock (`bedrock`) | `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key) |
 | OpenRouter (`openrouter`) | `OPENROUTER_API_KEY` (`/login openrouter` signs in on OpenRouter instead and stores the key it creates) |
-| Metask (`metask`) | `METASK_API_KEY` (see [the order below](#which-provider-and-model-are-used): it counts as a Metask sign-in unless the file names another provider) |
+| Metask (`metask`) | `METASK_API_KEY` (see [the order below](#which-provider-and-model-are-used): it counts as a Metask sign-in unless the file chooses something else, another provider or a preset that is not on Metask) |
 
 A provider you define in `config.json` (`custom_providers`: written by
 `metacodes providers add`, see [PROVIDERS.md](PROVIDERS.md#a-model-api-of-your-own),
@@ -196,9 +201,11 @@ At start, metacodes takes the first of these that applies:
 5. **A Metask sign-in**: `--api-key`, `METASK_API_KEY` in the shell, a key in
    `auth.json`, or the Metask session `metacodes login` (or `/login`) stored
    in `oauth/metask.json`; a key comes before the session. `METASK_API_KEY` in this
-   file counts too, unless the file's `METACODES_PROVIDER` names another
-   provider: the provider the file names is its choice, and a Metask key
-   beside it does not overrule that.
+   file counts too, unless the file chooses something else: its
+   `METACODES_PRESET` (a preset whose route is not Metask, or one
+   `config.json` does not define), or a `METACODES_PROVIDER` naming another
+   provider. What the file chooses is its choice, and a Metask key beside it
+   does not overrule that: it is kept for when Metask is chosen.
 6. **What this file chooses**: its `METACODES_PRESET`, else its
    `METACODES_PROVIDER`, or, when it names neither, the one provider whose
    key the file holds.
@@ -206,6 +213,9 @@ At start, metacodes takes the first of these that applies:
    `not set — /login, or configure .env`, and a message you send is not sent:
    a red note says how to sign in or set up this file, and ↑ brings the
    message back once a model is set up. Print mode (`-p`) stops with the same advice.
+
+`"global_default": false` in `config.json` turns steps 4 to 6 off for every
+directory: see [Presets](#presets).
 
 So `METACODES_PRESET`, `METACODES_PROVIDER` and `METACODES_MODEL` in the file
 apply only when nothing above them decides: once you sign in to Metask (`/login`, or
@@ -215,10 +225,16 @@ from the file. `/model` lists a provider only once its key is here (or in
 the environment, or stored by `/login <provider>`); until then it is not
 listed. When no provider is, `/model` says so and points to `/login` and to
 this file, by its path. While the terminal UI starts on Metask instead of this
-file's provider, it says so once under its banner (`.env configures DeepSeek;
-the default is Metask. To use DeepSeek: /model, or /logout`). `/logout` signs you out of
-Metask and switches the session to the provider this file configures
-(`Switched to DeepSeek (from .env)`); later starts use it too.
+file's choice, it says so once under its banner (`.env configures DeepSeek;
+the default is Metask. To use DeepSeek: /model, or /logout`; for the file's
+preset, `.env configures the preset fast (DeepSeek · deepseek-v4-pro); the
+default is Metask. To use it: /model, or /logout`). `/logout` signs you out of
+Metask and switches the session to what this file chooses, as step 6 does: its
+preset (`Switched to the preset fast (from .env): DeepSeek ·
+deepseek-v4-pro`), else its provider (`Switched to DeepSeek (from .env)`);
+later starts use it too. A preset whose provider has no key leaves the
+session without a model, and the line says which key it needs and where it
+goes.
 
 `metacodes login status` shows this decision without starting anything: the
 provider a plain start in the current directory uses, the step that decided,
@@ -247,7 +263,7 @@ A file with keys of several providers and neither `METACODES_PRESET` nor
 `METACODES_PROVIDER` chooses none, and metacodes does not guess. The terminal UI opens without a model,
 as in step 7, and says once under its banner which providers the file has
 keys for (`.env has keys for DeepSeek and OpenAI. Choose one with /model;
-Tab there applies it to every future session.`); a message you send gets
+press Tab there for "from now on" to keep it.`); a message you send gets
 the red note, which points to `/model` with the same names. A route you
 choose there is this session's; press Tab first, to "from now on", and it
 is stored as the default of step 4, so later starts use it without
@@ -325,6 +341,44 @@ the directory itself, as `pwd -P` prints it; an entry written with a trailing
 `/` or through a symlink matches too. Nothing is ever written into the
 directory. For now you write these entries by hand; `metacodes login status`,
 run in the directory, shows which one applies.
+
+**No global default.** With `"global_default": false` at the top level of
+`config.json`, nothing outside a directory chooses for it: steps 4 to 6 above
+(the `/model` default, a Metask sign-in, what this file chooses) apply in no
+directory. A start uses what it names (`--provider`, `--offer`, `--preset`,
+`--api-key`, or `METACODES_PROVIDER` or `METACODES_PRESET` set in the shell)
+or the preset its directory remembers. In a directory that remembers none, the
+terminal UI opens without a model, and a message you send gets a red note
+instead of a request:
+
+```text
+No model is chosen for this directory: it remembers no preset, and global_default is off.
+  Choose one for this session:  /model
+  Or start with a preset:       metacodes --preset <name> (presets: kimi, client-a)
+  Or remember one here:         "/Users/you/src/scratch": "<name>" under directory_presets in /Users/you/.local/opt/metacodes/state/config.json
+  How to: https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md#presets
+```
+
+`-p`, `serve` and `--web` stop there with exit code 2 and send nothing. So an
+unfamiliar repository uses no account until you choose one for it. Keys and
+sign-ins stay where they are and still serve the route you choose: a preset
+whose provider's key is in this file reads it there, and a Metask preset uses
+your Metask sign-in. Without the setting, or with `true`, nothing changes.
+While it is `false`:
+
+- `/model`'s "from now on" (and the picker `/login` opens) stores the default
+  of step 4, which no directory uses then: the choice serves the session you
+  make it in. Remember a preset for the directory instead.
+- `/logout` leaves the session without a model, rather than switching to what
+  this file chooses.
+- `METACODES_PROVIDER` or `METACODES_PRESET` exported in your shell profile
+  still name a route at every start (steps 1 and 2).
+- `metacodes login status` says so and marks steps 4 to 6 as not consulted.
+- The setting is read even when another entry of `config.json` is malformed:
+  every directory then opens without a model, and the note says why. When the
+  setting itself is neither `true` nor `false` (`InvalidGlobalDefault`, which
+  makes `config.json` unreadable), or `config.json` is not JSON at all, it is
+  not read, and the start goes on as if it were absent.
 
 **A name that is not there.** A preset named at start, remembered by the
 directory, or named in this file that `config.json` does not define makes

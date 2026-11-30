@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 const tinykg_binary = @import("tinykg_binary.zig");
 
 const KgClient = cc.kg_client.KgClient;

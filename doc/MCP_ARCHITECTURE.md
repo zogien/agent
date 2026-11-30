@@ -1,6 +1,6 @@
 # MCP architecture
 
-There is one MCP protocol client, `McpClient` in `src/mcp/client.zig`. The CLI,
+There is one MCP protocol client, `McpClient` in `packages/coding/src/mcp/client.zig`. The CLI,
 source-level library consumers and the AgentCore public facade all run it. A fix
 to shared protocol behaviour changes that one implementation and is verified
 across its consumers. The migration that produced this layout is issue #405; the
@@ -10,16 +10,16 @@ inventory below is the record that nothing was dropped on the way.
 
 | Layer | Files | Owns |
 |---|---|---|
-| Shared MCP module | `src/mcp/canonical.zig`, `json_admission.zig`, `wire.zig`, `era_modern.zig`, `era_classic.zig`, `negotiation.zig`, `schema.zig`, `result_stream.zig`, `protocol.zig`, `client.zig` | Protocol models, version negotiation, response validation, request correlation, cancellation, error classification, tool and resource requests, input continuation, result projection |
+| Shared MCP module | `packages/coding/src/mcp/canonical.zig`, `json_admission.zig`, `wire.zig`, `era_modern.zig`, `era_classic.zig`, `negotiation.zig`, `schema.zig`, `result_stream.zig`, `protocol.zig`, `client.zig` | Protocol models, version negotiation, response validation, request correlation, cancellation, error classification, tool and resource requests, input continuation, result projection |
 | Transport adapters | `transport.zig`, `transport_stdio.zig`, `transport_http.zig`, `transport_sse.zig`, `host_transport.zig`, `oauth.zig`, `url.zig` | stdio, Streamable HTTP, HTTP+SSE, a Host connection. One message-stream interface |
 | Connection and catalog management | `runtime.zig`, `instance_pool.zig`, `catalog.zig` | A connected server with its canonical catalog, leases, immutable generations, refresh, expiry, declarative apply |
 | Shared runtime integration | `core/tool_exec` (the kernel), `tool_invocation.zig`, `agentcore/mcp_session.zig`, `registry_bridge.zig` | Tool selection, permission, budget, result admission. Every call ends in `McpClient.invokeTool` under the same kernel |
-| CLI/App | `src/app.zig`, `src/app/mcp_startup.zig`, `src/app/mcp_cli.zig`, `src/mcp/config.zig`, `launch.zig`, `naming.zig`, `param_headers.zig` | Configuration imports, startup policy, status presentation |
-| AgentCore facade | `src/agentcore/abi_v1.zig`, `mcp_session.zig`, `mcp_checkpoint.zig` | Public contracts, handles, ABI conversion, callback bridging, Session selection, checkpoints |
+| CLI/App | `apps/cli/src/app.zig`, `apps/cli/src/app/mcp_startup.zig`, `apps/cli/src/app/mcp_cli.zig`, `packages/coding/src/mcp/config.zig`, `launch.zig`, `naming.zig`, `param_headers.zig` | Configuration imports, startup policy, status presentation |
+| AgentCore facade | `packages/agentcore/abi_v1.zig`, `mcp_session.zig`, `mcp_checkpoint.zig` | Public contracts, handles, ABI conversion, callback bridging, Session selection, checkpoints |
 
 `zig build test:mcp` builds and runs the shared module alone, and
 `zig build subsystem:boundary` enforces its import closure: it cannot reach the
-AgentLoop, the App, the REPL or AgentCore. `src/mcp/conformance.zig` is the shared
+AgentLoop, the App, the REPL or AgentCore. `packages/coding/src/mcp/conformance.zig` is the shared
 protocol suite: an in-memory peer behind the Host adapter, under both profiles.
 
 ## Entry-point differences
@@ -36,11 +36,11 @@ machine. Each row is pinned by the named test.
 | Probe fallback | Any completed non-Modern answer falls back | Only validated evidence does | Same | negotiation: "interop falls back…" |
 | Probe connection | `reuse`: one child, one TLS handshake | `disposable`: `purpose` tells the Host | The Connector contract; the CLI's cost | conformance: "profiles differ: who owns the discovery probe's connection" |
 | Input continuation | On, with the host's elicitation handler (declined when none) | Off: terminal `input_required_unsupported`, one request, client unaffected | The ABI has no way to carry an elicitation; turning it on is a separate public API extension | conformance: "input continuation is a policy" (both positions) |
-| Declared capabilities | `elicitation` | None | Follows from the row above | wire: "encodeRequest…" |
+| Declared capabilities | `elicitation` only when the connect names a handler (`ConnectOptions.elicit`); the App names none, so it declares nothing | None | A server may ask only for what the client will answer; follows from the row above | mcp_http_test: "elicitation is declared exactly when the connection has a handler to answer it" |
 | Catalog bound | 2048 tools, 100 pages, truncates | `max_tools`, fails the server | Admission is all-or-nothing under the ABI | conformance: "profiles differ: the catalog bound…" |
 | Catalog admission | Lenient: a malformed tool is skipped with a warning | Canonical: projected, fingerprinted, issue reported | The CLI registers what a server lists; AgentCore binds permission to a schema fingerprint | registry_bridge tests; catalog: "Catalog excludes broken Provider projections…" |
 | Model-facing name | Readable `mcp__<server>__<tool>` | Opaque hashed alias | Provider-visible bytes are a cache contract, on both sides | mcp_session: "the same server through the product registry and the AgentCore overlay…" |
-| Catalog lifetime | Published once at startup; `tools_changed` recorded for `/mcp` | Refresh, expiry, immutable generations, apply | CLI startup policy is the App's. The manager is shared and available to it | catalog tests; mcp_http_test: "a stale answer is skipped…" |
+| Catalog lifetime | Published at startup; before each request of a top-level Run, configuration and login changes and `tools/list_changed` are applied and told to the model in history (`core/tool_changes.zig`); `/mcp reconnect` forces one server | Refresh, expiry, immutable generations, apply | CLI startup policy is the App's. The manager is shared and available to it | catalog tests; mcp_http_test: "a stale answer is skipped…"; mcp_hotplug_test; mcp_reconnect_test |
 | Failure presentation | Remote error is a tool error carrying its frame; a failure of the request is the transport's error plus "may have executed" | `host_failed` JSON (`code`, `phase`, `rpc_code`) | The diagnostics are documented public output | tool_invocation test; agentcore_abi_test: "L2 public MCP wire failures…" |
 | Failed-publication ceiling | Up to 1 MiB for a frame already in memory | `PER_RESULT_MAX_BYTES` | Existing commitment on each side | conformance: "profiles differ: the failed-publication ceiling…" |
 | Cancellation | stdio, HTTP+SSE: `notifications/cancelled`. Streamable HTTP closes the stream | The connector polls the cancellation it holds | A property of the transport (`Transport.cancelsItself`) | mcp_protocol_test: "a timed-out call is cancelled…"; conformance: "cancellation before the send…" |
@@ -52,7 +52,7 @@ distinction to the caller.
 
 | Case | Examples | Behaviour |
 |---|---|---|
-| Valid protocol continuation | MRTR retry with `inputResponses` and `requestState`; SSE resumption with `Last-Event-ID`; a POST a 401 refused, repeated after refreshing the token | Completes the one logical request. Never reaches a caller as a failure |
+| Valid protocol continuation | MRTR retry with `inputResponses` and `requestState`; SSE resumption with `Last-Event-ID` (counted as stalled only while no new event id arrives, so a polling server can keep a long call open); a POST a 401 refused, repeated after refreshing the token; a Streamable HTTP request a 404 refused for an expired Classic session, repeated once after a new `initialize` (whose selected revision is adopted, even if it differs from the old one) | Completes the one logical request. Never reaches a caller as a failure |
 | Known not delivered (`not_delivered`) | Interrupted before the send; a POST whose body was never fully written; a pooled connection that failed on write; a 401/403 refusal | May be sent again. The client does so only for a pooled-connection write failure |
 | Indeterminate (`indeterminate`) | No answer after the request left: timeout, dropped connection, server exit, HTTP 5xx, a connector's `indeterminate` | **Never replayed.** Reported with its cause; the product tells the model the call may have executed |
 
@@ -66,8 +66,8 @@ keep the existing retry.
 
 ## Capability inventory
 
-The migration's starting point: `src/mcp/client.zig` (CLI) and
-`src/agentcore/mcp_*.zig` (AgentCore) at the base of #405. Disposition: **kept**
+The migration's starting point: `packages/coding/src/mcp/client.zig` (CLI) and
+`packages/agentcore/mcp_*.zig` (AgentCore) at the base of #405. Disposition: **kept**
 (behaviour unchanged, one implementation now), **policy** (a retained difference
 above), **corrected** (see "Behaviour changes"), **evolve** (out of scope, separate).
 
@@ -78,8 +78,8 @@ above), **corrected** (see "Behaviour changes"), **evolve** (out of scope, separ
 | Request encoding | `wireParams`, `serializeRequest` | DTO encoders per era | | wire, era tests | One `wire.encodeRequest`. **kept** |
 | Response parsing | Hand-written field scanners (`protocol.parseResponse`) | `wire.parseEnvelope` | | wire tests | One `wire.parseResponseEnvelopeWith`. Scanners deleted. **corrected** |
 | Correlation, stale answers | Skip by id | One exchange per request | | mcp_protocol_test | `exchangeEncoded`, `Transport.singleResponse`. **kept** |
-| Server requests: ping, elicitation | `handleServerRequest` | None (no such frames) | Stream transports | mcp_e2e_test, mcp_http_test | **kept** |
-| `tools/list_changed` | Recorded | None | `/mcp` | New: mcp_http_test | **kept**, now tested |
+| Server requests: ping, elicitation | `handleServerRequest`; the reply echoes the request's id, number or string | None (no such frames) | Stream transports | mcp_e2e_test, mcp_http_test | **kept** |
+| `tools/list_changed` | Recorded; the CLI reads the server's tools again before the next request | None | `/mcp` | mcp_http_test; mcp_hotplug_test | **kept**, now tested |
 | Pagination | Bounded, truncates | Bounded, fails | | mcp_http_test; runtime tests | One `paginateTools` with a page consumer. **policy** |
 | Tool call (materialized) | `callToolAbortable` | `Client.callTool` | Source-level | mcp_e2e_test; runtime tests | One `exchange`. **kept** |
 | Tool call (byte zero) | `requestBody` | `Client.callToolBody` | Registry; `Environment.dispatch` | mcp_e2e_test, ABI 17 MiB L2 | One `invokeTool`. **corrected** |
@@ -92,7 +92,7 @@ above), **corrected** (see "Behaviour changes"), **evolve** (out of scope, separ
 | Connection retirement | None | On a connector contract failure | | runtime test | In the client, for every transport. **kept** |
 | Result projection, sealing | Two paths split at 1 MiB | `project` always | Commit boundary | result_stream, mcp_e2e_test | `project` for both, after frame classification. **corrected** |
 | Resource limits | Line and frame caps | `canonical.Limits` | ABI limits struct | runtime test | `Profile.limits`. **policy** |
-| Connection and catalog ownership | `McpSession`, App | `instance_pool`, `catalog.Manager` | | catalog, pool tests | Moved to `src/mcp`. CLI publishes at startup. **policy** |
+| Connection and catalog ownership | `McpSession`, App | `instance_pool`, `catalog.Manager` | | catalog, pool tests | Moved to `packages/coding/src/mcp`. CLI publishes at startup. **policy** |
 | Refresh, expiry, immutable snapshots, apply | None | `catalog.Manager` | `metask_agentcore` MCP table | catalog tests; ABI L2 | **kept** |
 | Identity and permission binding | Name-based rules | `permissionBinding`, fingerprints (#389) | | ABI L2 | **kept** |
 | Auth context | Headers, per-server OAuth store | Host-owned connector | | mcp_sse_oauth_test; ABI L2 | **kept**; new: catalog "two servers keep separate…" |

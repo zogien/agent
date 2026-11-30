@@ -1,0 +1,98 @@
+.{
+    .packages = .{
+        .{
+            .name = "base",
+            .paths = .{"packages/base/"},
+            .allowed_dependencies = .{},
+            .root = "packages/base/src/root.zig",
+        },
+        .{
+            .name = "lsp",
+            .paths = .{"packages/lsp/"},
+            .allowed_dependencies = .{"base"},
+            .root = "packages/lsp/src/root.zig",
+        },
+        .{
+            .name = "ai",
+            .paths = .{"packages/ai/"},
+            .allowed_dependencies = .{"base"},
+            .root = "packages/ai/src/root.zig",
+        },
+        .{
+            .name = "kernel",
+            .paths = .{"packages/kernel/"},
+            .allowed_dependencies = .{ "base", "ai" },
+            .root = "packages/kernel/src/root.zig",
+        },
+        .{
+            .name = "guard",
+            .paths = .{"packages/guard/"},
+            .allowed_dependencies = .{ "base", "ai", "kernel" },
+            .root = "packages/guard/src/root.zig",
+        },
+        .{
+            .name = "jev",
+            .paths = .{"packages/jev/"},
+            .allowed_dependencies = .{ "base", "ai", "guard" },
+            .root = "packages/jev/src/root.zig",
+        },
+        .{
+            .name = "telemetry",
+            .paths = .{"packages/telemetry/"},
+            .allowed_dependencies = .{ "base", "ai", "kernel", "guard" },
+            .root = "packages/telemetry/src/root.zig",
+        },
+        .{
+            .name = "coding",
+            .paths = .{"packages/coding/"},
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry" },
+            .root = "packages/coding/src/root.zig",
+        },
+        .{
+            .name = "session",
+            .paths = .{"packages/session/"},
+            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding" },
+            .root = "packages/session/src/root.zig",
+        },
+        .{
+            .name = "teamwork",
+            .paths = .{"packages/teamwork/"},
+            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding" },
+            .root = "packages/teamwork/src/root.zig",
+        },
+        .{
+            .name = "facade",
+            .paths = .{ "src/lib.zig", "src/internal.zig" },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork" },
+        },
+        .{
+            .name = "agentcore",
+            .paths = .{"packages/agentcore/"},
+            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding", "session" },
+        },
+        .{
+            .name = "cli",
+            .paths = .{"apps/cli/"},
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade" },
+        },
+        .{
+            .name = "testing",
+            .paths = .{
+                "tests/_harness/",
+                "tests/helpers/",
+            },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "cli" },
+        },
+        .{
+            .name = "tests",
+            .paths = .{ "tests/", "apps/cli/tests/" },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "cli", "testing" },
+        },
+    },
+    .kernel_budget = .{
+        .package = "kernel",
+        .max_lines = 4600,
+        .max_dependencies = .{ "base", "ai" },
+        .raise_reason = "migration 3.2a (GitHub #775): the pi-agent-core style minimal kernel (loop, hooks, tool interface, sequential and parallel executor) and its fake-provider tests, measured at 1001 lines on top of 3264, plus room for review fixes; 3.2b onward moves agent_loop onto it and takes the budget back down",
+    },
+}

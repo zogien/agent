@@ -12,10 +12,56 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
-### Fixed
+### Changed
 
-- Grep returns a successful empty result when a workspace or artifact search
-  finds no matches, including when an offset is set.
+- Provider HTTP 529 (overload) now follows the same retry limit and backoff
+  as HTTP 503. If the provider remains overloaded, the Run stops with an API
+  error and the Host can continue using the Session.
+- When the model calls a built-in or Host tool outside the Session's
+  effective tool set, it receives a recoverable `unknown_tool` result.
+  The Session skips execution, including the Host callback. The effective
+  set includes `ReadArtifact` for artifact recovery even when the Host
+  omits it from `allowed_tools`.
+- For Zig embedders using the kernel's foreground Task tool or KG experience
+  packets, the model-visible Task result drops `elapsed_ms` and the packet
+  drops `metrics.elapsed_ms`. The public C ABI rejects `Task`, `Agent`,
+  `TaskClaim` and `TaskGet` in `builtin_tools`, as it did in `d0c01225`.
+  A Host receiving a `tool_result` event for `Read` still gets `elapsed_ms`.
+- By default, Anthropic Messages requests send the smaller of the model's
+  output limit and half its context window as `max_tokens`.
+  A Host model profile with a 65,536-token window and a 50,000-token
+  output limit sends `max_tokens: 32768`. The same profile adds no output
+  limit field to OpenAI Chat Completions, OpenAI Responses or Gemini requests.
+  At the Zig client level, `Client.setMaxTokensOverride` explicitly overrides
+  the Anthropic cap. The SDK model profile's `max_tokens` is subject to it.
+
+### Removed
+
+- The public C ABI accepted `Glob` and `Grep` in `builtin_tools` at
+  `d0c01225`. Selecting either now makes `runtime.create` return
+  `INVALID_ARGUMENT` without a Runtime handle. `CodeMap` and `FindSymbol`
+  already returned the same error at that baseline. The Node and Python SDKs
+  both changed their default tool list from `Read`, `Glob`, `Grep` to `Read`.
+
+### Migration
+
+- Remove `Glob` and `Grep` from explicit tool lists. For filename and text
+  searches through `Bash`, enable it in the Runtime, select it in the Session
+  and set the Session's shell policy to `sandboxed`. Explicitly selecting
+  `Bash` with the default `disabled` shell fails with `ShellToolDisabled`.
+  A Python Host with its Anthropic API key configured can create the Session
+  as follows.
+
+  ```python
+  import os
+  import metacodes
+
+  tools = ["Read", "Bash"]
+  with metacodes.Runtime(tools=tools) as runtime:
+      with runtime.session("my-model", api_key=os.environ["ANTHROPIC_API_KEY"],
+                           tools=tools, shell="sandboxed") as session:
+          print(session.describe()["model"])
+  ```
 
 ## 0.16.0-fork.3 — 2026-11-30
 
@@ -103,6 +149,32 @@ must do about it under `### Migration`.
 - Source users of `sdk/node` now receive JavaScript `bigint` for protocol
   64-bit fields, including token counts, Run IDs and conversation positions.
   Await `abort()` for the cancellation outcome.
+
+## 0.17.0 — 2026-11-28
+
+### Changed
+
+- No change a Host can see. The inputs moved for configured model prices:
+  `pricing.effectiveRates` (a table installed with
+  `pricing.installConfigured`, else the built-in rates) now feeds the
+  session, evaluation, isolated-verifier and Teamwork cost meters. Only the
+  CLI App installs a table, from `config.json` `model_prices`; without one
+  every rate is the built-in one, as before.
+- No change a Host can see. The inputs moved for Teamwork progress (#524):
+  a Zig host's `teamwork_runtime.Deps.observer` gets every seat status and
+  phase change with a `teamwork_progress.Snapshot`, and `metacodes teamwork
+  run|resume --events` writes `teamwork.snapshot` / `teamwork.event` wire
+  lines. ABI revision 29 has no teamwork entry point and carries none of
+  these events.
+- No change a Host can see. The inputs moved for Teamwork parallel
+  candidates (#525): `teamwork_judge` joins the library's Zig exports, and a
+  Zig host's `teamwork_runtime.Run.runCandidates` runs the configured
+  candidates and the judge. ABI revision 29 has no teamwork entry point.
+- No change a Host can see. The inputs moved for the Teamwork launched
+  Manager (#545): a Zig host's `teamwork_runtime.BudgetSnapshot` gains
+  `held_usd` and `manager`, `Deps.manager_outside_ledger` marks a run served
+  to an MCP client, and `teamwork_ledger.Ledger.hold` keeps a concurrent
+  seat's allowance. ABI revision 29 has no teamwork entry point.
 
 ## 0.16.0 — 2026-11-20
 

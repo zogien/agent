@@ -7,7 +7,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const builtin = @import("builtin");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 const tinykg_binary = @import("tinykg_binary.zig");
 
 const KgClient = cc.kg_client.KgClient;
@@ -510,7 +510,7 @@ test "L2 KG governance: freshness and contradiction contract enters the actual A
     var client = cc.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-sonnet-4-20250514", url);
     defer client.deinit();
 
-    const names = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "TaskList", "TaskGet", "TaskUpdate" };
+    const names = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "TaskCreate", "TaskList", "TaskGet", "TaskUpdate" };
     const system_prompt = try cc.system_prompt.buildFull(a, "claude-sonnet-4-20250514", null, null, &names, "", true, "/tmp");
     defer a.free(system_prompt);
     // 生产 App 用 session arena 承载 defs + describe_fn 动态描述；测试保持同一生命周期，
@@ -519,10 +519,9 @@ test "L2 KG governance: freshness and contradiction contract enters the actual A
     defer defs_arena.deinit();
     var pc = cc.tools.PromptContext{ .enabled_tool_names = &names };
     const defs = try cc.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &pc);
-    // Production always supplies the session activation set. Keep it empty here so the request
-    // proves the real deferred-tool boundary: ToolSearch is visible, FormalAuditTask is not yet.
     var activated_tools = std.StringHashMap(void).init(a);
     defer activated_tools.deinit();
+    for ([_][]const u8{ "TaskCreate", "TaskList", "TaskGet", "TaskUpdate" }) |name| try activated_tools.put(name, {});
 
     var conv = cc.conversation.Conversation.init(a);
     defer conv.deinit();
@@ -621,12 +620,12 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
     if (!kg.ready) return error.SkipZigTest;
     const memory_id = try kg.remember(.decision, "panic 时通过 checkpoint 恢复任务", "decision", false);
 
-    var ledger = @import("metacodes-core").test_support.kg_lexical_query_plan.Ledger{};
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
+    var ledger = @import("cc").kg_lexical_query_plan.Ledger{};
+    const ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
     const first_args =
         \\{"query":"panic crash checkpoint","lexical_plan":{"schema_version":"lexical-query-plan-v2","intent":"task_recovery","stage":"semantic_expansion","variants":[{"kind":"synonym","text":"panic crash checkpoint"},{"kind":"mechanism","text":"checkpoint recovery"}],"variant_index":0}}
     ;
-    const first_out = try @import("metacodes-core").test_support.kg_tools.executeRecall(&ctx, first_args);
+    const first_out = try @import("cc").kg_tools.executeRecall(&ctx, first_args);
     defer a.free(first_out);
     var first_parsed = try std.json.parseFromSlice(std.json.Value, a, first_out, .{});
     defer first_parsed.deinit();
@@ -653,7 +652,7 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
     const second_args =
         \\{"query":"checkpoint recovery","lexical_plan":{"schema_version":"lexical-query-plan-v2","intent":"task_recovery","stage":"semantic_expansion","variants":[{"kind":"synonym","text":"panic crash checkpoint"},{"kind":"mechanism","text":"checkpoint recovery"}],"variant_index":1}}
     ;
-    const second_out = try @import("metacodes-core").test_support.kg_tools.executeRecall(&ctx, second_args);
+    const second_out = try @import("cc").kg_tools.executeRecall(&ctx, second_args);
     defer a.free(second_out);
     var second_parsed = try std.json.parseFromSlice(std.json.Value, a, second_out, .{});
     defer second_parsed.deinit();
@@ -683,8 +682,8 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
 
     var detail: ?[]const u8 = null;
     defer if (detail) |value| a.free(value);
-    const bad_ctx = @import("metacodes-core").test_support.tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &detail };
-    try std.testing.expectError(error.InvalidLexicalPlan, @import("metacodes-core").test_support.kg_tools.executeRecall(
+    const bad_ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &detail };
+    try std.testing.expectError(error.InvalidLexicalPlan, @import("cc").kg_tools.executeRecall(
         &bad_ctx,
         "{\"query\":\"mismatch\",\"lexical_plan\":{\"schema_version\":\"lexical-query-plan-v2\",\"intent\":\"fact_lookup\",\"stage\":\"seed\",\"variants\":[{\"kind\":\"exact\",\"text\":\"needle\"}],\"variant_index\":0}}",
     ));
@@ -695,7 +694,7 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
     // any TinyKG subprocess can run, rather than merely unit-testing parse().
     var caller_seen_detail: ?[]const u8 = null;
     defer if (caller_seen_detail) |value| a.free(value);
-    const caller_seen_ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    const caller_seen_ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .kg = &kg,
         .kg_lexical_ledger = &ledger,
@@ -709,7 +708,7 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
             kg.bin_path = saved_bin;
             a.free(poisoned_bin);
         }
-        try std.testing.expectError(error.InvalidLexicalPlan, @import("metacodes-core").test_support.kg_tools.executeRecall(
+        try std.testing.expectError(error.InvalidLexicalPlan, @import("cc").kg_tools.executeRecall(
             &caller_seen_ctx,
             "{\"query\":\"needle\",\"lexical_plan\":{\"schema_version\":\"lexical-query-plan-v2\",\"intent\":\"fact_lookup\",\"stage\":\"seed\",\"variants\":[{\"kind\":\"exact\",\"text\":\"needle\"}],\"variant_index\":0,\"seen_node_ids\":[41]}}",
         ));
@@ -719,16 +718,16 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
 
     var no_ledger_detail: ?[]const u8 = null;
     defer if (no_ledger_detail) |value| a.free(value);
-    const no_ledger_ctx = @import("metacodes-core").test_support.tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &no_ledger_detail };
-    try std.testing.expectError(error.LexicalPlanLedgerUnavailable, @import("metacodes-core").test_support.kg_tools.executeRecall(&no_ledger_ctx, first_args));
+    const no_ledger_ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &no_ledger_detail };
+    try std.testing.expectError(error.LexicalPlanLedgerUnavailable, @import("cc").kg_tools.executeRecall(&no_ledger_ctx, first_args));
     try std.testing.expect(std.mem.indexOf(u8, no_ledger_detail.?, "fail closed") != null);
 
-    try std.testing.expectError(error.InvalidQuery, @import("metacodes-core").test_support.kg_tools.executeRecall(&ctx, "{\"query\":\"\"}"));
-    try std.testing.expectError(error.InvalidQuery, @import("metacodes-core").test_support.kg_tools.executeRecall(&ctx, "{\"query\":7}"));
+    try std.testing.expectError(error.InvalidQuery, @import("cc").kg_tools.executeRecall(&ctx, "{\"query\":\"\"}"));
+    try std.testing.expectError(error.InvalidQuery, @import("cc").kg_tools.executeRecall(&ctx, "{\"query\":7}"));
     const long_query = [_]u8{'x'} ** 401;
     const long_args = try std.fmt.allocPrint(a, "{{\"query\":\"{s}\"}}", .{&long_query});
     defer a.free(long_args);
-    try std.testing.expectError(error.InvalidQuery, @import("metacodes-core").test_support.kg_tools.executeRecall(&ctx, long_args));
+    try std.testing.expectError(error.InvalidQuery, @import("cc").kg_tools.executeRecall(&ctx, long_args));
 }
 
 test "L2 KG governance: v3 batch executes every variant and exposes each node body once" {
@@ -750,12 +749,12 @@ test "L2 KG governance: v3 batch executes every variant and exposes each node bo
     if (!kg.ready) return error.SkipZigTest;
     const memory_id = try kg.remember(.decision, "panic crash checkpoint recovery procedure", "decision", false);
 
-    var ledger = @import("metacodes-core").test_support.kg_lexical_query_plan.Ledger{};
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
+    var ledger = @import("cc").kg_lexical_query_plan.Ledger{};
+    const ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
     const args =
         \\{"query":"panic crash checkpoint","type":"decision","lexical_plan":{"schema_version":"lexical-query-plan-v3","intent":"enumeration","stage":"semantic_expansion","variants":[{"kind":"synonym","text":"panic crash checkpoint"},{"kind":"mechanism","text":"checkpoint recovery procedure"}]}}
     ;
-    const output = try @import("metacodes-core").test_support.kg_tools.executeRecall(&ctx, args);
+    const output = try @import("cc").kg_tools.executeRecall(&ctx, args);
     defer a.free(output);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, output, .{});
     defer parsed.deinit();
@@ -923,7 +922,7 @@ test "L2 KG governance: large v3 recall stays complete JSON below projection cap
         .is_error = false,
     } };
     try conv.append(.{ .role = .user, .blocks = blocks });
-    const reduced = conv.truncateLargeToolResults(cc.conversation.toolResultContextBytes(200_000));
+    const reduced = cc.result_projection.truncateLargeToolResults(&conv, cc.conversation.toolResultContextBytes(200_000));
     try std.testing.expectEqual(@as(usize, 0), reduced.truncated);
     const provider_visible = conv.messages.items[0].blocks[0].tool_result.content;
     try std.testing.expectEqualStrings(output, provider_visible);
@@ -1156,10 +1155,10 @@ test "L2 KG governance: KgContext emits evidence, freshness, and supersession si
     try kg.addEdge(root_id, "verified_by", evidence_id);
     try kg.addEdge(old_id, "deprecated_by", root_id);
 
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{ .allocator = a, .kg = &kg };
+    const ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg };
     const args = try std.fmt.allocPrint(a, "{{\"node_id\":{d},\"limit\":5,\"text_offset\":0,\"text_limit\":16}}", .{root_id});
     defer a.free(args);
-    const out = try @import("metacodes-core").test_support.kg_tools.executeContext(&ctx, args);
+    const out = try @import("cc").kg_tools.executeContext(&ctx, args);
     defer a.free(out);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
@@ -1186,7 +1185,7 @@ test "L2 KG governance: KgContext emits evidence, freshness, and supersession si
 
     const old_args = try std.fmt.allocPrint(a, "{{\"node_id\":{d},\"limit\":20}}", .{old_id});
     defer a.free(old_args);
-    const old_out = try @import("metacodes-core").test_support.kg_tools.executeContext(&ctx, old_args);
+    const old_out = try @import("cc").kg_tools.executeContext(&ctx, old_args);
     defer a.free(old_out);
     var old_parsed = try std.json.parseFromSlice(std.json.Value, a, old_out, .{});
     defer old_parsed.deinit();
@@ -1198,18 +1197,18 @@ test "L2 KG governance: KgContext emits evidence, freshness, and supersession si
 
     var detail: ?[]const u8 = null;
     defer if (detail) |d| a.free(d);
-    const bad_ctx = @import("metacodes-core").test_support.tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &detail };
-    try std.testing.expectError(error.InvalidLimit, @import("metacodes-core").test_support.kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"limit\":21}"));
+    const bad_ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &detail };
+    try std.testing.expectError(error.InvalidLimit, @import("cc").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"limit\":21}"));
     try std.testing.expect(detail != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "1..20") != null);
     a.free(detail.?);
     detail = null;
-    try std.testing.expectError(error.InvalidLimit, @import("metacodes-core").test_support.kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"limit\":0}"));
+    try std.testing.expectError(error.InvalidLimit, @import("cc").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"limit\":0}"));
     try std.testing.expect(detail != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "1..20") != null);
     a.free(detail.?);
     detail = null;
-    try std.testing.expectError(error.InvalidLimit, @import("metacodes-core").test_support.kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"text_limit\":1}"));
+    try std.testing.expectError(error.InvalidLimit, @import("cc").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"text_limit\":1}"));
     try std.testing.expect(detail != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "4..12000") != null);
 }
@@ -1400,7 +1399,7 @@ test "L2 KG: plan 落图 → frontier → 闭合解锁(DAG 驱动全链)" {
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("metacodes-core").test_support.kg_plan_commit;
+    const plan_commit = @import("cc").kg_plan_commit;
     const plan =
         \\重构解析器
         \\1. 读现有代码
@@ -1524,7 +1523,7 @@ test "L2 KG: 无结构计划 → 全文单 root task(不阻塞,设计降级)" {
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("metacodes-core").test_support.kg_plan_commit;
+    const plan_commit = @import("cc").kg_plan_commit;
     const r = try plan_commit.commit(a, &kg, "就改个 typo,没有步骤结构");
     try std.testing.expect(!r.structured); // 无结构
     try std.testing.expect(r.root_id > 0); // 但仍落图(全文单 root task)
@@ -1549,17 +1548,17 @@ test "L2 KG: DAG 驱动闭环经工具 — TaskList 呈现 frontier + TaskUpdate
     if (!kg.ready) return error.SkipZigTest;
 
     // 落图 3 步线性计划 + 写 kg_root 指针。
-    const plan_commit = @import("metacodes-core").test_support.kg_plan_commit;
-    const inject = @import("metacodes-core").test_support.kg_inject;
+    const plan_commit = @import("cc").kg_plan_commit;
+    const inject = @import("cc").kg_inject;
     const r = try plan_commit.commit(a, &kg, "计划\n1. A\n2. B\n3. C");
     try inject.writeIdPointer(a, proj_dir, "kg_root", r.root_id);
 
     // 构造 ToolContext(kg + kg_projects_dir + tasks)。
-    const task_tools = @import("metacodes-core").test_support.task_tools;
-    const TaskStore = @import("metacodes-core").test_support.core_task_store.TaskStore;
+    const task_tools = @import("cc").task_tools;
+    const TaskStore = @import("cc").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    const ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2040,8 +2039,8 @@ test "L2 KG: 深树全链 — 嵌套子任务/branch 聚合/path/claim 租约/�
     if (!kg.ready) return error.SkipZigTest;
 
     // 计划:步骤一/步骤二串行;运行中给步骤一拆两个**并行**子任务(挂步骤一下,不拍平)。
-    const plan_commit = @import("metacodes-core").test_support.kg_plan_commit;
-    const inject = @import("metacodes-core").test_support.kg_inject;
+    const plan_commit = @import("cc").kg_plan_commit;
+    const inject = @import("cc").kg_inject;
     const r = try plan_commit.commit(a, &kg, "深树计划\n1. 步骤一\n2. 步骤二");
     try inject.writeIdPointer(a, proj_dir, "kg_root", r.root_id);
 
@@ -2081,11 +2080,11 @@ test "L2 KG: 深树全链 — 嵌套子任务/branch 聚合/path/claim 租约/�
     }
 
     // TaskList:两个 ready 无主叶子 → 并行 fan-out 提示;branch 不上看板;path 字段在。
-    const task_tools = @import("metacodes-core").test_support.task_tools;
-    const TaskStore = @import("metacodes-core").test_support.core_task_store.TaskStore;
+    const task_tools = @import("cc").task_tools;
+    const TaskStore = @import("cc").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    const ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2167,8 +2166,8 @@ test "L2 KG: 12b 锚单入口 — TaskList 经 task 锚看全多计划,镜像 to
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("metacodes-core").test_support.kg_plan_commit;
-    const inject = @import("metacodes-core").test_support.kg_inject;
+    const plan_commit = @import("cc").kg_plan_commit;
+    const inject = @import("cc").kg_inject;
     // 两个计划树(锚下多计划一次看全——旧 kg_root 单指针做不到)。
     const r1 = try plan_commit.commit(a, &kg, "计划甲\n1. 甲一\n2. 甲二");
     const r2 = try plan_commit.commit(a, &kg, "计划乙\n1. 乙一\n2. 乙二");
@@ -2177,11 +2176,11 @@ test "L2 KG: 12b 锚单入口 — TaskList 经 task 锚看全多计划,镜像 to
     const aid = try kg.ensureTaskAnchorId();
     try inject.writeIdPointer(a, proj_dir, "kg_task_anchor", aid);
 
-    const task_tools = @import("metacodes-core").test_support.task_tools;
-    const TaskStore = @import("metacodes-core").test_support.core_task_store.TaskStore;
+    const task_tools = @import("cc").task_tools;
+    const TaskStore = @import("cc").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    var ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    var ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2222,11 +2221,11 @@ test "L2 KG: TaskList live frontier 瞬时失败时回退本地 kg 镜像" {
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const task_tools = @import("metacodes-core").test_support.task_tools;
-    const TaskStore = @import("metacodes-core").test_support.core_task_store.TaskStore;
+    const task_tools = @import("cc").task_tools;
+    const TaskStore = @import("cc").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    const ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2266,7 +2265,7 @@ test "L2 KG: derived_from 溯源 — 认领计划步骤后 KgRemember 的记忆�
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("metacodes-core").test_support.kg_plan_commit;
+    const plan_commit = @import("cc").kg_plan_commit;
     const r = try plan_commit.commit(a, &kg, "溯源计划\n1. 调查根因\n2. 写修复");
     const rows = try kg.frontier(r.root_id, 10);
     var step_id: u64 = 0;
@@ -2277,12 +2276,12 @@ test "L2 KG: derived_from 溯源 — 认领计划步骤后 KgRemember 的记忆�
     a.free(rows);
     try std.testing.expect(step_id != 0);
 
-    const task_tools = @import("metacodes-core").test_support.task_tools;
-    const kg_tools_mod = @import("metacodes-core").test_support.kg_tools;
-    const TaskStore = @import("metacodes-core").test_support.core_task_store.TaskStore;
+    const task_tools = @import("cc").task_tools;
+    const kg_tools_mod = @import("cc").kg_tools;
+    const TaskStore = @import("cc").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    var ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    var ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2338,12 +2337,12 @@ test "L2 KG: 多个进行中任务 — derived_from 挂最近认领的,各关闭
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const task_tools = @import("metacodes-core").test_support.task_tools;
-    const kg_tools_mod = @import("metacodes-core").test_support.kg_tools;
-    const TaskStore = @import("metacodes-core").test_support.core_task_store.TaskStore;
+    const task_tools = @import("cc").task_tools;
+    const kg_tools_mod = @import("cc").kg_tools;
+    const TaskStore = @import("cc").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    const ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2459,11 +2458,11 @@ test "L2 KG: TaskCreate write-through — ad-hoc todo 落图 inbox,TaskList 呈�
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const task_tools = @import("metacodes-core").test_support.task_tools;
-    const TaskStore = @import("metacodes-core").test_support.core_task_store.TaskStore;
+    const task_tools = @import("cc").task_tools;
+    const TaskStore = @import("cc").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    const ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2528,7 +2527,7 @@ test "L2 KG: plan 落图同时建 markdown 文档,render 回人类可读(P3 D3)"
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("metacodes-core").test_support.kg_plan_commit;
+    const plan_commit = @import("cc").kg_plan_commit;
     const plan =
         \\重构解析器
         \\1. 步骤一:读代码
@@ -2598,10 +2597,10 @@ test "L2 KG: B/C 合并 — Write memdir markdown 自动入图,召回命中 sect
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const write_tool = @import("metacodes-core").test_support.write_tool;
-    var rs = @import("metacodes-core").test_support.core_read_state.ReadState.init(a);
+    const write_tool = @import("cc").write_tool;
+    var rs = @import("cc").core_read_state.ReadState.init(a);
     defer rs.deinit();
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    const ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .kg = &kg,
         .kg_projects_dir = proj_dir,
@@ -2783,16 +2782,16 @@ test "L2 KG: 目标导向投影 — 任务闭合经工具写 acts_on/uses/produc
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("metacodes-core").test_support.kg_plan_commit;
-    const inject = @import("metacodes-core").test_support.kg_inject;
+    const plan_commit = @import("cc").kg_plan_commit;
+    const inject = @import("cc").kg_inject;
     const r = try plan_commit.commit(a, &kg, "计划\n1. A\n2. B");
     try inject.writeIdPointer(a, proj_dir, "kg_root", r.root_id);
 
-    const task_tools = @import("metacodes-core").test_support.task_tools;
-    const TaskStore = @import("metacodes-core").test_support.core_task_store.TaskStore;
+    const task_tools = @import("cc").task_tools;
+    const TaskStore = @import("cc").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("metacodes-core").test_support.tool_context.ToolContext{
+    const ctx = @import("cc").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -3121,10 +3120,11 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
             try std.testing.expect(subprocess_lower >= 1);
             try std.testing.expect(subprocess_upper >= subprocess_lower);
             try std.testing.expect(!metrics.get("subprocess_count_exact").?.bool);
+            try std.testing.expect(metrics.get("elapsed_ms") == null);
             try std.testing.expectEqual(@as(usize, 10), metrics.get("packet_bytes").?.string.len);
             if (std.c.getenv("METACODES_PRINT_EXPERIENCE_METRICS") != null) {
                 std.debug.print(
-                    "experience_feedback_metrics schema=v1 search_hits={d} task_candidates={d} accepted_tasks={d} accepted_associations={d} accepted_tentative={d} accepted_confirmed={d} rejected_not_completed={d} subprocess_lower={d} subprocess_upper={d} elapsed_ms={d} packet_bytes={s}\n",
+                    "experience_feedback_metrics schema=v1 search_hits={d} task_candidates={d} accepted_tasks={d} accepted_associations={d} accepted_tentative={d} accepted_confirmed={d} rejected_not_completed={d} subprocess_lower={d} subprocess_upper={d} packet_bytes={s}\n",
                     .{
                         metrics.get("search_hits").?.integer,
                         metrics.get("task_candidates").?.integer,
@@ -3135,7 +3135,6 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
                         metrics.get("rejected_not_completed").?.integer,
                         subprocess_lower,
                         subprocess_upper,
-                        metrics.get("elapsed_ms").?.integer,
                         metrics.get("packet_bytes").?.string,
                     },
                 );

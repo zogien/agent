@@ -6,7 +6,7 @@
 > 字段级 API 以源码为准（本次审计更新于 2026-08-24）；模块名 `metacodes-core`,
 > 本文仅描述仓库内部模块边界，不是第三方稳定源码 API。外部 Host 可选择源码级
 > `metacodes-core` 或预编译 AgentCore bundle；交付契约见 `doc/LIB_API.md`。
-> 版本常量 `lib.VERSION` 单源自 `src/version.zig`,与 `build.zig.zon` 的一致性
+> 版本常量 `lib.VERSION` 单源自 `packages/base/src/version.zig`,与 `build.zig.zon` 的一致性
 > 由 `zig build test` 用真实二进制的 `--version` 输出强制。
 
 ---
@@ -28,9 +28,9 @@ metacodes-core 是一个**无 UI、无 CLI** 的 LLM 编码-agent 引擎。它�
    `zig build test:lib` 只证明库能单独编译:惰性分析不编译没人调用的 import,证明不了隔离。
    `zig build subsystem:boundary`(`scripts/subsystem_boundary_gate.zig`)在源码层沿每条
    `@import`(含函数体与 test 块)检查这条规则;现存的几条边记在只减不增的 baseline 里,
-   `src/core/` 没有 baseline。前端再多,core 不被污染,core 不依赖任何前端。
-   同一个 gate 也管反方向的一条(#445):`src/daemon/`、`src/web/` 下的文件不得直接
-   import `src/core/agent_loop.zig`(宿主经 `core/session_host.zig` 驱动内核),现存的两条
+   `packages/coding/src/core/` 没有 baseline。前端再多,core 不被污染,core 不依赖任何前端。
+   同一个 gate 也管反方向的一条(#445):`apps/cli/src/daemon/`、`apps/cli/src/web/` 下的文件不得直接
+   import `packages/coding/src/core/agent_loop.zig`(宿主经 `core/session_host.zig` 驱动内核),现存的两条
    (`daemon/app_driver.zig`、`web/session.zig`)记在只减不增的 baseline 里。
 
 2. **窄腰协议(narrow waist)**。core↔UI 全部走 `UiBackend` 的 **emit/poll 两个函数指针** +
@@ -55,22 +55,123 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 
 ## 2. 模块地图与依赖方向
 
-依赖**单向向下**,无循环、无层级倒置:
+依赖**单向向下**、包之间无环(迁移 3.1b 起越层 import 和包间环都是 0)。
+分层以仓库根目录的 `layers.zon` 为准,从低到高:
 
-```
-   前端层 (NOT in core)         repl/ · tui/ · app.zig · main.zig
-        │  仅经 UiBackend + CoreEvent/UiEvent/UiRequest 通信
-        ▼
-   ┌─────────────────────────── metacodes-core ───────────────────────────┐
-   │  协议层   core/protocol/  ui_backend · ui_event · ui_request           │
-   │              (窄腰;前端只需实现/消费这几个)                              │
-   │  引擎层   core/  agent_loop · conversation · message · subagent         │
-   │              tool_exec · transcript · session_id · system_prompt        │
-   │  能力层   tools.zig + tools/* · permission* · agents/* · skills/*        │
-   │              mcp/* · sandbox/* · 各 registry(task/job/agent_job/cron)   │
-   │  基础层   client · api/stream · json · types · util/*                    │
-   └────────────────────────────────────────────────────────────────────────┘
-```
+| 包 | 目录和 named module | 里面是什么 | 可以 import 的包 |
+|----|---------------------|------------|------------------|
+| `base` | `packages/base/src/` · `metacodes-base` | `util/` · `platform/`(另是 named module `platform`) · `symbols/` · `highlight/` · `code/`(named module `code_runtime`) · `version*` · `release_contract` · `api/model_name` · `tools/test_tmp` | 无 |
+| `ai` | `packages/ai/src/` · `metacodes-ai` | `api/` · `provider/` · `client` · `types` · `json` · `preview` · `core/` 里的 `auth` · `recorder` · `context_pressure` | base |
+| `kernel` | `packages/kernel/src/` · `metacodes-kernel` | `conversation` · `message` · `session_id` · `result_budget`,以及最小内核 `loop` · `types` · `executor`(循环与回合驱动、流式消息草稿、历史投影、钩子、工具接口、顺序/并行分批执行器;生产 `agent_loop` 与 `tool_exec` 共用) | base、ai |
+| `guard` | `packages/guard/src/` · `metacodes-guard` | `permission*` · `sandbox/` · `formal/` · `core/` 里的 `workspace_policy` · `tool_result_artifact` · `answer_queue` · `shell` · `shutdown` · `memory/memdir` · 工具观测与规则影响证据 · `protocol/` 里 `PermissionContext` 用到的三个文件 · `tools/common` · `tools/observation` | base、ai、kernel |
+| `coding` | `packages/coding/src/` · `metacodes-coding` | `core/` 其余文件(含 `agent_loop` · `tool_exec` · `protocol/` 其余文件) · `tools*` · `skills/` · `agents/` · `mcp/` · `kg/` · `lsp/` · `jev/` · `swarm/` · `telemetry/` · `plugin/` · `sandbox/filesystem` · `formal/task_audit` | base、ai、kernel、guard |
+| `session` | `packages/session/src/` · `metacodes-session` | `core/agent_session` · `core/session_host` | 以上各包 |
+| `teamwork` | `packages/teamwork/src/` · `metacodes-teamwork` | 团队角色、seat、manager、judge、SWE loop、teamwork MCP server | 以上各包 |
+| `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出以上各包) · `internal.zig`(cli 访问下层的唯一入口,不对外) | 以上各包 |
+| `agentcore` | `packages/agentcore/` | C ABI v1 | 以上各包 |
+| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `app` · `session_service` · `session_intent` | 以上各包 |
+| `testing` / `tests` | `tests/_harness/`、`tests/helpers/` / 其余 `tests/`、`apps/cli/tests/` | 测试工具 / 测试 | 产品包;`tests` 还可以用 `testing` |
+
+每个下层包是一个 named module,根文件是 `packages/<包>/src/root.zig`。跨包只能写 `@import("metacodes-<包>")`,并点名用到的文件
+(`@import("metacodes-base").util.log`):根文件按路径重新导出本包的文件(和目录同名的文件叫 `<名字>_root`),新文件在加入时同步
+加进根文件。相对 import 出不了包的目录,`build.zig` 只给每个包的 module 接上它下面的包(`packageModules`),所以边界由编译器保证,
+`layer:check` 负责给出可读的报错并守住清单。
+
+`zig build layer:check`(在 `gate:static` 里)检查:每个文件都有归属;每条 `@import`(包括 test 块里的,
+named module 按写下它的源文件算)和 `build.zig` 里每个 module 的 import 都在 `allowed_dependencies` 里;
+包之间无环;不深层 import 别的包的文件;module 根目录不覆盖它不能依赖的包。向上依赖和包间环必须为零,出现即失败,不进入基线。
+深层 import、module 接线和根目录过宽的现状记在
+`layer_baseline.zon`,**只减不增**:新违规会失败,已经消失的条目也必须删掉;CI 还会和 PR 的合并基线比较
+(`-Dlayer-base=<ref>`),白名单变多、kernel 预算放宽或 `allowed_dependencies` 变宽都会失败。
+调整分层(拆包、改归属)的 PR 单独提。拆包后暴露出来的 deep 边,只有基线代码里本来就有、而且按基线清单两端在同一个包里,才不算新增。
+一个包可以新依赖基线里没有的包,
+前提是新包依赖的包它原来都能访问,新包的每个文件在基线代码里都已存在于同一路径、在基线清单里有归属,而且它原来就能访问那个包。
+从基线以来挪动过的文件(git 识别出的改名)的 deep 条目按它在基线里的路径比较:可以来自基线的 deep,
+也可以是基线代码里两端同包的 import。拆包和移动豁免仅适用于 deep,不能豁免向上依赖或包间环。
+包可以用 `root` 指定自己的一个文件作为公开入口:相对 import 别的包的 root 不算深层 import。新代码经 `packages/base/src/root.zig`、`packages/ai/src/root.zig` 访问 base 和 ai,不再往白名单里加条目。
+`kernel_budget` 限定 kernel 的行数和它依赖的包,只能往下调。唯一的例外是单独提的 PR:`max_lines` 和新的 `raise_reason` 一起抬高,而且这个 PR 本身不让 kernel 超过基线的预算,需要这部分额度的代码在之后的 PR 里提。检查会打印「包 → 包」的违规数,作为迁移进度表。
+建立时(2026-11)的现状:
+
+| 违规 | 数量 |
+|------|------|
+| 越层 import(文件到文件) | 183:kernel → coding 90、guard → coding 34、session → teamwork 24、ai → coding 14、kernel → guard 7、base → ai 6,其余 8 |
+| 深层 import(文件到别的包的文件) | 2133 |
+| 包间环 | 1 个:base、ai、kernel、guard、coding、session、teamwork、cli |
+| module 接线 | 0 |
+| 根目录过宽的 module | 6:`lib.zig` 和 `provider`/`mcp`/`lsp` 的测试隔离根、`sandbox_helper_root`、`release_contract` |
+| kernel | 17852 行,依赖 base、ai、guard、coding |
+
+迁移 1.1 把 `lib.zig` 从 `session` 拆成 `facade` 后:越层 import 159(`session → teamwork` 24 条和
+`session → cli` 2 条消失,剩 `facade → cli` 2 条),深层 import 2159(`lib.zig` 对 teamwork 和 session 的 26 条导出)。
+
+迁移 1.2 清掉下层指向 `cli` 的 6 条边:`app/config.zig`、`app/doctor.zig` 移到 `core/file_config.zig`、`core/doctor.zig`
+(`lib.zig` 仍导出为 `config`、`doctor`);`version_info` 直接读 `release_contract.CONFIG_SCHEMA_VERSION`;
+`swarm/teammate_process` 和 `teamwork/command` 改用 cli 注入的窄接口(`teammate_process.Host`、`command.AppHost`)。
+越层 import 153,深层 import 2163,包间环缩成 base、ai、kernel、guard、coding。
+
+迁移 1.3a:cli 只经 named module `metacodes-internal` 访问下层。它的根文件 `src/internal.zig` 归 `facade`,
+按目录层级重新导出 cli 用到的 371 个下层文件(`@import("metacodes-internal").core.agent_loop`),不进
+`metacodes-core`,Zig API 快照不变。cli 里再写相对路径 import 下层文件,同一个文件会落进两个 module,编译不过,
+`layer:check` 也会报新的深层 import。下层的 named module(`platform`、`hl`、`code_runtime`)只接在这个 module 上,
+cli 用 `platform` 也写成 `@import("metacodes-internal").platform`。cli 的 844 条深层 import 清零,换成 `internal.zig` 的 371 条:越层 import 153,
+深层 import 1690,根目录过宽的 module 7 个(新增的 `internal.zig` 和 `lib.zig` 同包、同目录)。下层文件的测试改在
+`internal-test` 里跑(根是这个 module,迁移 3.3 起改为各包自己的测试二进制),`cc-test` 只跑 cli 自己的测试。
+
+迁移 2.2 清掉 `ai → coding`、`base → ai`、`base → coding`:`types.zig`、`json.zig`、`preview.zig`(消息、请求和
+provider 配置的类型)和 `core/auth.zig`、`core/recorder.zig`、`core/context_pressure.zig` 改归 `ai`,纯字符串的
+`api/model_name.zig` 改归 `base`,`api/model_name_consumers_test.zig` 改归 `coding`,路径都不变;`file_lock` 用的 stat、
+`codex_usage`/`openai_client` 用的日期和时区计算、`controller_git` 用的子进程捕获下沉到 `platform`
+(`fs.statFd`/`statPath`、`timezone.civilDate`/`formatOffset`/`boundedLocal`、`process.captureWithSpawnRetry`/`describeArgv`),
+`read_state`、`time_context`、`tools/common` 的公开声明不变,改为调用它们。越层 import 130,深层 import 1665,包间环缩成 kernel、guard、coding。
+
+迁移 2.1 清掉 `guard → coding` 的 34 条边,只改归属,不搬文件:一个文件的 import 闭包已经都在目标包或更低的包里,就把它
+单个归到那个包,路径和 `lib.zig`、`internal.zig` 的名字都不变,Zig API 快照和测试 ID 不变。归到 `guard` 的有
+`tools/common`、`mcp/naming`、`core/shell`、`core/answer_queue`、`core/shutdown`、`memory/memdir`、
+`skills/active` 和 `policy_frame`,以及 `project_harness_runtime` 读的工具观测与规则影响证据这 10 个文件;`tools/test_tmp`
+只给测试用,归到 `base`。反过来,以 `ToolContext` 为参数的工具实现 `sandbox/filesystem`、`formal/task_audit` 归到 `coding`,
+沙箱机制(`exec`、`config`、`filesystem_helper`)和 formal 检查器仍在 `guard`。代码改了两处:`ToolExecutionPolicy`
+挪到 `permission/category.zig`,`tools/context.zig` 用别名保留,`policy_frame` 不再 import `tools.zig`;`hashCwd` 的实现挪到
+`platform.paths`,`transcript.hashCwd` 签名不变、转调它,`memdir` 直接用它,`transcript` 留在 `coding`。越层 import 94
+(`guard → coding` 清零,`kernel` 对 `test_tmp` 的 2 条也随之消失),深层 import 1804(新增的 154 条都是基线代码里已有的 import:147 条原在同一个包里,7 条原是越层 import)。
+
+迁移 3.1 按 pi 的分法重新划定 kernel。pi 的 `pi-agent-core` 只有一个最小的 `agentLoop`,外设靠钩子接入,带全套外设的
+`AgentSession` 在 `pi-coding-agent` 里。metacodes 现在的 `agent_loop`(`Options` 带 kg、jev、telemetry、swarm、skills 等全部外设)
+和 `tool_exec`(直接调 apply_patch、read_artifact、kg、project_rule)就是这个「全套外设循环」,`protocol/` 是宿主协议,所以它们改归
+`coding`,对应 pi 的 `AgentSession`;最小内核循环在 3.2 抽进 kernel,`agent_loop` 再逐步改为调用它,`Options` 不变。kernel 现在只有
+`conversation`、`message`、`session_id`,加上 `conversation` 用来算单条工具结果上限的 `result_budget`(它对 artifact 读取上限的
+引用改成私有常量,`tools/read_artifact.zig` 里的测试保证两者相等)。`code/`(QuickJS 引擎的 Zig 包装,只依赖 std)改归 `base`。
+`protocol/` 里 `ui_event`、`ui_request`、`permission_choice` 是 `PermissionContext` 公开字段的类型,改归 `coding` 会让 `guard`
+新增越层边,所以归 `guard`;`AskQuestion`、`AskOption` 挪到 `ui_request.zig` 定义,`tools/context.zig` 用别名保留,`ui_request`
+不再依赖 `tools/context`;`ui_event` 载荷用到的 `goal`、`output_semantics` 的 import 闭包都在 guard 及以下,也归 `guard`。路径、Zig API 快照、测试 ID 都不变。越层 import 94 → 3,深层 import 1803,kernel 3264 行,依赖 base、ai、coding。
+迁移 3.1b 清掉最后 3 条越层边,拆掉 kernel、guard、coding 的包间环,改了 Zig 源码 API(C ABI 不变)。`Conversation` 的
+`microcompactToolResults`、`microcompactToolResultsByRecentResults`、`truncateLargeToolResults`、`trimDeliveredImageBytes`
+要认得 coding 的 artifact 信封,改成 `result_projection` 里以 `*Conversation` 为第一个参数的函数,和 pi 一样把 compaction 放在
+coding;kernel 只留按位置改写工具结果的 `clearToolResultLocked`(换成带 sha256 承诺的 stub)、`replaceToolResultContentLocked`
+和 `activeImageBytesLocked`,调用方先 `lockSnapshot`。`CoreEvent` 载荷的纯数据类型下沉到 guard:`file_reference` 的 `Locator`、
+`Range`、`Position`、`FileReference`、`LocatorKind` 挪到 `tools/observation.zig`,`file_reference` 用别名保留原名,以 `ToolContext`
+为参数的 `resolveFileTarget`、`classifyPath` 留在 `coding`、签名不变;`file_change` 里只有 `Collector` 要 `ToolContext`,它原样挪到
+`tool_exec`(`tool_exec.Collector`),`file_change` 其余部分改归 `guard`。纯类型不另开新文件,因为新文件的 import 会算作新增的深层
+import;放进 `file_reference` 原本就 import 的 `tools/observation`,用的都是基线里已有的边。越层 import 3 → 0,包间环 1 → 0,
+深层 import 1815(新增的 11 条都是基线代码里同一个包内已有的 import),kernel 2775 行,依赖 base、ai。
+
+迁移 3.2a 在 kernel 里新增最小内核 `core/kernel/`,入口是 `core/kernel.zig`,对应 pi 的 `packages/agent/src/{agent-loop,types}.ts`。
+`kernel.run` 流式请求 → 收集 tool call → 按批执行 → 把结果写回 `Conversation` → 继续,直到模型不再调用工具(`completed`)、
+`max_turns`、中止(`aborted`)、钩子要求停止(`stopped`)或出错(`failed`)。模型调用只经 `ai.Provider.sendStream`(调用方注入,
+对应 pi 的 `StreamFn`)。钩子(`prepare_request` 改请求、`before_tool` 放行/改写/拒绝、`after_tool` 改结果、`finish_turn`
+继续/停止、`event`)按调用方给的顺序执行,`event` 之外都在循环线程上执行,`event` 加锁串行。工具带名字、schema、
+`execute` 和执行方式:连续的 `parallel` 工具成一批并发执行,`sequential` 工具单独一批;每次执行有自己的 arena,
+结果先复制进对话,再释放 arena;中止后还没执行的调用记为错误结果,对话里每个 tool_use 都有对应结果。还没有调用方,
+3.2b 起 `agent_loop` 按能力逐项改为调用它。base 和 ai 经各自的 root(`packages/base/src/root.zig`、`packages/ai/src/root.zig`)访问,不新增深层 import。
+
+迁移 3.3 把七个下层包搬出 `src/`:`src/<路径>` 搬到 `packages/<包>/src/<路径>`(kernel 去掉 `core/` 和 `kernel/` 两层,
+teamwork 去掉 `teamwork/` 一层,原来的 `base.zig`、`ai.zig`、`core/kernel.zig` 改名为各包的 `root.zig`),包内的相对 import 不变,
+跨包的 2250 处相对 import 改成 `@import("metacodes-<包>").<路径>`,`src/` 只剩 `facade` 的 `lib.zig` 和 `internal.zig`。
+上面各步里的路径已按搬迁后的位置改写。白名单清零:越层 import 0、深层 import 1815 → 0、包间环 0、module 接线 0、
+根目录过宽的 module 5 → 0。下层文件的测试原来在 `internal-test` 和以 `lib.zig` 为根的 core 套件里跑,现在各在自己包的
+测试二进制里跑:`zig build test:<包>`(`test:units` 的一部分),core 套件 `test:lib` 是每个包一个分片二进制加 `lib.zig` 自己的一个。
+`provider`、`mcp`、`lsp` 的隔离根和 Skill Runtime 单测只跑自己包里的文件,原来顺带重跑的别的包的测试记在
+`tests/test_ids/removed.tsv`。跨包检查模型名比较方式的测试位于 `tests/model_name_sources.zig`
+(`zig build test:model-name`,在 `gate:static` 里)。契约快照(C ABI、Zig API、请求字节、事件顺序、落盘格式、CLI)逐字节不变。
 
 `lib.zig` 是唯一对外面,按命名空间 re-export。分组:引擎 / API·client·配置 / 工具 /
 权限 / agents·skills·mcp·sandbox / **协议** / 参考 backend / 工具库。
@@ -79,7 +180,7 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 
 | 模块 | 职责 | 关键导出 |
 |------|------|----------|
-| `agent_loop` | 一个 agent 回合的完整循环:流式请求→收 tool_use→执行→回灌→再循环 | `run()`, `Options`, `RunResult`, `StopReason`, `UsageSink`, `ProgressReporter` |
+| `agent_loop` | 一个 agent 回合的完整循环(带全套外设,属于 `coding`):流式请求→收 tool_use→执行→回灌→再循环 | `run()`, `Options`, `RunResult`, `StopReason`, `UsageSink`, `ProgressReporter` |
 | `conversation` / `message` | 对话状态(messages → blocks);压缩/microcompact | `Conversation`, `Message`, `Block`(text/tool_use/tool_result/thinking/image/reasoning_item) |
 | `subagent` | 父 agent spawn 子 agent(隔离 Conversation + TaskStore) | `spawnAgent`, `spawnAgentSink`, `SpawnOptions`, `SubagentResult` |
 | `tool_exec` | 工具批量执行(按并发安全分批;每 job 独立 arena + per-worker 值拷贝 ctx) | `executeSlots`, `Slot` |
@@ -203,7 +304,7 @@ host 注入。host 注入的 user 记录不是用户原话:agent_loop 的每个�
 KG/验证/需求账本提醒、后台任务通知、学习轮……)都经 `Conversation.appendHostText` 写入,消息带
 `Message.origin = .host`(只进 transcript 的 `"origin":"host"`,从不进请求);
 `host_injection_meter.isHostText`(认 origin,也认无此字段的旧记录里的门标记)让 web_search 显示
-query、Ctrl+O transcript、resume 回放与 `/recap` 把它们与用户输入分开。策略由
+query、Ctrl+X Ctrl+O transcript、resume 回放与 `/recap` 把它们与用户输入分开。策略由
 `control-plane/lean/MetaCodesControl/ProgressUpdates.lean` 证明(叙述归零、任一阈值未达不触发、
 任意轨迹下决策数有界)。默认系统提示同时新增 "Progress updates on longer tasks" 段,定义多阶段
 任务的进度沟通预期(单步任务不要求)。
@@ -243,7 +344,7 @@ query、Ctrl+O transcript、resume 回放与 `/recap` 把它们与用户输入�
   kind `lesson` 写至多 4 条(`holds_when:` / `uncertain:` / `lesson:` / 可选 `supersedes:`)。
   只有接受了 lesson 且已有同题 lesson 时才发 reconcile 消息。每段至多 6 个模型轮次。
 - **边界**:答案在学习回合开始前已定为 final,学习文本一律是 commentary;学习段里只有
-  Read / Grep / Glob / KgRecall / KgContext / KgRemember 能跑,过程传感器与环境故障熔断都不计这些
+  Read / KgRecall / KgContext / KgRemember 能跑,过程传感器与环境故障熔断都不计这些
   轮次。`KgRemember` 在学习回合之外、或 lesson 头与宿主所见不符时拒绝写入;宿主自有、按类型读回的
   其它类型(`kg/reserved_types.zig`:临时规则、撤回、任务义务、结局行、义务遥测、provider 审计、
   本体快照四类)一律拒绝(`ReservedMemoryType`),因为读回方只按类型认节点,分不出作者。
@@ -267,7 +368,7 @@ query、Ctrl+O transcript、resume 回放与 `/recap` 把它们与用户输入�
 起一个全新的子 agent,对照原始任务逐项找证据。它只能降级,不能升级。
 - **隔离**:不是 `AgentDef`,同名项目 agent 无法顶替;system prompt 是编译期常量 `CHARTER`(SHA-256
   进记录);唯一的 user 消息是 packet(任务原文、钉住检查与计数、快照路径与 `base`/`candidate` 两个
-  ref,第二个边界另带上次 FAIL 的 probe);工具只有 Bash / Read / Grep / Glob;kg、Skills、MCP、宿主
+  ref,第二个边界另带上次 FAIL 的 probe);工具只有 Bash / Read;kg、Skills、MCP、宿主
   服务、read state、文件改动账本、后台任务全为 null。工作目录是工作区的 git 快照(临时 index,不碰
   actor 的 index / HEAD / ref / stash;独立仓库经 alternates 读对象;结束后总是删除),绑定树 id **T**,
   返回后重算 T′,不等即 `unavailable`(`workspace_changed`)。
@@ -278,7 +379,7 @@ query、Ctrl+O transcript、resume 回放与 `/recap` 把它们与用户输入�
 - **检查门接线**:`Options.isolated_verifier: ?isolated_verifier.Options`(需要 `check_gate`,根 Run,
   canonical `buildRunOptions` 不带)。enforce:FAIL 变成 `failed`(`State.last_source = .verifier`),
   在检查门同一个续跑预算内续跑,续跑消息只引用复现过的证据块;UNVERIFIED 且还有预算时开一轮只读
-  leads(至多 3 轮,只跑 Read / Grep / Glob,占一次续跑),再起一个新验证者看同一个 T。observe 只记录。
+  leads(至多 3 轮,只跑 Read,占一次续跑),再起一个新验证者看同一个 T。observe 只记录。
   每 Run 至多 2 个边界、每边界至多 2 次 spawn,单次 US$0.20、整 Run US$0.60、单次 300 s。
 - **收尾形态**:print 模式下检查门未武装时,`host_check.runAndIngestVerified` 在干净通过之后跑一次,
   enforce 在 `host_run` 行上写 `"verifier"` 限定(provenance 不变);`verdict.effectiveRank` 让
@@ -333,13 +434,61 @@ observer 为 null 时行为与从前逐字节一致:不观察、不可否决。
 每条 `Record` 带 locator(与 `FileReference` 同一归一化)、`kind`(created/modified/deleted/
 moved)、`status`(applied/no_change/failed/rejected/partial)、`tool`+`tool_use_id`(与工具卡
 配对)、`agent_depth`(>0 = 子执行)、前后字节数、`unified_diff` 与 `diff_complete`。
-事件的 `overflow`/`lost` 表示本次报告不完整。
+事件的 `overflow`/`lost` 表示本次报告不完整;一条记录都没有但报告不完整的调用(复制失败、
+Bash 观测没能覆盖)也照发一条空 `changes` 的事件,Run 账本同时标 `truncated`。
 
 `Options.file_change_journal: ?*file_change.Journal` 是 Run 级账本,**经 SpawnOptions 下传给
 子执行**(子 agent 的修改仍是本 Run 的修改)。带锁,读用 `acquire()/release()` 成对。
 `file_change.writeJsonEnvelope` 是进程外消费者的稳定线格式(`{schema_version, truncated, changes[]}`——版本由模块自己盖,不靠调用方约定)。
 
-**不覆盖** `Bash` 等任意命令造成的文件系统变化——本契约只管类型化文件工具,并明说这一点。
+**来源有两类。** 类型化文件工具(Write/Edit/NotebookEdit/ApplyPatch)逐文件自报。`Bash`
+报不出任意命令碰了什么,所以 Bash 工具对**非只读的前台命令**在执行前后各观测一次工作区
+(`core/command_file_changes.zig`),把差异发在同一契约上(`tool = "Bash"`,`status = applied`):
+
+- **怎么观测**:内置 ripgrep 列出工作区文件(它的忽略规则;隐藏文件计入,`.git`/`.hg`/`.svn`/
+  `.jj` 排除),逐个 lstat。路径的身份(dev/inode)、大小、mtime、ctime 任一变化即为修改;消失的
+  路径与新出现的、inode/大小/mtime 相同的路径配对成 `moved`。Windows 上的 stat 不带文件身份
+  (没有 inode,也没有 ctime),只看大小与 mtime,改名报成一条 `deleted` 加一条 `created`。
+- **列表的出入不等于文件的出入**:两次列举之间忽略规则可能变了。从列表里消失的路径先 lstat
+  确认:文件还在就不是删除(内容变了报修改);新出现的路径若早在观测开始前(留 2 秒时钟余量)
+  就没动过——POSIX 看 ctime,Windows 看创建与修改时间——就只是重新可见,不算新建。ripgrep
+  遍历出错(退出码 2,例如读不了的子目录)时,列到的照用,并置 `lost`。
+- **diff 从哪来**:新建文件读执行后的内容;修改/删除需要"执行前",git 工作区里执行前已与 index
+  不同(或未跟踪)的文件预先复制(有上限),与 index 一致的文件事后从 index 取——**仅当命令没动过
+  index**(`git add`/`stash`/`checkout` 会把执行后的内容放进 index),且 blob 大小与执行前一致,
+  且该路径没有 `filter`、`working-tree-encoding`、`ident` 属性(`git check-attr`;行尾转换与
+  `ident` 只要改了字节就改了大小,另外两种可以等长换掉每个字节——UTF-16LE 的 `中\n` 和它的
+  UTF-8 blob 都是 4 字节),且命令期间属性与配置的来源都没变(工作区里的 `.gitattributes`、
+  根到仓库顶之间各级的 `.gitattributes`、`info/attributes`、`.git/config`)。取不到"执行前"、
+  二进制、超大文件:照报这次修改,不带 diff,
+  `diff_complete = false`;行 diff 表达不了的末尾换行变化同样如此(只改末尾换行 → 不带 diff;
+  任一侧缺末尾换行 → 带 diff 但 `diff_complete = false`)。能证明内容没变的(`touch`、写回
+  相同字节)不算修改,也不占单次 64 条的记录上限。
+- **git status 不重复问**:哪些文件"执行前已与 index 不同"来自 `git --no-optional-locks status`,
+  它从不回写 index,index 的 stat 数据过期时(复制或同步来的工作区)每次都要重新哈希整个工作树
+  (#670)。进程记住最近一个工作区上次的答案和当时的 lstat:index、属性来源、工作区里的 `.gitignore`/
+  `.gitattributes` 都没变时,lstat 与上次一致、且在上次观测开始前(留 2 秒时钟余量)就没动过的
+  文件沿用上次的答案,只把其余文件(最多 256 个、16 KiB 路径)交给 `git status -- <路径>`;一个
+  都没有就不调 status。超出上限或上述任一来源变了,照旧问整个工作区。
+- **沙箱会话走沙箱**:会话启用沙箱时观测完全不调用 git——沙箱内的命令可以写工作区里的
+  `.git/config`,而观测在沙箱外运行 git,被植入的 fsmonitor/clean filter 会越过沙箱执行。此时
+  修改照报,只是不带 diff。非沙箱会话里也总带 `-c core.fsmonitor=false`。列举也在沙箱里跑
+  ,每条变更发布前先经沙箱文件执行器打开、并核对打开的正是 lstat
+  看到的那个文件(bubblewrap 把禁读文件绑成 `/dev/null`),内容也从那个句柄读:沙箱对命令藏起
+  来的(`denyRead`),路径、大小、内容都不进事件和账本,打不开的变更不发布并置 `lost`。命令删掉
+  或移走的文件已无从再打开,改按观测开始时解析好的 `denyRead` 规则判定(两种后端各自的 `~`、相对
+  路径、物理路径解析都算,宁宽勿漏):新旧路径任一落在其下的变更同样不发布并置 `lost`。
+  Seatbelt 拒读的目录让列举出错,同样置 `lost`;bubblewrap 把它显示为空的只读目录,命令也写
+  不进去。沙箱不可用时整次调用 `lost`。每条变更多一次沙箱进程,开销随变更数增长。
+- **范围(明说)**:只覆盖工作区根之下 ripgrep 能列出的普通文件;被忽略的文件、symlink、根之外的
+  路径不在内。记录说的是**命令执行窗口内**工作区的变化,同窗口里的其他写者(后台 subagent、
+  用户的编辑器)也会出现在里面。只读命令(与权限自动放行、并行调度共用同一分类器)不观测。
+- **观测不到时说出来**:列举失败、工作区过大(超过文件数/字节上限立即记住、超时连续两次才
+  记住,本进程内不再重试)、有路径 stat 失败、超过单次检查上限的路径、命令转入后台仍在运行、
+  `run_in_background` 启动的命令——这些都置 `lost`;记录满 64 条后仍有变更则置 `overflow`。
+  不让沉默被读成"没改"。
+
+其他进程或工具(MCP 工具、插件、调用返回之后的后台作业)造成的文件系统变化不在本契约内。
 
 ### 3.3 UiEvent — 前端告诉 core"用户做了什么"
 
@@ -482,7 +631,7 @@ AgentCore v1 把它投影为 `tool_loop`(冻结的线上枚举不增值)。
 | 形态 | 何时 | 内容 | 可恢复 |
 |---|---|---|---|
 | **原文** | 结果 ≤ 本轮**水位线** | 逐字节原样 | — |
-| **artifact 信封** | 超水位线,且发布成功 | head + tail 摘录 + `artifact_id` + sha256 + 读取指令 | ✅ `ReadArtifact` / `Grep(artifact_id)` |
+| **artifact 信封** | 超水位线,且发布成功 | head + tail 摘录 + `artifact_id` + sha256 + 读取指令 | ✅ `ReadArtifact` |
 | **fallback 信封** | 超水位线,但**发布失败**(会话配额满、存储错误),且捕获完整并 ≤ `PER_RESULT_MAX_BYTES` | head + tail + `storage_error` 如实命名原因,无 `artifact_id` | ❌,但说得出为什么 |
 | **清空桩** | 仅压缩期,且**该结果没有 artifact** | `[tool result cleared to save context]` + 承诺行(`original_bytes` + sha256) | ❌ |
 
@@ -510,7 +659,7 @@ fallback 那一行的限定条件不是修辞:发布失败后要渲染 head/tail
 issue #29 的行为(不知道能取回,就改命令重跑)。
 
 **预算在字节存在之前就生效。** `ToolEntry.result_production` 把生产方式分三类,其中
-`byte_zero_spool`(Glob/Grep/CodeMap/FindSymbol/Bash/两个 MCP 读取/WebFetch)在第一个字节前
+`byte_zero_spool`(CodeMap/FindSymbol/Bash/两个 MCP 读取/WebFetch)在第一个字节前
 就重定向到内核 Spool,**全量内容从不进内核内存**。所以这不是"先拿到 40MB 再截断"。
 
 **artifact 有两个产生点,但只有一个阈值。** 工具层(`result_spool.finishCaptureAsBody`)在捕获
@@ -577,7 +726,7 @@ per_turn   = clamp(window * 6 / 5, 16KB, 200KB)   本轮所有结果合计
 
 **历史走另一条路。** projection 只在提交那一刻生效,**从不重投历史**——重写历史字节会让
 provider 的 prompt cache 前缀失效。因此 `/resume` 载入的旧记录、或中途换成小 window 模型,
-只由 `Conversation.truncateLargeToolResults` 这一趟兜底(详见下方"压力阀不得毁掉唯一的恢复能力")。
+只由 `result_projection.truncateLargeToolResults` 这一趟兜底(详见下方"压力阀不得毁掉唯一的恢复能力")。
 
 **provider 只提供一个数字,而这个数字并不可靠。** 整条链路从 provider 拿的就是
 `maxInputTokens`,其余全是它的纯函数。但它有三个来源:`/v1/models` catalog 的
@@ -741,7 +890,11 @@ request gate、`canonicalRequestBytes` 三处都这么漏过。`agent_loop.zig` 
 **窗口是上界,墙是测出来的(`core/context_caps.zig`)**。catalog 的 `max_input_tokens` 是服务端的
 自述;真正的拒绝点只有服务端知道,而且同一个模型换一个网关就是另一堵墙(2026-09-22 Metask
 glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所以 `agent_loop` 里所有阈值
-都经 `pressureFor` 派生:`effective = min(catalog 可用输入, 学到的上限)`,三个 buffer 按
+都经 `pressureFor` 派生:`effective = min(catalog 可用输入, 学到的上限)`。catalog 可用输入 = 窗口
+减去请求真正要的输出:服务端校验 输入 + max_tokens ≤ 窗口,所以预留的就是请求发的 max_tokens,
+而它取 `min(catalog 输出上限, 窗口 / 2)`(`Client.resolveMaxTokensFor`;显式 `--max-tokens` 原样发)。
+输出上限和窗口一样大的模型(2026-11-23 Metask 网关的 kimi-k3.1-pro,都是 1,048,576)若全额预留,
+可用输入就是 0,每条消息都在本地被拦下。三个 buffer 按
 `effective/200K` 线性放大(`context_pressure.scaledBuffer`,1M 窗口上仍是 6.5%/10%/1.5%,而不是
 1.3%/2%/0.3%)。学到的上限按 (endpoint, model) 记在 `~/.metacodes/context_caps.json`
 (`METACODES_CONTEXT_CAPS_FILE` 覆盖,置空则不落盘;测试构建默认不落盘),下个 session 从第一轮起就
@@ -760,13 +913,7 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 `context_window_exceeded_recovery`(压缩应答了拒绝)或 `context_window_exceeded_trim`(退到削一对)
 时,两个前端都渲染成 recovery 而非压缩。
 
-**恢复面的两个原语**:`ReadArtifact` 只能取字节区间,恢复一个 N 字节结果要
-O(N/32KiB) 次完整往返,而且回答不了"这段输出里哪儿出错了"。`Grep` 因此接受
-`artifact_id` 替代 `path`:blob 本来就是普通文件,一次 ripgrep 就能定位。CAS 路径
-**不得**进入模型可见结果(泄漏它等于让任意文件工具绕过有界恢复契约),故 artifact
-模式强制 `--no-filename`,并拒绝 `files_with_matches`——该模式的全部输出就是路径。
-`path` 与 `artifact_id` 互斥;无 artifact store 时传 `artifact_id` 报
-`ArtifactStoreRequired`,不会静默退化成 cwd 搜索。
+模型可用 `ReadArtifact` 指定偏移量分段读取已保存的输出。
 
 **配额与可见性**:`MAX_SESSION_BYTES` 检查每次发布都做一次全目录扫描,**刻意保持精确**
 ——session root 由子 agent 与跨进程 swarm teammate 共享,缓存总量只能是下界,信它就会
@@ -783,13 +930,12 @@ O(N/32KiB) 次完整往返,而且回答不了"这段输出里哪儿出错了"。
 
 静态 `ToolEntry.result_production` 把生产方式收成三种不可混淆的状态：`bounded_inline`、
 `input_derived`、`byte_zero_spool`；comptime 断言禁止 `byte_zero_spool` 工具接回
-`legacy_inline` executor。当前原生 byte-zero 清单是 `Glob`、`Grep`、`CodeMap`、
-`FindSymbol`、`Bash`、`ListMcpResourcesTool`、`ReadMcpResourceTool`、`WebFetch`。
+`legacy_inline` executor。当前原生 byte-zero 清单是 `CodeMap`、`FindSymbol`、`Bash`、`ListMcpResourcesTool`、`ReadMcpResourceTool`、`WebFetch`。
 其中 Bash 在第一个 stdout/stderr 字节前重定向到 JobRegistry 文件；没有长生命周期
 JobRegistry 的源码嵌入者只要提供 `artifact_root`，内核就为该次同步调用建立临时 registry，
 不会退回 pipe 全量捕获。已完成的 Bash 信封**不**给出 spool 路径:`<channel>_path` 曾经存在
 并被 `hasRecoverableArtifact` 当作恢复句柄,后按上方 prompt-cache contract 一并移除(staging
-path + 随机 id,两条都踩)。恢复面只有内容寻址的 `<channel>_artifact_id`(配 `Grep(artifact_id)`
+path + 随机 id,两条都踩)。恢复面只有内容寻址的 `<channel>_artifact_id`(配 `ReadArtifact`
 就地搜索);捕获超过 `MAX_ARTIFACT_BYTES` 无法发布时就是**真的不可恢复**,由
 `<channel>_storage_error` 如实命名原因,而不是靠一条违约的句柄把它装成可恢复。后台作业则用
 稳定的 `job_id` + `BashOutput`(`*_next_offset` 是续读游标;运行中的作业默认最多等 30 秒直到退出,未读输出按渲染成本已填满一页时立即返回(`returned_on: backlog`);`until` 可改为任一未读字节 `output`、有输出后停顿 `quiet`(`quiet_ms`)或出现字面子串 `pattern`(`pattern_match` 给出通道与偏移,快照与已退出作业同样报告;在时限内搜不完时给出 `pattern_searched_to` 供续搜;命中 pattern 不计入轮询守卫),`wait_ms=0` 为快照;同一作业背靠背的等待调用连续只拿到零星进度字节时,轮询守卫 `poll_guard` 让后续等待忽略进度输出,等待上限取 `wait_ms` 与守卫下限(30 秒起逐次倍增,下限封顶 300 秒)中的较大者,作业结束或命中 pattern 仍立即返回,非 pattern 等待遇到整页输出也立即返回;守卫生效时小于 256 字节的页(很小的 `max_bytes`)不算整页,翻积压请用 `wait_ms=0`)。MCP stdio、AgentCore MCP
@@ -813,7 +959,7 @@ connector、process plugin 与公开 Host stream ABI 都复用同一 CAS/receipt
 - **DEPS(注入的依赖句柄)**:`abort` `read_state` `edit_hl_cache` `jobs` `agent_jobs` `tasks`
   `api_client`(仅 Anthropic `web_search` 专用) `provider_factory` `tool_defs` `dyn_registry`
   `agents` `skills_set` `cron_registry` `sandbox`
-  `mcp_sessions` `output_ledger`(§3.2.1) `file_change_journal`(§3.2.2) …
+  `mcp_sessions` `mcp_unavailable` `output_ledger`(§3.2.1) `file_change_journal`(§3.2.2) …
 - **SESSION/身份**:`session: SessionId` `session_id` `project_dir` `cwd_abs` `home_dir`
   `parent_model` `artifact_root` …
 - **接口回调/观察(类型安全,见 §4.3)**:`ui_requester` `host_services` `tool_observer`
@@ -940,7 +1086,7 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
 提供,不进 checkpoint。设计见 `SWARM_DESIGN.md` §7b,C ABI 封装见 `AGENTCORE_BINARY_ABI.md`
 "Teams"。
 
-`RuntimeConfig.enable_cron`(issue #445)把 cron 工具(`CronCreate`/`CronDelete`/`CronList`)
+`RuntimeConfig.enable_cron`(issue #445)把 cron 工具(`CronCreate`/`CronDelete`/`CronList`/`ScheduleWakeup`)
 放进目录;选了它们的 Session 自带 `CronRegistry`(不落盘)。到期 prompt 由 Host 在空闲时经
 `AgentSession.takeDueCronPrompts` 取走;`SessionHost` 的 driver 把每条变成一个
 `cron_fired` Run,只取队列 `max_queued` 容得下的条数,其余仍到期留待下次;Host 经
@@ -987,8 +1133,8 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   两者分开是因为网关在上游沉默期间照样每 15s 发 ping:2026-09-23 一条零产出的流靠 ping 活了
   55 分钟,监视线程从未开火。(旧法先是按语义事件续命——126s 的合法工具调用在字节每秒都到的情况
   下被判 stall;改成按字节续命后又把 ping 当活着。)正文 stall 经 `client.reportBodyStall` 写
-  last_error,TUI 打"正文空闲超时: N ms 内无任何字节(上限 M ms)"(连接死了)或"N ms 内无模型输出,
-  但网关 keepalive 仍在到达(最近字节 K ms 前)"(上游/网关卡住)而不是猜谜文案。用户 Ctrl+C/Esc
+  last_error,TUI 打"Response body timeout: no byte for N ms (limit M ms)"(连接死了)或"no model output for
+  N ms, but gateway keepalives kept arriving (last byte K ms ago"(上游/网关卡住)而不是猜谜文案。用户 Ctrl+C/Esc
   经 `provider.cancel` 关掉 socket 后,阻塞的读以 ReadFailed/干净 EOF 醒来——三个 provider client
   与 agent_loop 都先查 abort 标志,归为 Aborted(保留已流出的 partial 文本),绝不归 api_error;
   REPL 在每个 run 边界无条件复位 abort 标志。
@@ -997,13 +1143,13 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   没有)。`RequestAbortRegistry` 每个 client 一份,`touchKeepalive` 记录端点在流中途(SSE 正文、本流
   已有进展之后)用一条保活行打破了多长的沉默(≥2 s 才算样本,同一次读只算一次);攒够 3 个样本后,
   SSE 正文在传输层(含保活)沉默超过 max(4 × 最长间隔, 2 min) 且小于进展上限时,判
-  `Stall.cause = .transport_dead`,TUI 打"连接已断: N ms 内无任何字节,连 keepalive 也没有…"。判死即
+  `Stall.cause = .transport_dead`,TUI 打"Connection dead: no byte for N ms, not even a keepalive…"。判死即
   清空已学证据,端点不再发保活时退回只按进展上限判;从未在流中途发过保活的端点行为不变。非流式整包
   正文与收头阶段不受此规则影响(`setIdleLimit(.., .whole)`)。
   **流中途错误的名字约定**(`api/stream.zig midStreamReadError`,三个 provider client 共用):
   `RequestFailed` 只表示连接在流中途断了;服务端在流里声明的失败一律 `ApiError`(Anthropic 错误帧、
   OpenAI chat 兼容端与 Gemini 的顶层 `error` 对象、Responses 的 `response.failed` / `error` 事件,
-  经 `client.reportServerError` 写"API 错误帧"现场);`StreamStalled` / `StreamIncomplete` /
+  经 `client.reportServerError` 写"API error frame"现场);`StreamStalled` / `StreamIncomplete` /
   `ContextWindowExceeded` / `Aborted` 各有专名;本地或解析类失败(`StreamTooLong`、`OutOfMemory`…)
   保留原名。
   **每个模型请求自带一次同轮重发**(#461):`agent_loop.STREAM_RETRIES_PER_REQUEST`(1)——失败是
@@ -1064,8 +1210,13 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   (`end_turn` / `final`,退出码 0)。完整的 tool_use 照常执行,不算耗尽;续写中途正常收尾
   的仍是一个 `final` 回答。
 - **permission 门不可挂起**:权限确认是 `executeSlots` 前的同步门,异步挂起暂不覆盖(out of scope)。
-- **文件修改契约只覆盖类型化文件工具**(Write/Edit/NotebookEdit/ApplyPatch,§3.2.2)。`Bash` 或
-  任意终端命令改动文件系统**不会**产生 `file_changes`——要覆盖它需要文件系统级观测,不在本契约内。
+- **Bash 的文件修改是工作区观测,不是命令自报**(§3.2.2)。被忽略的文件、symlink、工作区根之外
+  的路径看不见;同一执行窗口里其他写者的修改会算进这次调用(包括此前转入后台、仍在运行的作业);
+  只读分类器放行的命令不观测;同长度改写依赖文件系统时间戳粒度,若该文件恰在观测前同一时钟刻内
+  刚被写过,可能漏报。命令里若有刷新 index 的 git 操作(`git status`/`diff`/`add`),干净文件
+  的"执行前"不再可信,这次调用的修改只报不带 diff。观测本身没能覆盖调用时报 `lost`,不会静默。
+  每次非只读 Bash 约多 75 ms(2 千文件的仓库,ReleaseSafe 实测)。MCP 工具、插件等其他来源的
+  文件修改仍不产生 `file_changes`。
 - **输出段兜底定性排在 `diag_run_end` 之后**(§3.2.1)。所有显式定性路径都在 run 收口前关闭段;
   兜底(`defer` 把仍打开的段记为 `partial`)只在遗漏时生效,顺序因此靠后。
 - **`--stream-json` 已投影输出段定性**(`output_segment_begin/end` 行),但**未投影 file_changes**

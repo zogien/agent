@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const agent_loop = cc.agent_loop;
 
@@ -42,7 +42,7 @@ const ANTHROPIC_THINKING_TEXT_THEN_EOF = ANTHROPIC_THINKING_THEN_EOF ++
 const ANTHROPIC_TEXT_THEN_ERROR = ANTHROPIC_START ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
     "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"looks finished\"}}\n\n" ++
-    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}\n\n";
 
 const ANTHROPIC_COMPLETE = ANTHROPIC_START ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
@@ -157,9 +157,20 @@ const Outcome = struct {
         a.free(self.answer);
     }
 
-    fn expectIdenticalRequests(self: *const Outcome) !void {
-        try std.testing.expect(self.bodies.items.len >= 2);
-        for (self.bodies.items[1..]) |body| try std.testing.expectEqualStrings(self.bodies.items[0], body);
+    fn expectReissuedRequests(self: *const Outcome) !void {
+        const nudge = agent_loop.RESTART_AFTER_STREAM_CUT;
+        const bodies = self.bodies.items;
+        try std.testing.expect(bodies.len >= 2);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, bodies[0], nudge));
+        for (bodies[1..], bodies[0 .. bodies.len - 1]) |body, previous| {
+            const nudges = std.mem.count(u8, body, nudge);
+            try std.testing.expect(nudges <= 1);
+            if (nudges == std.mem.count(u8, previous, nudge)) {
+                try std.testing.expectEqualStrings(previous, body);
+            } else {
+                try std.testing.expect(body.len > previous.len);
+            }
+        }
     }
 };
 
@@ -259,7 +270,7 @@ test "issue #452: thinking then a clean end of body is re-issued, and the host i
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), out.requests);
     // The same request went out again, byte for byte.
-    try out.expectIdenticalRequests();
+    try out.expectReissuedRequests();
     try std.testing.expectEqualStrings(
         "begin 0\n" ++
             "thinking 17\n" ++
@@ -285,7 +296,7 @@ test "issue #452: thinking and text from a dropped attempt are both withdrawn" {
     defer out.deinit(a);
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), out.requests);
-    try out.expectIdenticalRequests();
+    try out.expectReissuedRequests();
     try std.testing.expectEqualStrings(
         "begin 0\n" ++
             "thinking 17\n" ++
@@ -307,7 +318,7 @@ test "issue #452: with no retractable budget the reproduction is re-issued once,
     defer out.deinit(a);
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), out.requests);
-    try out.expectIdenticalRequests();
+    try out.expectReissuedRequests();
     try std.testing.expectEqualStrings(
         "begin 0\n" ++
             "thinking 17\n" ++
@@ -331,7 +342,7 @@ test "issue #452: visible text cut before its stop report is re-issued on every 
             defer out.deinit(a);
             try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
             try std.testing.expectEqual(@as(usize, 2), out.requests);
-            try out.expectIdenticalRequests();
+            try out.expectReissuedRequests();
             try std.testing.expectEqualStrings(
                 "begin 0\n" ++
                     "text 14\n" ++
@@ -351,7 +362,7 @@ test "issue #452: visible text cut before its stop report is re-issued on every 
             defer out.deinit(a);
             try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
             try std.testing.expectEqual(@as(usize, 2), out.requests);
-            try out.expectIdenticalRequests();
+            try out.expectReissuedRequests();
             try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 1/2 after 0\n"));
             try std.testing.expectEqualStrings("complete answer", out.answer);
         }
@@ -403,7 +414,7 @@ test "issue #452: the budget bounds the re-issues; the last failure ends the Run
     try std.testing.expectEqual(agent_loop.StopReason.api_error, out.result.stop_reason);
     // The first attempt, the request's own re-issue, and the budget's two.
     try std.testing.expectEqual(@as(usize, 4), out.requests);
-    try out.expectIdenticalRequests();
+    try out.expectReissuedRequests();
     try std.testing.expectEqual(@as(usize, 3), out.events.count("thinking_discarded "));
     try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 1/4 after 0\n"));
     try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 2/4 after 0\n"));
@@ -430,7 +441,8 @@ test "issue #452: an attempt that showed nothing is still re-issued silently, an
         defer out.deinit(a);
         try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
         try std.testing.expectEqual(@as(usize, 3), out.requests);
-        try out.expectIdenticalRequests();
+        try out.expectReissuedRequests();
+        try std.testing.expectEqualStrings(out.bodies.items[0], out.bodies.items[2]);
         try std.testing.expectEqual(@as(usize, 0), out.events.count("retry "));
         try std.testing.expectEqual(@as(usize, 0), out.events.count("thinking_discarded "));
         try std.testing.expectEqualStrings("complete answer", out.answer);
@@ -456,7 +468,7 @@ test "issue #452: a silent and a visible failure share the request's own re-issu
         defer out.deinit(a);
         try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
         try std.testing.expectEqual(@as(usize, 3), out.requests);
-        try out.expectIdenticalRequests();
+        try out.expectReissuedRequests();
         try std.testing.expectEqual(@as(usize, 1), out.events.count("retry "));
         try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 2/3 after 0\n"));
         try std.testing.expectEqual(@as(usize, 1), out.events.count("thinking_discarded "));
@@ -464,19 +476,17 @@ test "issue #452: a silent and a visible failure share the request's own re-issu
     }
 }
 
-/// One Glob call `toolu_1` over `root`, closed; `stop` ends the stream with
-/// `tool_use`, otherwise the body ends without a stop report.
-fn globCallSse(a: std.mem.Allocator, root: []const u8, stop: bool) ![]u8 {
+fn readCallSse(a: std.mem.Allocator, path: []const u8, stop: bool) ![]u8 {
     var input: std.Io.Writer.Allocating = .init(a);
     defer input.deinit();
-    try input.writer.print("{{\"pattern\":\"*.md\",\"path\":", .{});
-    try std.json.Stringify.encodeJsonString(root, .{}, &input.writer);
+    try input.writer.writeAll("{\"file_path\":");
+    try std.json.Stringify.encodeJsonString(path, .{}, &input.writer);
     try input.writer.writeAll("}");
     var encoded: std.Io.Writer.Allocating = .init(a);
     defer encoded.deinit();
     try std.json.Stringify.encodeJsonString(input.written(), .{}, &encoded.writer);
     return std.fmt.allocPrint(a, "{s}" ++
-        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Glob\",\"input\":{{}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{{}}}}}}\n\n" ++
         "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
         "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
         "{s}", .{
@@ -495,14 +505,15 @@ test "issue #452: a re-issued attempt that repeats a withdrawn tool call's id ru
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "marker-452.md", .data = "x" });
-
-    // The withdrawn attempt's Glob is prefetched while it streams; the
-    // re-issued attempt names the same call id, as a gateway with sequential
-    // ids does.
-    const cut = try globCallSse(a, root, false);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first.txt", .data = "withdrawn content" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "second.txt", .data = "retried content" });
+    const first_path = try std.fmt.allocPrint(a, "{s}/first.txt", .{root});
+    defer a.free(first_path);
+    const second_path = try std.fmt.allocPrint(a, "{s}/second.txt", .{root});
+    defer a.free(second_path);
+    const cut = try readCallSse(a, first_path, false);
     defer a.free(cut);
-    const again = try globCallSse(a, root, true);
+    const again = try readCallSse(a, second_path, true);
     defer a.free(again);
     var srv = try harness.MockServer.startCassette(&.{ cut, again, ANTHROPIC_COMPLETE }, 0);
     defer srv.stop();
@@ -515,7 +526,7 @@ test "issue #452: a re-issued attempt that repeats a withdrawn tool call's id ru
     defer client.deinit();
     var conv = cc.conversation.Conversation.init(a);
     defer conv.deinit();
-    try conv.appendText(.user, "list the markdown files");
+    try conv.appendText(.user, "read the requested file");
     var perm = cc.permission.createContext(.bypass_permissions, a);
     perm.no_interactive_prompt = true;
     const defs = try cc.tools.toToolDefinitions(a);
@@ -541,5 +552,6 @@ test "issue #452: a re-issued attempt that repeats a withdrawn tool call's id ru
     // The call's real result reached the model.
     const third = (srv.requestAt(2) orelse return error.MissingRequest).body();
     try std.testing.expect(std.mem.indexOf(u8, third, "\"tool_use_id\":\"toolu_1\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, third, "marker-452.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, third, "retried content") != null);
+    try std.testing.expect(std.mem.indexOf(u8, third, "withdrawn content") == null);
 }

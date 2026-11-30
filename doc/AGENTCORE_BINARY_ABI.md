@@ -313,8 +313,7 @@ explicit `-Dtarget=<triple>` so an artifact cannot silently inherit the build
 host. Files outside the manifest are local staging residue, not compatibility
 surface: consumers ignore them and the archive command never includes them.
 
-`bin/rg[.exe]` is the ripgrep runtime asset backing the built-in `Glob`/`Grep`
-tools. Bundle assembly stages it from the repository's manifest-pinned vendored
+`bin/rg[.exe]` is the bundled command-line search executable. Bundle assembly stages it from the repository's manifest-pinned vendored
 set (`vendor/ripgrep/manifest.json`, upstream official release binaries,
 SHA-256 verified at staging), records it in the manifest `files` whitelist, and
 declares it under `runtime_assets` (name, upstream version and revision, path,
@@ -458,7 +457,7 @@ defer catalog.deinit();
 
 const arguments_json = try sdk.encodeSkillArguments(
     allocator,
-    &.{ "src/main.zig", "deep" },
+    &.{ "apps/cli/src/main.zig", "deep" },
 );
 defer allocator.free(arguments_json);
 ```
@@ -474,7 +473,7 @@ JSON-bearing strings are not recursively interpreted by the SDK.
 validates the answer count for `ask_question`.
 
 The public `CoreEvent` schema is not the internal frontend/daemon union.
-`src/agentcore/protocol_v1.zig` exhaustively maps internal events to the
+`packages/agentcore/protocol_v1.zig` exhaustively maps internal events to the
 v1 DTO before serialization. Presentation hints (`set_current_tool`,
 `clear_current_tool`), implementation diagnostics (`diag_*`), and
 App/daemon coordination events (`config_changed`, `session_lifecycle`,
@@ -496,7 +495,7 @@ The v1 observation set is:
 | Tool execution observation | `tool_start` | Tool invocation identity, name, and input |
 | Tool execution observation | `tool_progress` | Incremental progress text for one tool call |
 | Tool execution observation | `tool_result` | Completed tool result, error flag, elapsed time, and optional successful file observations |
-| Workspace modification evidence | `file_changes` | Per-file outcomes, locators, byte counts, and bounded unified diffs from one typed file-tool call |
+| Workspace modification evidence | `file_changes` | Per-file outcomes, locators, byte counts, and bounded unified diffs from one typed file-tool call or one observed `Bash` call |
 | Run state and coarse progress | `run_state` | Root Run phase snapshot, per-Run transition sequence, turn/tool-call sample, and owned in-flight tool identities |
 | Run state and coarse progress | `progress` | Current 1-based turn and cumulative tool-call progress sample; not a lifecycle boundary |
 | Context management and accounting | `usage` | Token-usage delta |
@@ -561,23 +560,42 @@ No other path emits it (see "Stream retry budget").
 `stream_done` means only that one Provider stream ended; it neither closes nor
 classifies an output segment. Hosts must not reconstruct final-output semantics
 from Tool boundaries or Provider stop edges. Usage events are exact deltas and
-must use checked arithmetic. Providers report a response's usage as running
-totals — Anthropic's cumulative `message_delta` after a `message_start` that
-already counted part of it, OpenAI-compatible usage objects repeated on several
-chunks, repeated Gemini `usageMetadata` — and AgentCore emits only what each
-report adds, so a Run's `usage` events sum to the provider's per-response
-totals, not to the sum of its reports.
+must use checked arithmetic. Providers report a response's usage as provisional
+running snapshots — Anthropic's `message_start` followed by cumulative
+`message_delta` (whose counters may decrease once cached tokens are split out),
+OpenAI-compatible usage objects repeated on several chunks, repeated Gemini
+`usageMetadata`, and Bedrock Converse `metadata` — and AgentCore reconciles
+them into a single `usage` event when the response finishes, so a Run's `usage`
+events sum to the provider's authoritative per-response totals, not to the sum
+or per-counter maximum of provisional snapshots.
 
-`file_changes` is emitted once for each typed file-tool call after the turn's
-Tools have completed and before the corresponding `tool_result`. Its `id` is
-the Tool-use identity used to correlate the two events. Each record carries a
-typed destination locator, an optional source locator for moves, `kind`,
-`status`, Tool identity, agent depth, before/after byte counts, and an optional
-bounded unified diff. `rejected`, `failed`, and `no_change` records are evidence
-of an attempted outcome, not claims that disk contents changed. `overflow` or
-`lost` makes incomplete batch evidence explicit. This contract covers typed
-file Tools only; filesystem mutations performed through `Bash` are not
-observed by it.
+`file_changes` is emitted once for each typed file-tool call that changed or
+attempted files, and once for each `Bash` call whose observed workspace changed
+or whose observation was incomplete, after the turn's Tools have completed and
+before the corresponding `tool_result`. Its `id` is the Tool-use identity used
+to correlate the two events. Each record carries a typed destination locator,
+an optional source locator for moves, `kind`, `status`, Tool identity, agent
+depth, before/after byte counts, and an optional bounded unified diff.
+`rejected`, `failed`, and `no_change` records are evidence of an attempted
+outcome, not claims that disk contents changed. `overflow` or `lost` makes
+incomplete batch evidence explicit; an event may carry `lost` with no record
+at all.
+
+Typed file Tools report their own changes. `Bash` records come from observing
+the workspace before and after a command the read-only classifier does not
+accept: regular, non-ignored files below `workspace_root`, with `.git` and
+other VCS metadata excluded. They describe what changed in the workspace while
+the command ran, so another writer active in the same window can appear in
+them. A modification is reported without a diff (`diff_complete` false) when
+its previous content is unknown — always the case in a Session whose shell is
+sandboxed, where the observation does not run git. In such a Session the
+observation also lists and opens files through the sandbox, so a path the
+sandbox hides from the command (`denyRead`) is never reported, with or without
+its contents, as the new path or the old path of a change, even once the
+command has deleted or moved the file. A call the observation could not cover
+— a workspace too large to list, a listing that could not read every
+directory, a changed file the sandbox would not open, a command that moved to the background or was started with
+`run_in_background` — carries `lost`.
 
 Core file-change evidence may retain arbitrary file bytes, but AgentCore's JSON
 boundary publishes `unified_diff` only as valid UTF-8. A diff whose only
@@ -1119,7 +1137,7 @@ exceptions: the budget fields on `CHECKPOINT_BUDGET_REQUIRED` (see durable
 budget), and `input_accepted_count` / `input_adopted_count`, which are defined
 on every status (see "Active-Run input").
 
-Relative paths supplied to `Read`, `Write`, `Edit`, `Glob`, and `Grep` resolve
+Relative paths supplied to `Read`, `Write`, and `Edit` resolve
 against `workspace_root`; Bash also runs with that directory as its cwd.
 `workspace_root` is an execution context, not a filesystem jail: absolute
 paths remain usable unless the Host selects and configures a separate sandbox
@@ -2353,8 +2371,7 @@ lists are the only Host-imported rules.
 Every other Tool takes only the bare form. A specifier on any other name parses
 but is read as a Bash pattern over a `command` argument, which no other
 built-in has, so such a rule never matches (and on a Host Tool it would match
-an unrelated `command` argument). `Glob` and `Grep` in particular take no path
-specifier. `WebFetch(...)` without `domain:` and an opening `(` without a final
+an unrelated `command` argument). `WebFetch(...)` without `domain:` and an opening `(` without a final
 `)` do not parse.
 
 **Bash patterns** describe one command. `git status` matches exactly;
@@ -2400,8 +2417,12 @@ name the model sees.
    A Skill only narrows; it never allows.
 2. Any matching **deny** rule (`explicit_deny`).
 3. Core safety (`core_safety`): a `Write` or `Edit` of a protected path
-   (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell profiles, ...) asks, and
-   MCP arguments that fail the tool's schema deny. Such a prompt never offers
+   (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell profiles, ...) asks, a
+   `Bash` command that reads a credential store (`security
+   find-generic-password`, `find-internet-password`, `dump-keychain` or
+   `export`, a `security` subcommand the shell computes, or `secret-tool`,
+   matched after quote removal) asks, and MCP arguments that fail the tool's
+   schema deny. Such a prompt never offers
    `allow_session`.
 4. A matching Session deny grant (`session_deny`).
 5. Any matching **ask** rule (`explicit_ask`).
@@ -2442,9 +2463,7 @@ Because both directories are inside the Workspace, `Write(/outputs/**)`,
 `Edit(/outputs/**)` and `Read(/secrets/**)` are equivalent. Writing
 `Write(/Users/me/MetaBrowser/outputs/**)` is a valid rule that never matches:
 it names `<workspace_root>/Users/me/...`. Path rules govern only the named file
-Tool: `Glob` and `Grep` still list `secrets`, and Bash reads whatever its own
-rules allow, so a Host that must keep a directory unreadable also denies
-`Glob`, `Grep` and the Bash commands concerned, or keeps the directory outside
+Tool. Configure the shell separately or keep sensitive directories outside
 the Workspace.
 
 ### Permission mode updates
@@ -2677,12 +2696,19 @@ through `update_permission_mode` (see "Permission mode updates"). Which modes
 a Host offers is the Host's policy: a Session's only settings are the
 Host-imported allow/ask/deny rules, which cannot disable a mode.
 
-ABI v1 supports these built-in tools: `Read`, `Write`, `Edit`, `Glob`, `Grep`,
+ABI v1 supports these built-in tools: `Read`, `Write`, `Edit`,
 `Bash`, `BashOutput`, `KillShell`, `WebSearch`, `WebFetch`, and
 `AskUserQuestion`. The kernel-owned `ReadArtifact` recovery tool is also
 present in every Runtime generation and is automatically selected for every
 AgentCore Session; it is not a fallback that admits any other unselected
-built-in. `WebSearch` uses the Session's configured internal web
+built-in. `allowed_tools` selects which of the Runtime catalog's built-in
+and Host-registered tools a Session offers; `ReadArtifact` is offered
+automatically, and separate selections such as `mcp_selection` and the Skill
+catalog can offer further tools. No permission mode, `full_access` included,
+adds a tool: a Session whose `allowed_tools` does not name `Read` has no
+`Read`. A model call to a tool the Session does not offer never runs: its tool
+result is an `unknown_tool` error, "tool 'Read' is not offered in this
+session". `WebSearch` uses the Session's configured internal web
 service/provider; it is an ordinary function tool rather than a
 provider-specific server-tool descriptor. The Host may select `WebSearch` in
 `builtin_tools`, but does not provide or register an executor callback for it.
@@ -2703,29 +2729,7 @@ including Task, Cron, KG, MCP, worktree, and notification tools. Adding those
 requires a future explicit Host capability contract; they are not silently
 advertised with missing state.
 
-`Glob` and `Grep` execute through an external ripgrep executable (`rg`).
-Selecting either tool makes its resolution part of Runtime creation: the
-resolver probes `RG_BIN`, `PATH`, the directory containing the Host
-executable, and the documented system fallback locations. When no executable
-resolves, `runtime_create` fails with
-`METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` and a `ToolDependencyUnavailable`
-diagnostic naming the missing dependency and the accepted provisioning
-options, instead of advertising tools whose first invocation would fail with
-`RipgrepNotFound`. The bundle itself ships the matching executable as the
-`bin/rg[.exe]` runtime asset (see the bundle layout section), so a Host
-normally deploys that file next to its own executable — a location the probe
-resolves without additional configuration. Hosts that deliberately drop the
-asset must also omit `Glob`/`Grep` from `builtin_tools`.
-
-Model input never reaches ripgrep as an option (#460). `Grep` passes its
-`pattern` only as the value of `--regexp=` and its search path only after
-`--`. It joins every other value the model supplies to its flag in a single
-argument: `--glob=`, `--type=`, and `--before-context=`, `--after-context=`
-and `--context=` for `-B`/`-A`/`-C`. `Glob` passes its pattern as `--glob=`
-and its path after `--`. A pattern that begins with `-`, such as
-`--pre=<program>`, is searched as literal text and runs no program. That is
-why both tools can stay read-only: `accept_edits` runs them without a prompt,
-and `ShellPolicy.disabled` keeps them available.
+Runtime configuration rejects the removed `Glob` and `Grep` tools. The CLI provides `CodeMap` and `FindSymbol` with its language-server integration. The minimal profile uses `Read`. Hosts that need workspace search can select `Bash` and enable shell access.
 
 ### Resource limits
 

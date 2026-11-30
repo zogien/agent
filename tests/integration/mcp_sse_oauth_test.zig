@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const core = @import("metacodes-core");
-const fixture = @import("../_harness/mcp_http_fixture.zig");
+const fixture = @import("../mcp_http_fixture.zig");
 
 test "MCP SSE: the endpoint event names where to POST; answers arrive on the stream" {
     var mock = try fixture.Server.start(fixture.auth_script);

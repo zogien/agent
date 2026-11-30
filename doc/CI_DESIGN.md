@@ -31,8 +31,12 @@ meaning its decision job failed, runs the step.
 | Switch | Decided by | Effect |
 |---|---|---|
 | `FAST_PATH` | `Release fast path` job (`scripts/release_fast_path.py`) | `true` for a generated release or reopen bump over a green base: only the checkout and the version state gate run ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §3). |
-| `SUITES` | `Change scope` job (`scripts/ci_scope.py`) | `false` for a documentation-only change: the POSIX `checks` legs run only the documentation, version-state and gate-manifest checks, the other gate legs only check out, and the Windows legs run nothing. |
-| `TTY` | `Change scope` job | `false` for a change confined to documentation and the evaluation harness: the TTY shards run nothing. The `SDK bindings` jobs read the same output as `SDK`. They are not required, but they report the same way, so they can become required without holding such PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
+| `SUITES` | `Change scope` job (`scripts/ci_scope.py`) | `false` for a documentation-only or Bench-only change: unrelated build, Lean, unit, integration, product and release steps are skipped. |
+| `BENCH_TESTS` | `Change scope` job | `true` for a Bench-only change (`scope=bench`): runs the 16 Bench/Harbor Python unit suites in parallel on all three platforms' `product` legs plus `scripts/lint.py` on Linux `checks`, without installing Lean or running unrelated suites. |
+| `BENCH_SMOKE` | `Change scope` job | `true` for Bench changes that touch Bench Python runtime, manifests, `scripts/bench_assets.zig`, `scripts/eval/bench_cli_smoke.py`, or delete Bench files: installs Zig on the POSIX `product` legs, checks `scripts/bench_assets.zig` formatting and runs `zig build test:bench-smoke`. Pure Bench viewer static/test/doc edits leave it `false` and skip Zig compilation altogether. |
+| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` (such as `packages/agentcore/` and its SDK bindings) or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`, `apps/cli/src/app/bench_cli.zig`): the TTY shards run nothing. |
+| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only or teamwork-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
+| `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli` (such as `agentcore`-only changes): the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
 | `RELEASE_DOCS` | `Change scope` job | Runs documents-only release staging, byte/inventory verification and notices checks on the Linux checks leg when a source in `release/documents.json` changes. Only this leg installs Zig for a narrow release-document change; it builds no application or Lean kernel. |
 
@@ -56,7 +60,10 @@ inputs; moving into a code/input tree takes the wider scope.
 | Scope | Every changed path is | What runs |
 |---|---|---|
 | `docs` | `doc/**`, top-level `*.md`, release-document sources, plus protocol edits limited to documentation paths; additions, edits and deletions | Documentation links/facts, their tests, gate manifest, version state and whitespace; independently selected protocol references and release-document checks |
-| `eval` | documentation, `scripts/eval/**` or `evals/**` | All three gates in full; the TTY jobs report success without running |
+| `bench` | documentation, `scripts/eval/harbor/**`, `scripts/eval/tests/test_bench_*.py`, `scripts/eval/tests/test_harbor_*.py`, `scripts/eval/bench_cli_smoke.py`, `scripts/eval/bench_ui_smoke.py`, `scripts/bench_assets.zig` | Documentation/version/whitespace/gate-manifest checks, `scripts/lint.py`, and the 16 Bench/Harbor Python unit suites in parallel on all three platforms (`BENCH_TESTS=true`). Pure viewer static assets (`scripts/eval/harbor/viewer/static/**`), Bench tests, `bench_ui_smoke.py` and Bench READMEs skip Zig compilation (`BENCH_SMOKE=false`); Bench runtime/manifest edits, `scripts/bench_assets.zig`, `bench_cli_smoke.py` or Bench deletions also run `zig build test:bench-smoke` on POSIX (`BENCH_SMOKE=true`). Unrelated suites, Lean, release, TTY and SDK are skipped. |
+| `eval` | documentation, Bench, `scripts/eval/**` or `evals/**` | All three gates in full; the TTY jobs report success without running |
+| `tests` | one of the above or a test under `scripts/tests/test_*.py` or in the `tests` package | TTY cases run TTY. Shared TTY helpers and other shared test fixtures run units, integration, product and TTY. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. |
+| `packages` | one of the above, a file of a product package in `layers.zon`, or an AgentCore SDK binding file (`sdk/python/**`, `sdk/node/**`, `sdk/rust/**`, `sdk/metask/agentcore.h`, `sdk/zig/{protocol,root,build}.zig`), when every affected package is trusted (below) | The affected packages' `test:<package>` steps in place of `test:units` (skipping the ReleaseSafe core gate and native platform modules) plus contract snapshots. `SDK bindings` runs only when `agentcore` is affected; `test:integration`, `test:product`, CLI `release` steps and TTY run only when `cli` is affected (or a TTY test case changed). |
 | `full` | anything else | Everything |
 
 Manual runs are always `full`, and so are an empty diff and any error.
@@ -111,42 +118,20 @@ The remaining boundaries are deliberately narrow:
 ## 3. PR-only validation and merge policy
 
 Run full primary-platform CI on `pull_request`, then merge the exact reviewed
-head. Ordinary pushes to `main` do not repeat that run. The four required
-check names and their GitHub Actions source stay unchanged. `Protect main`
-must require branches to be up to date and must not require a merge queue.
-If main advances, merge main into the PR branch and repeat review and CI.
-A busy main can therefore still require several updates.
+head. A label change runs it again (the `labeled` and `unlabeled` events),
+because the test ID comparison and the version state gate judge the
+labels the PR has when they run. Ordinary pushes to `main` do not repeat that run. The four required
+check names and their GitHub Actions source stay unchanged.
 
-The [local watcher](PR_AGENT_LOOP.md) makes an ordinary merge commit for a
-stale branch, validates it through `dx`, pushes it, and waits for fresh
-review and PR CI. Conflicts go to the original worker. Before merging it
-rechecks head/base and effective branch rules, then calls the merge API with
-the reviewed head SHA. Strict server-side checks close the race where main
-moves after that recheck. No deferred auto-merge or admin bypass is used.
-
-### Policy migration
-
-After deploying the workflow and watcher, a repository rules administrator
-previews and applies the migration from a checkout containing the tooling:
+Confirm the required checks and independent review cover the same commit.
+Set `REVIEWED_SHA` to the full commit ID recorded in the review and merge:
 
 ```sh
-python3 .github/pr-policy.py
-python3 .github/pr-policy.py --apply
+gh pr merge "${PR_NUMBER:?}" --repo metask-ai/metacodes --squash --match-head-commit "${REVIEWED_SHA:?}"
 ```
 
-The preview prints existing and proposed rules. The write fetches the current
-ruleset, removes only `merge_queue`, enables strict required status checks,
-and preserves every other protection, check source and bypass actor. It
-refuses inactive or broad rulesets and verifies effective main rules after
-the write. It refuses to write if GitHub hides the bypass-actor list, rather
-than replace a ruleset whose complete contents it cannot read. Restart local
-watchers from the updated checkout before cutover. A maintain role alone
-cannot apply it. The watcher refuses direct
-merges until this policy is active.
-
-The workflows retain `merge_group` as migration compatibility, so this change
-can land under the old rules. After the queue rule is removed those events
-are not emitted. Existing queued PRs are left alone by an upgraded watcher.
+If the head advances, review and validate the new commit before merging.
+The workflows also support GitHub's `merge_group` event.
 The legacy handler diffs against `base_sha` and retains release version
 ordering checks; it is not the normal delivery path.
 
@@ -280,8 +265,8 @@ ones that land nowhere:
 
 | Adding | Goes into | Runs on | Enforced by |
 |---|---|---|---|
-| A Zig test in an existing root (`src/**`, `tests/component`, the integration inventory) | Nothing to wire | The part that compiles that root | The roots' own inventories and `scripts/test_coverage_audit.sh` |
-| A new test binary or build step | `test:units` if it needs no installed product, `test:integration` if it runs the installed CLI, `test:product` if it drives the built product end to end | Every platform's legs for that part | `test_gate_manifest.py`: `test` is exactly the three parts |
+| A Zig test in an existing root (`src/**`, `apps/cli/src/**`, a file the aggregate inventories `tests/integration_suite.zig` or `apps/cli/tests/suite.zig` import) | Nothing to wire | The part that compiles that root | The roots' own inventories and `scripts/test_coverage_audit.sh` |
+| A new test binary or build step | A test binary is created with `addRecordedTest` (its tests then appear in the test IDs); `test:units` if it needs no installed product, `test:integration` if it runs the installed CLI, `test:product` if it drives the built product end to end | Every platform's legs for that part | `test_gate_manifest.py`: `test` is exactly the three parts |
 | A module under `scripts/eval/tests/` | Nothing to wire, unless it shares state outside its own temporary directories with another module (the live checkout, a fixed path): then both declare one `EVAL_SHARD_GROUP`, and the group runs in one shard, in order | An evaluation suite shard of `test:product` | `test_run_shard.py`: the shards partition the modules, and the plugin-v1 group stays in one shard |
 | A case under `tests/tty/cases/` | Nothing to wire | A TTY shard | The TTY case `test_runner_shards` |
 | A suite under `scripts/tests/` | A command in a `test:*` part of `build.zig`, or a step with a leg flag in `ci.yml` | That part or leg | `test_gate_manifest.py`: every module runs on pull requests, or is listed with where it runs instead |

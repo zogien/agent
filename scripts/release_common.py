@@ -7,7 +7,7 @@ from typing import Tuple
 
 ZON = "build.zig.zon"
 
-VERSION_ZIG = "src/version.zig"
+VERSION_ZIG = "packages/base/src/version.zig"
 
 ZON_VERSION_RE = re.compile(r'(\.version\s*=\s*")([^"]+)(")')
 

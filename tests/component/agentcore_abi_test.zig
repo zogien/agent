@@ -104,8 +104,8 @@ const SKILL_THEN_GLOB_SSE =
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_serial_skill\",\"name\":\"Skill\",\"input\":{}}}\n\n" ++
     "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"name\\\":\\\"root-policy\\\"}\"}}\n\n" ++
     "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
-    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_serial_glob\",\"name\":\"Glob\",\"input\":{}}}\n\n" ++
-    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pattern\\\":\\\"**/*\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_serial_fetch\",\"name\":\"WebFetch\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"url\\\":\\\"https://example.invalid/\\\",\\\"prompt\\\":\\\"Summarize\\\"}\"}}\n\n" ++
     "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
@@ -5123,15 +5123,17 @@ test "L2 invalid model is a recoverable provider outcome through the public faca
 }
 
 test "L2 unnamed Provider HTTP 529 crosses AgentCore ABI without killing the Host" {
+    var attempts = try EnvOverride.set("CLAUDE_CODE_MAX_RETRIES", "2");
+    defer attempts.restore();
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try rootPath(&tmp, &root_buf);
-    var server = try harness.MockServer.startWithStatus(
+    var server = try harness.MockServer.startRepeatingStatus(
         "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"provider overloaded\"}}",
-        0,
         "HTTP/1.1 529 Site Overloaded",
+        "",
     );
     defer server.stop();
     const url = try server.urlOwned(a);
@@ -5174,7 +5176,7 @@ test "L2 unnamed Provider HTTP 529 crosses AgentCore ABI without killing the Hos
     );
     fixture.session = null;
     fixture.releaseDiagnostic();
-    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }
 
 // --- issue #408: why a Run stopped with STOP_API_ERROR -----------------------
@@ -5341,12 +5343,14 @@ test "L2 #408 rate limit: retry-after and the attempts spent reach the Host" {
 }
 
 test "L2 #408 service overload: an unnamed status keeps its meaning" {
-    var server = try harness.MockServer.startWithStatus(
+    var server = try harness.MockServer.startRepeatingStatus(
         "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"provider overloaded\"}}",
-        0,
         "HTTP/1.1 529 Site Overloaded",
+        "",
     );
     defer server.stop();
+    var attempts = try EnvOverride.set("CLAUDE_CODE_MAX_RETRIES", "2");
+    defer attempts.restore();
     try expectModelFailure(server, .{ .expected = .{
         .category = .overloaded,
         .code = "overloaded_error",
@@ -5354,7 +5358,9 @@ test "L2 #408 service overload: an unnamed status keeps its meaning" {
         .message = "provider overloaded",
         .http_status = 529,
         .retry = .retryable,
+        .attempts = 2,
     } });
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }
 
 /// Set for one test and restored; the Session reads these when it is created.
@@ -7781,7 +7787,7 @@ test "L2 bound catalog executes model Skill and preserves nested policy lineage"
     const builtins = [_]wire.BytesViewV1{
         sdk.bytesView("Read"),
         sdk.bytesView("Write"),
-        sdk.bytesView("Glob"),
+        sdk.bytesView("WebFetch"),
     };
     var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
     runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
@@ -7840,7 +7846,7 @@ test "L2 bound catalog executes model Skill and preserves nested policy lineage"
     const allowed = [_]wire.BytesViewV1{
         sdk.bytesView("Read"),
         sdk.bytesView("Write"),
-        sdk.bytesView("Glob"),
+        sdk.bytesView("WebFetch"),
     };
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
@@ -7939,7 +7945,7 @@ test "L2 bound catalog executes model Skill and preserves nested policy lineage"
         api.session().runText(
             session,
             2,
-            sdk.bytesView("Activate root-policy, then Glob in the same response."),
+            sdk.bytesView("Activate root-policy, then WebFetch in the same response."),
             &options,
             &result,
             &diagnostic,
@@ -7948,7 +7954,7 @@ test "L2 bound catalog executes model Skill and preserves nested policy lineage"
     try std.testing.expectEqual(@as(u32, 2), result.tool_calls);
     const serial_body = (server.lastRequest() orelse
         return error.NoRequestCaptured).body();
-    const serial_result = std.mem.indexOf(u8, serial_body, "tu_serial_glob") orelse
+    const serial_result = std.mem.indexOf(u8, serial_body, "tu_serial_fetch") orelse
         return error.MissingSerializedToolResult;
     try std.testing.expect(
         std.mem.indexOfPos(
@@ -15729,7 +15735,7 @@ const THINKING_THEN_ERROR_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" ++
     "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"THINKING_SENTINEL\"}}\n\n" ++
-    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}\n\n";
 
 /// What a Host sees, decoded through the public SDK: every tag in order, and
 /// one line per event a Host acts on to take back or rebuild output.
@@ -15834,11 +15840,16 @@ fn runTextWithOptions(fixture: *PublicSessionFixture, run_id: u64, prompt: []con
     return result;
 }
 
-fn expectIdenticalRequestBodies(server: *harness.MockServer) !void {
+fn expectReissuedRequestBodies(server: *harness.MockServer) !void {
+    const nudge = core.agent_loop.RESTART_AFTER_STREAM_CUT;
     const first = (server.requestAt(0) orelse return error.MissingRequest).body();
-    for (1..server.requestCount()) |index| {
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first, nudge));
+    const restarted = (server.requestAt(1) orelse return error.MissingRequest).body();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restarted, nudge));
+    try std.testing.expect(restarted.len > first.len);
+    for (2..server.requestCount()) |index| {
         const again = (server.requestAt(index) orelse return error.MissingRequest).body();
-        try std.testing.expectEqualStrings(first, again);
+        try std.testing.expectEqualStrings(restarted, again);
     }
 }
 
@@ -15860,9 +15871,9 @@ test "L2 Revision 28 stream_retry_budget re-issues the issue #452 reproduction a
     const result = try runTextWithOptions(&fixture, 1, "think it through", &options);
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expect(!probe.overflow);
-    // The same request was sent again, byte for byte.
+    // The same request was sent again, with the restart request appended.
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
-    try expectIdenticalRequestBodies(server);
+    try expectReissuedRequestBodies(server);
     // The withdrawn attempt: its (empty) text segment closes discarded, its
     // thinking is withdrawn under the same segment identity, and the re-issue
     // is announced like a connection retry: one failed stream of at most
@@ -15912,7 +15923,7 @@ test "L2 issue #461 with zeroed RunOptions the reproduction is re-issued once an
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expect(!probe.overflow);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
-    try expectIdenticalRequestBodies(server);
+    try expectReissuedRequestBodies(server);
     // Every request has one re-issue of its own: one failed stream of at
     // most two, announced before the backoff.
     try std.testing.expectEqualStrings(
@@ -15956,7 +15967,7 @@ test "L2 issue #461 with zeroed RunOptions a request cut twice ends api_error af
     try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
     try std.testing.expect(!probe.overflow);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
-    try expectIdenticalRequestBodies(server);
+    try expectReissuedRequestBodies(server);
     try std.testing.expectEqualStrings(
         "begin 0\n" ++
             "thinking 17\n" ++
@@ -16020,7 +16031,7 @@ test "L2 Revision 28 an exhausted budget ends the Run, and model_error counts ev
     try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
     // The first attempt, the request's own re-issue (#461), the budget's two.
     try std.testing.expectEqual(@as(usize, 4), server.requestCount());
-    try expectIdenticalRequestBodies(server);
+    try expectReissuedRequestBodies(server);
     try std.testing.expectEqualStrings(
         "begin 0\n" ++
             "thinking 17\n" ++
@@ -16169,7 +16180,7 @@ fn runSkillWithRetryBudget(context_line: []const u8, budget: u32) !void {
     // budget only raises the most the notice announces.
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
-    try expectIdenticalRequestBodies(server);
+    try expectReissuedRequestBodies(server);
     const log = probe.logText();
     var expected_buf: [128]u8 = undefined;
     const expected = try std.fmt.bufPrint(&expected_buf, "end 0 turn 1 group 0 discarded 0\nthinking_discarded 0 turn 1 group 0 17\nretry 1/{d} after 500\n", .{2 + budget});
@@ -16513,7 +16524,6 @@ test "L2 issue #494: duplicate argument keys are a recoverable invalid_args, and
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "decoy.txt", .data = "ISSUE494_DECOY_LINE\n" });
 
         const tool_sse = try issue494ToolTurnSse(a, &.{
-            .{ .id = "tu_grep_dup", .name = "Grep", .args = "{\"output_mode\":\"content\",\"path\":\"target.txt\",\"pattern\":\"ISSUE494\",\"-i\":true,\"-n\":true,\"glob\":\"*.txt\",\"-i\":true,\"-n\":true}" },
             .{ .id = "tu_read_dup", .name = "Read", .args = "{\"file_path\":\"target.txt\",\"file_path\":\"decoy.txt\"}" },
             .{ .id = "tu_read_compact", .name = "Read", .args = "{\"file_path\":\"target.txt\"}" },
             .{ .id = "tu_read_space", .name = "Read", .args = "{\"file_path\" : \"target.txt\"}" },
@@ -16530,7 +16540,7 @@ test "L2 issue #494: duplicate argument keys are a recoverable invalid_args, and
         const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer api.bufferRelease()(&diagnostic);
-        const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Grep"), sdk.bytesView("Read") };
+        const builtins = [_]wire.BytesViewV1{sdk.bytesView("Read")};
         var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         runtime_config.builtin_tools = &builtins;
@@ -16580,12 +16590,10 @@ test "L2 issue #494: duplicate argument keys are a recoverable invalid_args, and
         // Before #494 both duplicate-key calls came back as a non-recoverable
         // permission_denied: the permission digest refused the arguments and
         // its caller turned that into a deny, in every permission mode.
-        for ([_][]const u8{ "tu_grep_dup", "tu_read_dup" }) |id| {
-            const text = try issue494ToolResult(a, follow_up, id);
-            defer a.free(text);
-            try std.testing.expect(std.mem.indexOf(u8, text, "permission_denied") == null);
-            try expectIssue494InvalidArgs(a, text);
-        }
+        const duplicate_result = try issue494ToolResult(a, follow_up, "tu_read_dup");
+        defer a.free(duplicate_result);
+        try std.testing.expect(std.mem.indexOf(u8, duplicate_result, "permission_denied") == null);
+        try expectIssue494InvalidArgs(a, duplicate_result);
         // Neither spelling of the duplicate was read: the decoy never reached the model.
         try std.testing.expect(std.mem.indexOf(u8, follow_up, "ISSUE494_DECOY_LINE") == null);
         // `"file_path" : "target.txt"` is the same argument as the compact
@@ -16848,6 +16856,29 @@ const win_cost = struct {
     extern "kernel32" fn K32GetProcessMemoryInfo(process: HANDLE, counters: *ProcessMemoryCountersEx, cb: u32) callconv(.winapi) i32;
 };
 
+fn openIdleStreamingSession(
+    api: sdk.Api,
+    runtime: ?*wire.RuntimeHandle,
+    config: *const wire.SessionCreateConfigV1,
+    callbacks: *const wire.SessionCallbacksV1,
+    diagnostic: *wire.OwnedBytesV1,
+) !*wire.SessionHandle {
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, config, callbacks, &session, diagnostic));
+    const handle = session orelse return error.MissingSession;
+    errdefer _ = api.session().destroy()(handle, diagnostic);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().runText(handle, 1, sdk.bytesView("stream once, then idle"), &options, &result, diagnostic),
+    );
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    return handle;
+}
+
 test "L2 #503 Sessions idling after a streaming Run keep at most their provider's two Io workers, and on Windows no 16 MiB commit each" {
     const idle_sessions = 4;
     const a = std.testing.allocator;
@@ -16885,28 +16916,26 @@ test "L2 #503 Sessions idling after a streaming Run keep at most their provider'
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
     callbacks.on_event = acceptEvent;
 
-    const baseline = ProcessCost.now();
+    var baseline = ProcessCost.now();
+    if (@import("builtin").os.tag == .windows) {
+        const warmup = try openIdleStreamingSession(api, runtime, &session_config, &callbacks, &diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, api.session().destroy()(warmup, &diagnostic));
+        baseline.threads = ProcessCost.processThreadCount() orelse return error.ThreadCountUnavailable;
+    }
+    errdefer std.debug.print("#503 process cost: baseline {any}, after Session teardown {any}\n", .{ baseline, ProcessCost.now() });
     var sessions = [_]?*wire.SessionHandle{null} ** idle_sessions;
     defer for (sessions) |session| if (session) |handle| {
         _ = api.session().destroy()(handle, &diagnostic);
     };
     for (&sessions) |*session| {
-        try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &session_config, &callbacks, session, &diagnostic));
-        var options = std.mem.zeroes(wire.RunOptionsV1);
-        options.struct_size = @sizeOf(wire.RunOptionsV1);
-        options.max_turns = 1;
-        var result = std.mem.zeroes(wire.RunResultV1);
-        try std.testing.expectEqual(
-            wire.STATUS_OK,
-            api.session().runText(session.*, 1, sdk.bytesView("stream once, then idle"), &options, &result, &diagnostic),
-        );
-        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        session.* = try openIdleStreamingSession(api, runtime, &session_config, &callbacks, &diagnostic);
     }
 
     // Idle: the stream liveness monitor leaves within a tick of the last
     // request. What stays per Session is its provider's Io pool, at most the
     // two workers std's connect used.
     var idle = ProcessCost.now();
+    errdefer std.debug.print("#503 idle process cost: {any}\n", .{idle});
     var waited_ms: u64 = 0;
     if (baseline.threads) |before| {
         while (idle.threads.? > before + 2 * idle_sessions and waited_ms < 5_000) : (waited_ms += 50) {
@@ -16923,4 +16952,130 @@ test "L2 #503 Sessions idling after a streaming Run keep at most their provider'
         errdefer std.debug.print("#503 private commit per idle Session: {d} KiB\n", .{per_session / 1024});
         try std.testing.expect(per_session < std.Thread.SpawnConfig.default_stack_size);
     }
+}
+
+const BASH_WRITES_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bash_writes\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_bash\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"printf 'made by a script\\\\\\\\n' > made.txt\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+/// A Host sees what a shell command wrote through the same public
+/// `file_changes` observation the typed file tools use.
+const PublicBashFileChangesProbe = struct {
+    expected_session: ?*wire.SessionHandle = null,
+    events: u32 = 0,
+    matched: u32 = 0,
+
+    fn event(raw: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const run = sdk.validateRunContext(run_ptr) catch return wire.EVENT_FATAL;
+        if (run.session != self.expected_session) return wire.EVENT_FATAL;
+        const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+        defer parsed.deinit();
+        const known = switch (parsed.value) {
+            .known => |value| value,
+            .unknown => return wire.EVENT_CONTINUE,
+        };
+        const value = switch (known) {
+            .file_changes => |changes| changes,
+            else => return wire.EVENT_CONTINUE,
+        };
+        self.events += 1;
+        if (!std.mem.eql(u8, value.id, "tu_bash") or
+            !std.mem.eql(u8, value.name, "Bash") or
+            value.changes.len != 1 or value.overflow or value.lost)
+            return wire.EVENT_FATAL;
+        const change = value.changes[0];
+        const path = switch (change.locator) {
+            .workspace_path => |path| path,
+            else => return wire.EVENT_FATAL,
+        };
+        if (!std.mem.eql(u8, path, "made.txt") or
+            !std.mem.eql(u8, change.tool, "Bash") or
+            !std.mem.eql(u8, change.tool_use_id, "tu_bash") or
+            change.kind != .created or change.status != .applied or
+            change.before_bytes != 0 or change.after_bytes != 17 or
+            !change.diff_complete or
+            std.mem.indexOf(u8, change.unified_diff orelse return wire.EVENT_FATAL, "+made by a script") == null)
+            return wire.EVENT_FATAL;
+        self.matched += 1;
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+test "L2 a Host receives a shell command's file writes on the public file_changes observation" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell command
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bodies = [_][]const u8{ BASH_WRITES_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    const builtins = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.allowed_tools = &builtins;
+    host_config.allowed_tool_count = builtins.len;
+    var config = sessionCreateConfig(&host_config, "test-model");
+    var probe = PublicBashFileChangesProbe{};
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = PublicBashFileChangesProbe.event;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    probe.expected_session = session;
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().runText(session, 1, sdk.bytesView("write with a script"), &options, &result, &diagnostic),
+    );
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), probe.events);
+    try std.testing.expectEqual(@as(u32, 1), probe.matched);
 }

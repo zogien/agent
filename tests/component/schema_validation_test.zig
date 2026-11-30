@@ -4,7 +4,7 @@
 //! (→ invalid_args 给模型现场)。这是工具自身 MissingX 之外的统一前置层。
 
 const std = @import("std");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const tools = cc.tools;
 
@@ -21,11 +21,6 @@ test "L2 schema: Edit 缺 old_string → 拦" {
     try std.testing.expectError(error.MissingOldString, tools.validateRequired("Edit", "{\"file_path\":\"/x\",\"new_string\":\"y\"}"));
     // 齐全通过
     try tools.validateRequired("Edit", "{\"file_path\":\"/x\",\"old_string\":\"a\",\"new_string\":\"b\"}");
-}
-
-test "L2 schema: Grep 缺 pattern → 拦" {
-    try std.testing.expectError(error.MissingPattern, tools.validateRequired("Grep", "{\"path\":\".\"}"));
-    try tools.validateRequired("Grep", "{\"pattern\":\"foo\"}");
 }
 
 test "L2 schema: Task 只需 prompt(subagent_type/description 有默认不必需)" {

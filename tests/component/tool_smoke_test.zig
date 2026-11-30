@@ -1,6 +1,6 @@
 //! L2 组件测试(层2):工具执行冒烟 —— 统一走 dispatch 整链。
 //!
-//! 与既有 src/tools/*.zig 单测的区别:那些**直调 execute**,绕过了 dispatch 的
+//! 与既有 packages/coding/src/tools/*.zig 单测的区别:那些**直调 execute**,绕过了 dispatch 的
 //! validateRequired + validateTypes 前置校验链;而 agent_loop 实际走的是 dispatch。
 //! 本测试用 cc.tools.dispatch(&ctx, name, args) 跑完整链路,确保:
 //!   ① 正常入参 → 工具执行成功、输出含预期;
@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const tools = cc.tools;
 const ToolContext = cc.tool_context.ToolContext;
@@ -200,48 +200,6 @@ test "L2 smoke: Edit old_string 未找到 → 错误(不静默成功)" {
 // ============================================================================
 // Grep / Glob(依赖 ripgrep;CI 无 rg 则 skip,不误判)
 // ============================================================================
-
-test "L2 smoke: Grep 在临时文件里匹配已知串(content 模式带行号)" {
-    const a = std.testing.allocator;
-    var ctx = simpleCtx(a);
-    var dir_buf: [512]u8 = undefined;
-    const dir = smokeDir(&dir_buf);
-    defer _ = pfs.rmdir(dir.ptr); // 非空则失败无害;最后一个用例清掉它
-    var path_buf: [512]u8 = undefined;
-    const path = sub(&path_buf, dir, "grep.txt");
-    defer pfs.unlinkPath(path.ptr) catch {};
-    var args_buf: [1024]u8 = undefined;
-    const wout = try dispatchOk(&ctx, "Write", try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\",\"content\":\"alpha\\nNEEDLE_777\\nbeta\"}}", .{path}));
-    a.free(wout);
-
-    const out = dispatchOk(&ctx, "Grep", try std.fmt.bufPrint(&args_buf, "{{\"pattern\":\"NEEDLE_777\",\"path\":\"{s}\",\"output_mode\":\"content\"}}", .{path})) catch |err| {
-        if (err == error.RipgrepNotFound) return error.SkipZigTest;
-        return err;
-    };
-    defer a.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "NEEDLE_777") != null);
-}
-
-test "L2 smoke: Glob 匹配临时目录下文件" {
-    const a = std.testing.allocator;
-    var ctx = simpleCtx(a);
-    var dir_buf: [512]u8 = undefined;
-    const dir = smokeDir(&dir_buf);
-    defer _ = pfs.rmdir(dir.ptr); // 非空则失败无害;最后一个用例清掉它
-    var path_buf: [512]u8 = undefined;
-    const path = sub(&path_buf, dir, "glob-uniq.md");
-    defer pfs.unlinkPath(path.ptr) catch {};
-    var args_buf: [1024]u8 = undefined;
-    const wout = try dispatchOk(&ctx, "Write", try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\",\"content\":\"x\"}}", .{path}));
-    a.free(wout);
-
-    const out = dispatchOk(&ctx, "Glob", try std.fmt.bufPrint(&args_buf, "{{\"pattern\":\"glob-uniq.md\",\"path\":\"{s}\"}}", .{dir})) catch |err| {
-        if (err == error.RipgrepNotFound) return error.SkipZigTest;
-        return err;
-    };
-    defer a.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "glob-uniq.md") != null);
-}
 
 // ============================================================================
 // Task 工具族(本地 scratchpad,需 ctx.tasks)

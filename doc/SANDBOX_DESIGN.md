@@ -9,7 +9,7 @@ process tree inside the same platform boundary.
 host controller
   +-- metacodes worker
   |     +-- Read / Write / Edit -> confined filesystem helper -> exact fd
-  |     +-- Grep / Glob / Bash -> confined command and its children
+  |     +-- Bash -> confined command and its children
   +-- external harness -> confined harness and its children
 ```
 
@@ -49,9 +49,9 @@ network policies; a domain list is not a working allowlist on both platforms.
 
 ## Native filesystem operations
 
-`src/sandbox/filesystem.zig` routes enabled native file access through
+`packages/coding/src/sandbox/filesystem.zig` routes enabled native file access through
 `metacodes-fs-helper`. The helper is built from
-`src/sandbox_helper_root.zig` and installed in `bin/` for both the CLI and the
+`packages/guard/src/sandbox_helper_root.zig` and installed in `bin/` for both the CLI and the
 AgentCore bundle. Build it with `zig build sandbox:helper`.
 
 The helper opens the target and, for Write, creates missing parent directories
@@ -70,15 +70,15 @@ executable. There is no PATH search or project setting for this executable.
 An embedded Host must deploy the helper beside itself or supply that absolute
 override; the bundle manifest inventories the helper and its digest.
 
-Read (including images), Write, Edit and the Grep/Glob command execution use
-this boundary when sandboxing is enabled; NotebookEdit uses it too. The Read outline optimization must
+Read (including images), Write, Edit and NotebookEdit use the filesystem
+helper when sandboxing is enabled. The Read outline optimization must
 not dispatch to an unconstrained LSP instead of the confined file read.
 Filesystem helper requests cannot turn off sandboxing or select a different
 policy. The policy is assembled by the controller before launching the helper.
 
 ## External harness workers
 
-`src/sandbox/worker.zig` prepares a whole-process launch for arbitrary argv.
+`packages/guard/src/sandbox/worker.zig` prepares a whole-process launch for arbitrary argv.
 The Claude Code seat driver uses it for `--version`, `--help` and the actual
 worker invocation. Each argument is quoted independently, and the enabled
 sandbox must produce a confined launch. A missing or unusable backend stops
