@@ -1281,7 +1281,7 @@ test('a host tool aborted before its deadline can await cancellation of its own 
 });
 
 test('terminating Workers with pending host callbacks leaves the process usable', { skip, timeout: TIMEOUT }, async (t) => {
-  const provider = await withProvider(t, [['tool', 'wait', {}], ['tool', 'wait', {}], ['text', 'still alive']]);
+  const workerProvider = await withProvider(t, [['tool', 'wait', {}], ['tool', 'wait', {}]]);
   const workers = Array.from({ length: 2 }, () => new Worker(`
     const { parentPort, workerData } = require('node:worker_threads');
     const { Runtime, tool } = require(workerData.sdk);
@@ -1291,11 +1291,12 @@ test('terminating Workers with pending host callbacks leaves the process usable'
     } });
     new Runtime({ tools: [], hostTools: [wait] }).session('mock-model', workerData.options).run('go');
   `, { eval: true, workerData: { sdk: require.resolve('..'), options: {
-    baseUrl: provider.baseUrl, workspace: workspace(t), apiKey: 'test', permissionMode: 'full_access',
+    baseUrl: workerProvider.baseUrl, workspace: workspace(t), apiKey: 'test', permissionMode: 'full_access',
   } } }));
   t.after(() => Promise.all(workers.map(w => w.terminate())));
   await Promise.all(workers.map(w => once(w, 'message')));
   assert.deepEqual(await Promise.all(workers.map(w => w.terminate())), [1, 1]);
+  const provider = await withProvider(t, [['text', 'still alive']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   assert.equal((await session.run('go')).text, 'still alive');
 });
