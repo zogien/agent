@@ -14,6 +14,8 @@ must do about it under `### Migration`.
 
 ### Changed
 
+- AgentCore now carries upstream AgentCore 0.17.0 from MetaCodes 0.14.0.
+  Its notes are in the 0.17.0 section below.
 - Provider HTTP 529 (overload) now follows the same retry limit and backoff
   as HTTP 503. If the provider remains overloaded, the Run stops with an API
   error and the Host can continue using the Session.
@@ -25,7 +27,7 @@ must do about it under `### Migration`.
 - For Zig embedders using the kernel's foreground Task tool or KG experience
   packets, the model-visible Task result drops `elapsed_ms` and the packet
   drops `metrics.elapsed_ms`. The public C ABI rejects `Task`, `Agent`,
-  `TaskClaim` and `TaskGet` in `builtin_tools`, as it did in `d0c01225`.
+  `TaskClaim` and `TaskGet` in `builtin_tools`, as it did in 0.16.0-fork.3.
   A Host receiving a `tool_result` event for `Read` still gets `elapsed_ms`.
 - By default, Anthropic Messages requests send the smaller of the model's
   output limit and half its context window as `max_tokens`.
@@ -37,29 +39,48 @@ must do about it under `### Migration`.
 
 ### Removed
 
-- The public C ABI accepted `Glob` and `Grep` in `builtin_tools` at
-  `d0c01225`. Selecting either now makes `runtime.create` return
+- The public C ABI accepted `Glob` and `Grep` in `builtin_tools` in
+  0.16.0-fork.3. Selecting either now makes `runtime.create` return
   `INVALID_ARGUMENT` without a Runtime handle. `CodeMap` and `FindSymbol`
-  already returned the same error at that baseline. The Node and Python SDKs
-  both changed their default tool list from `Read`, `Glob`, `Grep` to `Read`.
+  already returned the same error in that release. The Node and Python SDKs
+  reject all four names before calling AgentCore: Node throws `Error` and
+  Python raises `ValueError`, both with `unknown built-in tools`. Both SDKs
+  changed their default tool list from `Read`, `Glob`, `Grep` to `Read`.
 
 ### Migration
 
 - Remove `Glob` and `Grep` from explicit tool lists. For filename and text
   searches through `Bash`, enable it in the Runtime, select it in the Session
-  and set the Session's shell policy to `sandboxed`. Explicitly selecting
-  `Bash` with the default `disabled` shell fails with `ShellToolDisabled`.
-  A Python Host with its Anthropic API key configured can create the Session
-  as follows.
+  and choose a shell policy. Explicitly selecting `Bash` with the default
+  `disabled` shell fails with `ShellToolDisabled`. Use `sandboxed` on macOS
+  and Linux. Windows has no sandbox backend, so `sandboxed` makes Session
+  creation return `INVALID_ARGUMENT` (`UnsupportedOs`) and only
+  `unrestricted` runs `Bash` there.
+- On Windows, `Bash` runs PowerShell 7 when it is installed, then Windows
+  PowerShell, then `cmd.exe`. Its description directs the model to `rg`. A
+  missing `rg` also exits with code 1, which rg uses for no match, so put the
+  SDK bundle's `bin` directory, which ships `rg.exe`, on the Host process
+  `PATH`. Node Hosts get it from `resolve().binDir` in `@zogien/agent-sdk`.
+  `Select-String` and `findstr` work without it.
+- In the `default` permission mode, `Bash` and Host tools need an
+  `on_ui_request` callback or an `allow` rule. Without either, the call is
+  denied without asking.
+- A Host that does not enable a shell can register its own read-only search
+  tool and add an `allow` rule for it.
+
+  A Python Host with its Anthropic API key configured can create a `Bash`
+  Session as follows.
 
   ```python
   import os
+  import sys
   import metacodes
 
   tools = ["Read", "Bash"]
+  shell = "unrestricted" if sys.platform == "win32" else "sandboxed"
   with metacodes.Runtime(tools=tools) as runtime:
       with runtime.session("my-model", api_key=os.environ["ANTHROPIC_API_KEY"],
-                           tools=tools, shell="sandboxed") as session:
+                           tools=tools, shell=shell) as session:
           print(session.describe()["model"])
   ```
 
