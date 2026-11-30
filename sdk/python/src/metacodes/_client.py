@@ -905,14 +905,18 @@ class Session:
             with self._responses_lock:
                 self._responses.pop(address, None)
 
-    def _abort_active(self) -> None:
-        run_id = self._active_run_id
-        if run_id and self._handle:
-            diagnostic = n.OwnedBytes()
-            self._lib.api.session.contents.abort(
-                self._handle, run_id, n.ABORT_USER_REQUEST, ctypes.byref(diagnostic)
+    def _abort_active(self, reason: int = n.ABORT_USER_REQUEST) -> None:
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._active_run_id or not self._handle:
+                return
+            status = self._lib.api.session.contents.abort(
+                self._handle, self._active_run_id, reason, ctypes.byref(diagnostic)
             )
+        if status in (n.STATUS_STALE_RUN, n.STATUS_TOO_LATE):
             self._lib.take_diagnostic(diagnostic)
+        else:
+            self._lib.check("session.abort", status, diagnostic)
 
     def _finish_run(self) -> None:
         """End the active Run's bookkeeping and free the Session for the next
@@ -1067,9 +1071,9 @@ class Session:
         return EventStream(self, prompt, max_turns, stream_retry_budget, run_id=run_id, time_context=time_context,
                            utc_offset_minutes=utc_offset_minutes, context_blocks=context_blocks)
 
-    def abort(self) -> None:
+    def abort(self, reason: int = n.ABORT_USER_REQUEST) -> None:
         """Ask the active Run to stop; it returns with stop_reason 'aborted'."""
-        self._abort_active()
+        self._abort_active(reason)
 
     def submit(self, text: str, *, input_id: Optional[int] = None) -> int:
         """Hand the active Run more user text; returns its acceptance sequence."""
@@ -1340,5 +1344,5 @@ class EventStream:
         if self._error is not None:
             raise self._error
 
-    def abort(self) -> None:
-        self._session.abort()
+    def abort(self, reason: int = n.ABORT_USER_REQUEST) -> None:
+        self._session.abort(reason)

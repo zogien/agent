@@ -54,8 +54,15 @@ that writes chunks to a per-call sink. Every successful call commits a
 content-addressed artifact. The model receives its full content when it fits
 the result budget. Otherwise it receives a receipt and can use `ReadArtifact`
 to read the full content in ranges. Node hosts can set `timeoutMs` on buffered
-and streaming tools. Queue time counts toward this deadline and late results
-are discarded.
+and streaming tools, and `uiTimeoutMs` on Sessions for permission and question
+prompts. Time starts at native dispatch. Expired requests skip the handler and
+late results are discarded. Running handlers receive a `TimeoutError` through
+their signal on expiry, or an `AbortError` on Run cancellation or completion.
+A tool deadline returns `HOST_FAILED` with detail `<name> timed out`. With
+`abortOnTimeout: true`, the native callback first aborts the Run with
+`ABORT_TIMEOUT`. A UI deadline or Run cancellation returns `UI_CANCELLED`.
+Node and Python Session and stream `abort(reason)` accept `ABORT_TIMEOUT`
+or the default `ABORT_USER_REQUEST`. Both end the Run with `aborted`.
 See the [streaming callback contract](AGENTCORE_BINARY_ABI.md#host-byte-zero-tool-result-streaming).
 
 ## Node Session controls

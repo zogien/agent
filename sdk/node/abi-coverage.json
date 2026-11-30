@@ -101,9 +101,7 @@
   "RUN_INPUT_PART_TEXT": "Session.run",
   "RUN_INPUT_SKILL": "Session.runSkill",
   "RUN_INPUT_TEXT": "Session.run",
-  "ABORT_TIMEOUT": {
-    "deferred": "The kernel reports the same aborted stop reason as a user interrupt."
-  },
+  "ABORT_TIMEOUT": "Session.abort",
   "ABORT_USER_REQUEST": "Session.abort",
   "CHECKPOINT_IO_FAILED": "Session.exportCheckpoint",
   "CHECKPOINT_IO_FATAL": {

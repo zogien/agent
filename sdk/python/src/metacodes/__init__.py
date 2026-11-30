@@ -32,6 +32,8 @@ from ._client import (
 )
 from ._native import (
     ABI_REVISION,
+    ABORT_TIMEOUT,
+    ABORT_USER_REQUEST,
     BUILTIN_TOOLS,
     HOST_FAILED,
     HOST_REJECTED,
@@ -44,6 +46,8 @@ __version__ = "0.16.0+fork.2"
 
 __all__ = [
     "ABI_REVISION",
+    "ABORT_TIMEOUT",
+    "ABORT_USER_REQUEST",
     "AgentCoreError",
     "BUILTIN_TOOLS",
     "DEFAULT_TOOLS",

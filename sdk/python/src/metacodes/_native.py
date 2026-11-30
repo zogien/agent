@@ -55,6 +55,8 @@ STATUS_NAMES = {
     33: "MESSAGE_POSITION_COMPACTED",
 }
 STATUS_OK = 0
+STATUS_STALE_RUN = 4
+STATUS_TOO_LATE = 5
 
 PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3}
 PROTOCOL_DEFAULT = 0
@@ -67,7 +69,8 @@ PERMISSION_MODES = {
     "full_access": 5,
 }
 SHELL_POLICIES = {"disabled": 1, "sandboxed": 2, "unrestricted": 3}
-ABORT_USER_REQUEST = 1
+ABORT_USER_REQUEST: Final = 1
+ABORT_TIMEOUT: Final = 2
 STOP_REASONS = {
     1: "end_turn",
     2: "max_turns",

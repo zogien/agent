@@ -150,7 +150,15 @@ callback. `RunResult.text` is the final answer rebuilt from the
 `output_segment_*` events (commentary and discarded output are excluded); the
 event vocabulary is listed in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
-`session.abort()` stops the active run. `session.submit(text, input_id=42)` adds
+`session.abort(reason)` and `stream.abort(reason)` default to
+`metacodes.ABORT_USER_REQUEST`. A synchronous host tool that detects its own
+deadline can call `session.abort(metacodes.ABORT_TIMEOUT)` and raise
+`metacodes.ToolError("lookup timed out", metacodes.HOST_FAILED)`. The Run
+records the tool result and ends with `stop_reason == "aborted"`. The Session
+can accept another Run. An unknown reason raises `metacodes.AgentCoreError`
+with status `INVALID_ARGUMENT`.
+
+`session.submit(text, input_id=42)` adds
 user input and returns its acceptance sequence. The `input_adopted` event
 carries `input_id=42`. IDs are nonzero unsigned 64-bit integers and must be
 unique within the run. Omit `input_id` to assign 1 for the first input or

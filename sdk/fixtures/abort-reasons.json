@@ -1,0 +1,6 @@
+{
+  "ABORT_USER_REQUEST": 1,
+  "ABORT_TIMEOUT": 2,
+  "unknown": 99,
+  "diagnostic": "unknown abort reason"
+}

@@ -663,9 +663,9 @@ function toolFailureCases() {
 test('tool deadlines include time queued behind synchronous JavaScript', { skip }, async t => {
   for (const [timeoutMs, stream] of [[undefined, false], [20, false], [60, false], [40, true]]) {
     let blocked = false;
-    let aborted;
-    const spec = { name: 'ticket', timeoutMs, handler: (_args, { signal }) => {
-      aborted = signal.aborted;
+    let calls = 0;
+    const spec = { name: 'ticket', timeoutMs, handler: () => {
+      calls++;
       return 'handler value';
     } };
     const ticket = stream ? metacodes.streamTool({ ...spec, mediaType: 'text_utf8' }) : metacodes.tool(spec);
@@ -679,7 +679,7 @@ test('tool deadlines include time queued behind synchronous JavaScript', { skip 
     } });
     assert.equal(blocked, true);
     assert.equal(result.stopReason, 'end_turn');
-    assert.equal(aborted, timeoutMs !== undefined);
+    assert.equal(calls, timeoutMs === undefined ? 1 : 0);
     const raw = lastToolResult(provider.requests[1]);
     if (timeoutMs === undefined) assert.equal(raw, 'handler value');
     else {
@@ -691,11 +691,13 @@ test('tool deadlines include time queued behind synchronous JavaScript', { skip 
 
 test('a running stream handler observes deadline cancellation and loses its sink', { skip, timeout: 10000 }, async t => {
   let signalObserved;
+  let reason;
   const observed = new Promise(resolve => { signalObserved = resolve; });
   const slow = metacodes.streamTool({ name: 'slow', mediaType: 'text_utf8', timeoutMs: 1000,
     async handler(_, { signal }, sink) {
       await sink.write('partial');
       if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      reason = signal.reason;
       signalObserved(sink.write('late').then(() => 'wrote', e => e.message));
     },
   });
@@ -704,6 +706,109 @@ test('a running stream handler observes deadline cancellation and loses its sink
   assert.equal((await session.run('go')).stopReason, 'end_turn');
   assert.equal(JSON.parse(lastToolResult(provider.requests[1])).error.detail, 'slow timed out');
   assert.match(await observed, /aborted/);
+  assert.ok(reason instanceof DOMException);
+  assert.equal(reason.name, 'TimeoutError');
+});
+
+test('abortOnTimeout requires a tool deadline', () => {
+  const spec = { name: 'commit', abortOnTimeout: true, handler() {} };
+  assert.throws(() => metacodes.tool(spec), TypeError);
+  assert.throws(() => metacodes.streamTool({ ...spec, mediaType: 'text_utf8' }), TypeError);
+});
+
+test('session.abort preserves a native timeout queued behind the running handler', { skip, timeout: 20000 }, async t => {
+  const sawTimeout = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const worker = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { startMockProvider, lastToolResult } = require(workerData.mock);
+    (async () => {
+      const provider = await startMockProvider([
+        ['tool', 'slow', {}], ['tool', 'park', {}, () => {
+          const { error } = JSON.parse(lastToolResult(provider.requests[1]));
+          Atomics.store(workerData.sawTimeout, 0, error.detail === 'slow timed out' ? 1 : -1);
+          Atomics.notify(workerData.sawTimeout, 0);
+        }],
+      ]);
+      parentPort.postMessage(provider.baseUrl);
+    })();
+  `, { eval: true, workerData: { mock: require.resolve('./mock_provider'), sawTimeout } });
+  t.after(() => worker.terminate());
+  const [baseUrl] = await once(worker, 'message');
+  let signal, observed, cancellation;
+  const slow = metacodes.tool({ name: 'slow', timeoutMs: 500, handler(_, context) {
+    signal = context.signal;
+    Atomics.wait(sawTimeout, 0, 0, 10000);
+    observed = Atomics.load(sawTimeout, 0);
+    cancellation = session.abort();
+    return 'late';
+  } });
+  const park = metacodes.tool({ name: 'park', handler: () => new Promise(() => {}) });
+  const { session } = open(t, { tools: [], hostTools: [slow, park] }, { baseUrl }, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('call slow')).stopReason, 'aborted');
+  assert.equal(observed, 1);
+  assert.deepEqual(await cancellation, { status: 'cancelled' });
+  assert.ok(signal.reason instanceof DOMException);
+  assert.equal(signal.reason.name, 'TimeoutError');
+});
+
+test('a handler returning after native expiry observes the deadline reason', { skip }, async t => {
+  let signal;
+  const tool = metacodes.tool({ name: 'commit', timeoutMs: 100, abortOnTimeout: true, handler(_, ctx) {
+    signal = ctx.signal;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    return 'late';
+  } });
+  const provider = await withProvider(t, [['tool', 'commit', {}], ['echo']]);
+  const { session } = open(t, { tools: [], hostTools: [tool] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('write')).stopReason, 'aborted');
+  assert.equal(provider.requests.length, 1);
+  assert.equal(signal.reason.name, 'TimeoutError');
+  assert.equal((await session.run('resume')).stopReason, 'end_turn');
+  assert.equal(JSON.parse(lastToolResult(provider.requests[1])).error.detail, 'commit timed out');
+});
+
+test('a tool timeout stops its Run and cancels parallel host work', { skip, timeout: 15000 }, async t => {
+  for (const streaming of [false, true]) {
+    const signals = {};
+    const pending = name => (_, { signal }) => {
+      signals[name] = signal;
+      return new Promise(() => {});
+    };
+    const spec = { name: 'commit', timeoutMs: 500, abortOnTimeout: true, handler: pending('commit') };
+    const commit = streaming ? metacodes.streamTool({ ...spec, mediaType: 'text_utf8' }) : metacodes.tool(spec);
+    const sibling = metacodes.tool({ name: 'sibling', handler: pending('sibling') });
+    const provider = await withProvider(t, [['tools', [['commit', {}], ['sibling', {}]]], ['text', 'resumed']]);
+    const { session } = open(t, { tools: [], hostTools: [commit, sibling] }, provider, workspace(t), { permissionMode: 'full_access' });
+    assert.equal((await session.run('write')).stopReason, 'aborted');
+    assert.equal(provider.requests.length, 1);
+    assert.equal(signals.commit.reason.name, 'TimeoutError');
+    assert.equal(signals.sibling.reason.name, 'AbortError');
+    assert.equal((await session.run('continue')).text, 'resumed');
+    assert.equal(JSON.parse(lastToolResult(provider.requests[1])).error.detail, 'commit timed out');
+  }
+});
+
+test('abort sends the requested reason to AgentCore from a host tool', { skip }, async t => {
+  const reasons = require('../../fixtures/abort-reasons.json');
+  assert.equal(metacodes.ABORT_TIMEOUT, reasons.ABORT_TIMEOUT);
+  assert.equal(metacodes.ABORT_USER_REQUEST, reasons.ABORT_USER_REQUEST);
+  let refused;
+  const checked = metacodes.tool({ name: 'checked', async handler({ invalid }) {
+    if (invalid) refused = await stream.abort(reasons.unknown);
+    else await session.abort(metacodes.ABORT_TIMEOUT);
+    return 'checked';
+  } });
+  const provider = await withProvider(t, [['tool', 'checked', {}], ['tool', 'checked', { invalid: true }], ['echo']]);
+  const { session } = open(t, { tools: [], hostTools: [checked] }, provider, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('stop')).stopReason, 'aborted');
+  assert.equal(provider.requests.length, 1);
+  const stream = session.stream('continue');
+  const result = await stream.result;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(result.text, 'saw: checked');
+  assert.equal(refused.status, 'failed');
+  assert.match(refused.diagnostic, /INVALID_ARGUMENT/);
+  assert.ok(refused.diagnostic.includes(reasons.diagnostic));
 });
 
 test('stream tool accepts text_utf8 for UTF-8 receipts and rejects text', { skip }, async t => {
@@ -1131,8 +1236,10 @@ test('abort targets its Run and wakes an unresolved host call', { skip, timeout:
   assert.equal(context.sessionId, sessionId);
   assert.equal(context.runId, 1n);
   assert.equal(context.callId, 1n);
-  const cancelled = stream.abort();
+  const cancelled = stream.abort(metacodes.ABORT_TIMEOUT);
   assert.equal(context.signal.aborted, true);
+  assert.ok(context.signal.reason instanceof DOMException);
+  assert.equal(context.signal.reason.name, 'AbortError');
   assert.deepEqual(await cancelled, { status: 'cancelled' });
   assert.equal((await stream.result).stopReason, 'aborted');
   const next = session.run('again');
@@ -1149,17 +1256,23 @@ test('abort immediately after starting a Run reaches admission', { skip, timeout
   assert.equal((await stream.result).stopReason, 'aborted');
 });
 
-test('a host tool can await cancellation of its own Run', { skip, timeout: TIMEOUT }, async (t) => {
+test('a host tool aborted before its deadline can await cancellation of its own Run', { skip, timeout: TIMEOUT }, async (t) => {
   let observed;
   const finished = new Promise(resolve => { observed = resolve; });
-  const cancel = metacodes.tool({ name: 'cancel', async handler(_, context) {
-    const result = await session.abort();
-    observed([result.status, context.signal.aborted]);
+  const cancel = metacodes.tool({ name: 'cancel', timeoutMs: 10000, async handler(_, context) {
+    const cancellation = session.abort();
+    const immediate = context.signal.reason;
+    observed([immediate, (await cancellation).status, context.signal.reason]);
   } });
   const provider = await withProvider(t, [['tool', 'cancel', {}]]);
   const { session } = open(t, { tools: [], hostTools: [cancel] }, provider, workspace(t), { permissionMode: 'full_access' });
   assert.equal((await session.run('cancel from tool')).stopReason, 'aborted');
-  assert.deepEqual(await finished, ['cancelled', true]);
+  const [immediate, status, finalReason] = await finished;
+  assert.ok(immediate instanceof DOMException);
+  assert.equal(immediate.name, 'AbortError');
+  assert.equal(status, 'cancelled');
+  assert.equal(finalReason, immediate);
+  assert.equal(provider.requests.length, 1);
 });
 
 test('terminating Workers with pending host callbacks leaves the process usable', { skip, timeout: TIMEOUT }, async (t) => {
@@ -1469,6 +1582,82 @@ test('an ask_question answer reaches the model', { skip, timeout: TIMEOUT }, asy
   assert.match(result.text, /Blue/);
 });
 
+function assertCancelledPermission(text) {
+  const { error } = JSON.parse(text);
+  assert.equal(error.code, 'permission_denied');
+  assert.equal(error.detail, "'Write' did not run: an interrupt or a close cancelled its permission request before anyone answered. The user did not decline it; you may offer to ask again.");
+  assert.equal(error.recoverable, true);
+}
+
+test('UI deadlines include dispatch time and discard late permission answers', { skip, timeout: TIMEOUT }, async t => {
+  for (const queued of [false, true]) {
+    let calls = 0;
+    let reason;
+    const block = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+    const provider = await withProvider(t, [
+      ['tool', 'Write', { file_path: 'late.txt', content: 'x' }, queued ? block : undefined], ['echo'],
+    ]);
+    const root = workspace(t);
+    const { session } = open(t, { tools: ['Write'] }, provider, root, {
+      uiTimeoutMs: queued ? 30 : 300,
+      async onUiRequest(request) {
+        calls++;
+        await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
+        reason = request.signal.reason;
+        return request.allowOnce();
+      },
+    });
+    const result = await session.run('write');
+    assert.equal(result.stopReason, 'end_turn');
+    assertCancelledPermission(lastToolResult(provider.requests[1]));
+    assert.equal(calls, queued ? 0 : 1);
+    if (!queued) {
+      assert.ok(reason instanceof DOMException);
+      assert.equal(reason.name, 'TimeoutError');
+    }
+    assert.equal(fs.existsSync(path.join(root, 'late.txt')), false);
+  }
+});
+
+test('a question deadline returns InputAborted and a missing UI stays unavailable', { skip }, async t => {
+  const question = { question: 'Which?', header: 'Colour', multiSelect: false,
+    options: [{ label: 'Red', description: 'warm' }, { label: 'Blue', description: 'cool' }] };
+  const provider = await withProvider(t, [['tool', 'AskUserQuestion', { questions: [question] }], ['echo'],
+    ['tool', 'Write', { file_path: 'no-ui.txt', content: 'x' }], ['echo']]);
+  const { runtime, session } = open(t, { tools: ['AskUserQuestion', 'Write'] }, provider, workspace(t), {
+    uiTimeoutMs: 100, onUiRequest: () => new Promise(() => {}),
+  });
+  assert.match((await session.run('ask')).text, /InputAborted/);
+  for (const uiTimeoutMs of [0, -1, 1.5, Infinity])
+    assert.throws(() => runtime.session('mock-model', { uiTimeoutMs }), RangeError);
+  const withoutUi = runtime.session('mock-model', { uiTimeoutMs: 1, baseUrl: provider.baseUrl, workspace: workspace(t), apiKey: 'test' });
+  assert.match((await withoutUi.run('write')).text, /no way to ask for permission/);
+});
+
+test('aborting pending permission prompts preserves recoverable results in history', { skip, timeout: TIMEOUT }, async t => {
+  const writes = ['first.txt', 'second.txt'].map(file_path => ['Write', { file_path, content: 'x' }]);
+  const provider = await withProvider(t, [['tools', writes], ['text', 'resumed']]);
+  const root = workspace(t);
+  const signals = [];
+  const { session } = open(t, { tools: ['Write'] }, provider, root, {
+    onUiRequest(request) {
+      signals.push(request.signal);
+      session.abort();
+      return request.allowOnce();
+    },
+  });
+  assert.equal((await session.run('write both')).stopReason, 'aborted');
+  assert.equal(signals.length, 1);
+  assert.ok(signals[0].reason instanceof DOMException);
+  assert.equal(signals[0].reason.name, 'AbortError');
+  assert.equal(provider.requests.length, 1);
+  assert.equal((await session.run('continue')).text, 'resumed');
+  const results = provider.requests[1].messages.flatMap(m => m.content).filter(b => b.type === 'tool_result');
+  assert.equal(results.length, 2);
+  for (const result of results) assertCancelledPermission(lastToolResult({ messages: [{ content: [result] }] }));
+  for (const [, args] of writes) assert.equal(fs.existsSync(path.join(root, args.file_path)), false);
+});
+
 test('UI cancellation sends a recoverable permission denial or an aborted question to the model', { skip }, async t => {
   const question = { question: 'Which?', header: 'Colour', multiSelect: false,
     options: [{ label: 'Red', description: 'warm' }, { label: 'Blue', description: 'cool' }] };
@@ -1480,10 +1669,7 @@ test('UI cancellation sends a recoverable permission denial or an aborted questi
     const result = await session.run('try');
     assert.equal(result.stopReason, 'end_turn');
     if (name === 'Write') {
-      const { error } = JSON.parse(result.text.slice('saw: '.length));
-      assert.equal(error.code, 'permission_denied');
-      assert.equal(error.detail, "'Write' did not run: an interrupt or a close cancelled its permission request before anyone answered. The user did not decline it; you may offer to ask again.");
-      assert.equal(error.recoverable, true);
+      assertCancelledPermission(result.text.slice('saw: '.length));
       assert.equal(fs.existsSync(path.join(root, 'cancel.txt')), false);
     } else assert.match(result.text, /InputAborted/);
     assert.equal((await session.run('continue')).text, 'next');

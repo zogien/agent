@@ -123,11 +123,24 @@ A question ends with `InputAborted`. A permission prompt denies that call
 with a recoverable explanation, and the Run continues.
 
 Both `tool` and `streamTool` accept an optional positive integer `timeoutMs`.
-The deadline starts when the SDK dispatches the call, including time spent
-waiting for the JS thread. On expiry the model receives `HOST_FAILED` detail
-`<name> timed out`. The handler's `context.signal` aborts when JS can run,
-and the SDK discards a late result. A handler that starts after expiry
-receives an already-aborted signal. Omit `timeoutMs` for unlimited time.
+Time starts at native dispatch and includes time waiting for JavaScript.
+The SDK skips expired calls and discards late results. On expiry it returns
+`HOST_FAILED` with detail `<name> timed out`. A running handler receives a
+`DOMException` named `TimeoutError` through `context.signal.reason`.
+Omit `timeoutMs` for unlimited time.
+
+By default the Run continues after a tool timeout. For a tool with side effects,
+set `abortOnTimeout: true` alongside `timeoutMs` to stop the Run before the model
+can retry. If the host did not call `abort()` and the Run ends with `aborted`
+after this tool expires, the tool deadline stopped it. The next Run on the
+same Session includes the timeout result in its first model request.
+
+Set the Session option `uiTimeoutMs` to a positive integer to give each
+`onUiRequest` the same dispatch-time deadline semantics. Omit it for unlimited
+time. The SDK skips expired requests, discards late answers and returns
+`UI_CANCELLED` on timeout. A running UI handler can listen to `request.signal`
+to dismiss its prompt. Its reason is a `TimeoutError` on expiry. When a Run is
+aborted or ends, outstanding UI and tool signals receive an `AbortError`.
 
 ```js
 const { streamTool } = require('@zogien/agent-sdk');
@@ -241,7 +254,9 @@ becomes true when durable usage reaches the Session's soft budget.
 
 A host tool receives `handler(args, { sessionId, runId, callId, signal })`.
 Forward the signal to cancellable work. `await stream.abort()` targets that
-stream's Run. `await session.abort()` targets the current Run. The returned
+stream's Run. `await session.abort()` targets the current Run. Both accept
+an optional ABI reason code, defaulting to the exported `ABORT_USER_REQUEST`.
+Pass `ABORT_TIMEOUT` for a host deadline. Both reasons yield `aborted`. The returned
 `status` is `cancelled` after an aborted terminal result, `already_finished`
 when the Run has finished, or `failed` with a diagnostic. If a handler never
 returns, cancelling releases the native waiter. Terminating a Node Worker
