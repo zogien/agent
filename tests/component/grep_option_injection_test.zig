@@ -587,3 +587,81 @@ test "L2 Grep #460: under ShellPolicy.disabled Grep stays available and still ru
     try std.testing.expect(contains(rendered.bytes, "code.zig:2:"));
     try std.testing.expect(!fx.markerExists());
 }
+
+fn expectFileGrep(pattern: []const u8, extra: []const u8, expected: anyerror![]const u8) !void {
+    var rg_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (!try usePinnedRipgrep(&rg_buf)) return error.SkipZigTest;
+    defer restoreRipgrep();
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try artifactRoot(&tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lines.txt", .data = "one line\nanother line\n" });
+    const ctx = ToolContext{ .allocator = a, .artifact_root = root, .cwd_abs = root, .resolve_relative_paths = true };
+    const args = try grepArgs(a, pattern, "lines.txt", extra);
+    defer a.free(args);
+    var result = cc.grep.executeBody(&ctx, args);
+    defer if (result) |*body| body.deinit(a) else |_| {};
+    const bytes = expected catch |err| return std.testing.expectError(err, result);
+    const body = try result;
+    try std.testing.expect(body == .@"inline");
+    try std.testing.expectEqualStrings(bytes, body.@"inline".bytes);
+}
+
+test "L2 Grep empty result: content with default limit" {
+    try expectFileGrep("no such line", ",\"output_mode\":\"content\"", "");
+}
+
+test "L2 Grep empty result: files_with_matches with default limit" {
+    try expectFileGrep("no such line", ",\"output_mode\":\"files_with_matches\"", "");
+}
+
+test "L2 Grep empty result: count with default limit" {
+    try expectFileGrep("no such line", ",\"output_mode\":\"count\"", "");
+}
+
+test "L2 Grep empty result: unlimited content" {
+    try expectFileGrep("no such line", ",\"output_mode\":\"content\",\"head_limit\":0", "");
+}
+
+test "L2 Grep empty result: unlimited files_with_matches" {
+    try expectFileGrep("no such line", ",\"output_mode\":\"files_with_matches\",\"head_limit\":0", "");
+}
+
+test "L2 Grep empty result: unlimited count" {
+    try expectFileGrep("no such line", ",\"output_mode\":\"count\",\"head_limit\":0", "");
+}
+
+test "L2 Grep empty result: offset forces projection even without a limit" {
+    try expectFileGrep("no such line", ",\"offset\":3,\"head_limit\":0", "");
+}
+
+test "L2 Grep empty result: matching line control" {
+    try expectFileGrep("another line", ",\"output_mode\":\"content\"", "2:another line\n");
+}
+
+test "L2 Grep empty result: invalid file type remains a ripgrep error" {
+    try expectFileGrep("no such line", ",\"type\":\"no-such-file-type\"", error.GrepExecFailed);
+}
+
+test "L2 Grep empty result: tool execution returns empty content for an artifact miss" {
+    var rg_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (!try usePinnedRipgrep(&rg_buf)) return error.SkipZigTest;
+    defer restoreRipgrep();
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try artifactRoot(&tmp, &root_buf);
+    const receipt = try artifact_store.persist(a, root, "one line\n");
+    const args = try std.json.Stringify.valueAlloc(a, .{ .pattern = "no such line", .artifact_id = receipt.id() }, .{});
+    defer a.free(args);
+    const ctx = ToolContext{ .allocator = a, .artifact_root = root };
+    var slots = [_]cc.tool_exec.Slot{.{ .decision = .run, .name = "Grep", .id = "grep-empty", .input = args }};
+    defer slots[0].deinit(a);
+    try cc.tool_exec.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{0} ** 12 });
+    errdefer std.debug.print("Grep is_error={} content={?s}\n", .{ slots[0].is_error, slots[0].content });
+    try std.testing.expect(!slots[0].is_error);
+    try std.testing.expectEqualStrings("", slots[0].content orelse return error.MissingToolResult);
+}

@@ -12,6 +12,11 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Fixed
+
+- Grep returns a successful empty result when a workspace or artifact search
+  finds no matches, including when an offset is set.
+
 ## 0.16.0-fork.3 — 2026-11-30
 
 ### Added
