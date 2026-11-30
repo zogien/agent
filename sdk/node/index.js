@@ -35,6 +35,8 @@ const API_KEY_ENV = {
   gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
 };
 const HOST_OK = 0;
+const ABORT_USER_REQUEST = 1;
+const ABORT_TIMEOUT = 2;
 const HOST_FAILED = 1;
 const HOST_REJECTED = 2;
 const UI_ANSWERED = 0;
@@ -225,21 +227,32 @@ function errorText(error) {
 
 
 /** Define a tool implemented in JavaScript. `handler(args, context)` may be async. */
-function tool({ name, description, inputSchema, timeoutMs, handler }) {
+function tool({ name, description, inputSchema, timeoutMs, abortOnTimeout, handler }) {
   if (!name || typeof handler !== 'function') throw new TypeError('tool needs a name and a handler');
   return {
     name,
     description: description || name,
     inputSchema: inputSchema || { type: 'object', properties: {} },
-    timeoutMs: toolTimeout(timeoutMs),
+    ...toolDeadline(timeoutMs, abortOnTimeout),
     handler,
   };
 }
 
-function toolTimeout(ms) {
+function timeoutOption(ms, name) {
   if (ms !== undefined && (!Number.isSafeInteger(ms) || ms < 1))
-    throw new RangeError('timeoutMs must be a positive safe integer');
+    throw new RangeError(name + ' must be a positive safe integer');
   return ms;
+}
+
+function toolDeadline(timeoutMs, abortOnTimeout) {
+  if (abortOnTimeout !== undefined && (typeof abortOnTimeout !== 'boolean' || timeoutMs === undefined))
+    throw new TypeError('abortOnTimeout requires a boolean and timeoutMs');
+  return { timeoutMs: timeoutOption(timeoutMs, 'timeoutMs'), abortOnTimeout };
+}
+
+function abortCalls(calls) {
+  for (const controller of calls.values()) controller.abort(new DOMException('Run ended', 'AbortError'));
+  calls.clear();
 }
 
 function streamMediaCode(mediaType) {
@@ -277,9 +290,10 @@ class ToolError extends Error {
 }
 
 class UiRequest {
-  constructor(kind, data) {
+  constructor(kind, data, signal) {
     this.kind = kind;
     this.data = data;
+    this.signal = signal;
   }
 
   _permission(choice) {
@@ -381,13 +395,17 @@ class Runtime {
       const rg = bundledRipgrep(loadedLibrary);
       if (rg) process.env.RG_BIN = rg;
     }
-    const specs = this.hostTools.map((hostTool) => ({
-      name: hostTool.name,
-      description: hostTool.description,
-      schema: JSON.stringify(hostTool.inputSchema),
-      timeoutMs: BigInt(toolTimeout(hostTool.timeoutMs) ?? 0),
-      mediaCode: hostTool.mediaType === undefined ? 0 : streamMediaCode(hostTool.mediaType),
-    }));
+    const specs = this.hostTools.map(hostTool => {
+      const { timeoutMs, abortOnTimeout } = toolDeadline(hostTool.timeoutMs, hostTool.abortOnTimeout);
+      return {
+        name: hostTool.name,
+        description: hostTool.description,
+        schema: JSON.stringify(hostTool.inputSchema),
+        timeoutMs: BigInt(timeoutMs ?? 0),
+        abortOnTimeout: abortOnTimeout ?? false,
+        mediaCode: hostTool.mediaType === undefined ? 0 : streamMediaCode(hostTool.mediaType),
+      };
+    });
     if (typeof enableTeams !== 'boolean') throw new TypeError('enableTeams must be a boolean');
     const limits = mcpCatalogLimits == null ? null : Object.fromEntries(
       ['maxServers', 'maxNamespaceBytes', 'maxIssues'].map(key => [key, integer64(mcpCatalogLimits[key], false)]));
@@ -507,6 +525,7 @@ class Session {
       deny = [],
       onEvent,
       onUiRequest,
+      uiTimeoutMs,
     } = options;
     if (!(provider in PROVIDERS)) throw new Error(`provider must be one of ${Object.keys(PROVIDERS).join(', ')}`);
     if (!(permissionMode in PERMISSION_MODES)) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
@@ -547,6 +566,8 @@ class Session {
     const { skillCatalog, skillPolicy } = options;
     const bindSkills = skillCatalog !== undefined || skillPolicy !== undefined;
     const config = {
+      hasUiHandler: Boolean(onUiRequest),
+      uiTimeoutMs: BigInt(timeoutOption(uiTimeoutMs, 'uiTimeoutMs') ?? 0),
       mcpSelection: options.mcpSelection === undefined ? null : mcp.selection(options.mcpSelection),
       team: copyTeam(options.team),
       grants: bindSkills ? copyGrants(skillPolicy) : null,
@@ -585,11 +606,15 @@ class Session {
     }
   }
 
-  _dispatch(kind, a, b, index, runId, sessionId, expired) {
+  _dispatch(kind, a, b, index, runId, sessionId, hasDeadline) {
     if (kind === 'event') this._event(a);
     else if (kind === 'timeout') {
-      this._active?.calls.get(a)?.abort();
-      this._active?.calls.delete(a);
+      const calls = this._active?.calls;
+      if (calls) {
+        calls.get(a)?.abort(new DOMException('Request timed out', 'TimeoutError'));
+        calls.delete(a);
+        if (b) abortCalls(calls);
+      }
     } else if (kind === 'compact') {
       const { resolve, reject } = this._compact;
       this._compact = null;
@@ -602,31 +627,37 @@ class Session {
       if (!active || active.runId !== runId || active.cancel) return;
       const controller = new AbortController();
       active.calls.set(a, controller);
-      if (expired) controller.abort();
       const finish = (status, text) => {
-        if (!active.calls.delete(a) || this._active !== active || !this._handle) return;
-        if (this._native.completeCall(this._handle, a, status, text) === false) controller.abort();
+        if (!active.calls.has(a) || this._active !== active || !this._handle) return false;
+        if (this._native.completeCall(this._handle, a, status, text) === false) {
+          if (!hasDeadline) {
+            active.calls.delete(a);
+            controller.abort(new DOMException('Call closed', 'AbortError'));
+          }
+          return false;
+        }
+        active.calls.delete(a);
+        return true;
       };
-      if (kind === 'ui') return this._uiRequest(finish, b, active);
+      if (kind === 'ui') return this._uiRequest(finish, b, active, controller.signal);
       const hostTool = this.runtime.hostTools[index];
       const context = { sessionId, runId, callId: a, signal: controller.signal };
-      Promise.resolve()
-        .then(async () => {
-          const args = JSON.parse(b || '{}');
-          if (hostTool.mediaType !== undefined) {
-            await hostTool.handler(args, context, streamSink(this, active.calls, context));
-            return '';
-          }
-          const value = await hostTool.handler(args, context);
-          if (context.signal.aborted) return '';
-          return typeof value === 'string' ? value : toJson(value, hostTool.name + ' result');
-        })
-        .then(text => finish(HOST_OK, text), error => {
-          try {
-            if (error instanceof ToolError) return finish(error.status, error.message);
-          } catch {}
-          finish(HOST_FAILED, errorText(error));
-        });
+      const execute = async () => {
+        const args = JSON.parse(b || '{}');
+        if (hostTool.mediaType !== undefined) {
+          await hostTool.handler(args, context, streamSink(this, active.calls, context));
+          return '';
+        }
+        const value = await hostTool.handler(args, context);
+        if (context.signal.aborted) return '';
+        return typeof value === 'string' ? value : toJson(value, hostTool.name + ' result');
+      };
+      execute().then(text => finish(HOST_OK, text), error => {
+        try {
+          if (error instanceof ToolError) return finish(error.status, error.message);
+        } catch {}
+        finish(HOST_FAILED, errorText(error));
+      });
     }
   }
 
@@ -655,35 +686,32 @@ class Session {
     }
   }
 
-  _uiRequest(finish, json, active) {
-    if (!this._onUiRequest) return finish(UI_UNAVAILABLE, '');
+  async _uiRequest(finish, json, active, signal) {
     let request;
     try {
       const data = decode(1, json);
       request = 'ask_question' in data
-        ? new UiRequest('ask_question', { questions: data.ask_question })
-        : new UiRequest('permission', data.permission || data);
+        ? new UiRequest('ask_question', { questions: data.ask_question }, signal)
+        : new UiRequest('permission', data.permission || data, signal);
     } catch (error) {
       return finish(UI_UNAVAILABLE, '');
     }
-    Promise.resolve()
-      .then(() => this._onUiRequest(request))
-      .then(answer => {
-        if (answer === UI_CANCELLED) return finish(UI_CANCELLED, '');
-        if (answer == null) return finish(UI_UNAVAILABLE, '');
-        finish(UI_ANSWERED, encodeAnswer(answer));
-      })
-      .catch(error => {
-        if (this._active === active && !active.cancel && !active.error) active.error = error;
-        finish(UI_UNAVAILABLE, '');
-      });
+    try {
+      const answer = await this._onUiRequest(request);
+      if (signal.aborted) return;
+      if (answer === UI_CANCELLED) return finish(UI_CANCELLED, '');
+      if (answer == null) return finish(UI_UNAVAILABLE, '');
+      finish(UI_ANSWERED, encodeAnswer(answer));
+    } catch (error) {
+      if (finish(UI_UNAVAILABLE, '') && !active.error) active.error = error;
+    }
   }
 
   _done(outcome) {
     const active = this._active;
     this._active = null;
     if (!active) return;
-    active.calls.clear();
+    abortCalls(active.calls);
     if (active.finishCancel) {
       const result = outcome.status ? { status: 'failed', diagnostic: outcome.diagnostic || outcome.statusName }
         : { status: outcome.stopReasonCode === 3 ? 'cancelled' : 'already_finished' };
@@ -770,7 +798,7 @@ class Session {
     result.catch(() => {});
     return {
       result,
-      abort: () => this._abort(active),
+      abort: reason => this._abort(active, reason),
       async *[Symbol.asyncIterator]() {
         while (true) {
           if (queue.length) { yield queue.shift(); continue; }
@@ -782,21 +810,20 @@ class Session {
     };
   }
 
-  abort() {
-    return this._abort(this._active);
+  abort(reason) {
+    return this._abort(this._active, reason);
   }
 
-  _abort(active) {
+  _abort(active, reason = ABORT_USER_REQUEST) {
     if (!active || this._active !== active) return Promise.resolve({ status: 'already_finished' });
     if (active.cancel) return active.cancel;
     try {
-      this._native.sessionAbort(this._handle, active.runId);
+      this._native.sessionAbort(this._handle, active.runId, reason);
     } catch (error) {
       return Promise.resolve({ status: 'failed', diagnostic: error.message });
     }
     active.cancel = new Promise(resolve => { active.finishCancel = resolve; });
-    for (const controller of active.calls.values()) controller.abort();
-    active.calls.clear();
+    abortCalls(active.calls);
     return active.cancel;
   }
 
@@ -971,6 +998,8 @@ class Session {
 
 module.exports = {
   ABI_REVISION,
+  ABORT_TIMEOUT,
+  ABORT_USER_REQUEST,
   AgentCoreError,
   BUILTIN_TOOLS,
   DEFAULT_TOOLS,

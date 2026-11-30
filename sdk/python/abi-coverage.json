@@ -143,9 +143,7 @@
     "deferred": "The Python binding needs runtime-owned catalog handles, paired policy binding and release before it can invoke a skill."
   },
   "RUN_INPUT_TEXT": "Session.run",
-  "ABORT_TIMEOUT": {
-    "deferred": "The kernel reports the same aborted stop reason as a user interrupt."
-  },
+  "ABORT_TIMEOUT": "Session.abort",
   "ABORT_USER_REQUEST": "Session.abort",
   "CHECKPOINT_IO_FAILED": {
     "deferred": "Streaming checkpoint I/O and artifact restoration are pending."

@@ -21,6 +21,7 @@ export interface Tool<Args = Record<string, unknown>> {
   description: string;
   inputSchema: Record<string, unknown>;
   timeoutMs?: number;
+  abortOnTimeout?: boolean;
   handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
 }
 
@@ -29,6 +30,7 @@ export function tool<Args = Record<string, unknown>>(spec: {
   description?: string;
   inputSchema?: Record<string, unknown>;
   timeoutMs?: number;
+  abortOnTimeout?: boolean;
   handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
 }): Tool<Args>;
 
@@ -42,6 +44,8 @@ export function streamTool<Args = Record<string, unknown>>(
 ): StreamTool<Args>;
 
 export const HOST_FAILED: 1;
+export const ABORT_USER_REQUEST: 1;
+export const ABORT_TIMEOUT: 2;
 export const HOST_REJECTED: 2;
 export const UI_CANCELLED: 3;
 
@@ -53,6 +57,7 @@ export class ToolError extends Error {
 type UiAnswer = object | typeof UI_CANCELLED | null | undefined;
 
 export class UiRequest {
+  readonly signal: AbortSignal;
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
   allowOnce(): object;
@@ -182,6 +187,7 @@ export interface SessionOptions {
   deny?: string[];
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
+  uiTimeoutMs?: number;
 }
 
 export interface RunOptions {
@@ -197,7 +203,7 @@ export interface RunOptions {
 
 export interface EventStream extends AsyncIterable<AgentEvent> {
   result: Promise<RunResult>;
-  abort(): Promise<CancelResult>;
+  abort(reason?: number): Promise<CancelResult>;
 }
 
 export interface SessionDescription extends Record<string, unknown> {
@@ -259,7 +265,7 @@ export class Session {
   updateGoal(changes: { objective?: string; tokenBudget?: bigint; action?: 'pause' | 'activate' | 'complete' | 'block' }): void;
   clearGoal(): void;
   stream(prompt: RunInput, options?: Omit<RunOptions, 'onEvent'>): EventStream;
-  abort(): Promise<CancelResult>;
+  abort(reason?: number): Promise<CancelResult>;
   submit(text: string, options?: { inputId?: number | bigint }): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
