@@ -12,6 +12,9 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+
+## 0.17.0-fork.1 — 2026-11-30
+
 ### Changed
 
 - AgentCore now carries upstream AgentCore 0.17.0 from MetaCodes 0.14.0.
