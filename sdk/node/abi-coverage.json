@@ -159,9 +159,7 @@
   "UI_UNAVAILABLE": "SessionOptions.onUiRequest",
   "bytes_view_v1.len": "Session.run",
   "bytes_view_v1.ptr": "Session.run",
-  "checkpoint_export_config_v1.limits": {
-    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
-  },
+  "checkpoint_export_config_v1.limits": "Session.exportCheckpoint",
   "checkpoint_export_config_v1.reserved": "Session.exportCheckpoint",
   "checkpoint_export_config_v1.reserved0": "Session.exportCheckpoint",
   "checkpoint_export_config_v1.sink": "Session.exportCheckpoint",
@@ -173,24 +171,12 @@
   "checkpoint_export_result_v1.reserved0": "Session.exportCheckpoint",
   "checkpoint_export_result_v1.struct_size": "Session.exportCheckpoint",
   "checkpoint_export_result_v1.total_bytes": "CheckpointExport.totalBytes",
-  "checkpoint_limits_v1.chunk_bytes": {
-    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
-  },
-  "checkpoint_limits_v1.hard_bytes": {
-    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
-  },
-  "checkpoint_limits_v1.max_blocks_per_message": {
-    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
-  },
-  "checkpoint_limits_v1.max_messages": {
-    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
-  },
-  "checkpoint_limits_v1.max_section_bytes": {
-    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
-  },
-  "checkpoint_limits_v1.max_string_bytes": {
-    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
-  },
+  "checkpoint_limits_v1.chunk_bytes": "CheckpointLimits.chunkBytes",
+  "checkpoint_limits_v1.hard_bytes": "CheckpointLimits.hardBytes",
+  "checkpoint_limits_v1.max_blocks_per_message": "CheckpointLimits.maxBlocksPerMessage",
+  "checkpoint_limits_v1.max_messages": "CheckpointLimits.maxMessages",
+  "checkpoint_limits_v1.max_section_bytes": "CheckpointLimits.maxSectionBytes",
+  "checkpoint_limits_v1.max_string_bytes": "CheckpointLimits.maxStringBytes",
   "checkpoint_limits_v1.reserved": "Session.exportCheckpoint",
   "checkpoint_limits_v1.reserved0": "Session.exportCheckpoint",
   "checkpoint_limits_v1.reserved1": "Session.exportCheckpoint",
@@ -415,15 +401,11 @@
   "session_callbacks_v1.reserved0": "SessionOptions.onEvent",
   "session_callbacks_v1.struct_size": "SessionOptions.onEvent",
   "session_control.abort_compact.arg2": "Session.abortCompact",
-  "session_control.compact.arg2": {
-    "deferred": "Session.compact allocates its compaction ID. Choosing an ID requires an additional API."
-  },
+  "session_control.compact.arg2": "Session.compact",
   "session_control.rewind_to_user_message.arg2": "Session.rewindToUserMessage",
   "session_control.update_permission_mode.arg2": "Session.setPermissionMode",
   "session_restore_config_v1.host": "Runtime.restoreSession",
-  "session_restore_config_v1.limits": {
-    "deferred": "Directory snapshot export and restore use fixed codec limits; the SDK has no per-snapshot limit options."
-  },
+  "session_restore_config_v1.limits": "Runtime.restoreSession",
   "session_restore_config_v1.reserved": "Runtime.restoreSession",
   "session_restore_config_v1.reserved0": "Runtime.restoreSession",
   "session_restore_config_v1.source": "Runtime.restoreSession",
@@ -449,9 +431,7 @@
   "skill_source_v1.scope_code": "Runtime.resolveWorkspaceSkillCatalog",
   "skill_source_v1.source_instance_id": "Runtime.resolveWorkspaceSkillCatalog",
   "skill_source_v1.struct_size": "Runtime.resolveWorkspaceSkillCatalog",
-  "submitted_input_v1.input_id": {
-    "deferred": "Session.submit allocates the input ID and returns its acceptance sequence. Choosing an input ID requires an additional API."
-  },
+  "submitted_input_v1.input_id": "Session.submit",
   "submitted_input_v1.reserved": "Session.submit",
   "submitted_input_v1.reserved0": "Session.submit",
   "submitted_input_v1.struct_size": "Session.submit",

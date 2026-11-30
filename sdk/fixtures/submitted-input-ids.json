@@ -1,0 +1,12 @@
+[
+  {
+    "requested": [42, 42, 0, 7, null],
+    "receipts": [1, "INVALID_ARGUMENT", "INVALID_ARGUMENT", 2, 3],
+    "adopted": [42, 7, 43]
+  },
+  {
+    "requested": [null, 42],
+    "receipts": [1, 2],
+    "adopted": [1, 42]
+  }
+]

@@ -85,6 +85,9 @@ Creation and restore both accept these host options.
   profile to use AgentCore defaults.
 
 `await session.compact()` summarizes eligible history on a separate thread.
+Pass `{ compactId: 7 }` to choose the operation ID. AgentCore requires a
+nonzero unsigned 64-bit ID greater than the last admitted compact ID. After
+accepting 7, the next automatic compact uses 8.
 The result contains `outcome` (`compacted`, `no_change`, `degraded` or `aborted`),
 `beforeContextTokens`, `afterContextTokens` and provider `usage`.
 All token counts are bigints. Call `await session.abortCompact()` to request
@@ -170,8 +173,12 @@ const result = await stream.result;
 every event of a Run arrives before its promise settles. `result.text` is the
 final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
-`session.abort()` stops the active run; `session.submit(text)` adds user input
-to it. `session.updateCredential(apiKey)` replaces the provider key in place,
+`session.abort()` stops the active run. `session.submit(text, { inputId: 42 })`
+adds user input and returns its acceptance sequence. The `input_adopted`
+event carries `input_id: 42n`. IDs are nonzero unsigned 64-bit integers and
+must be unique within the Run. Omitting `inputId` assigns 1 for the first
+input or one more than the largest accepted ID. A new Run can reuse 42.
+`session.updateCredential(apiKey)` replaces the provider key in place,
 also during a run and from inside a tool or handler: every request sent
 afterwards (the run's next turn, a retry) carries it, and a request already
 sent keeps the old one. `session.rewindToUserMessage(position)` edits and
@@ -268,8 +275,25 @@ writer that exited without releasing it does not block a retry. Transfer the
 whole directory. Restore checks file sizes and
 digests, uses the supplied host options and resumes after the checkpoint's last
 Run ID. Register any host tools on the receiving Runtime. The restore report
-is available as `restored.restoreReport`. The checkpoint limit is 64 MiB,
-with up to 128 MiB per blob and 1 GiB of blobs per Session.
+is available as `restored.restoreReport`. Artifact storage allows up to
+128 MiB per blob and 1 GiB of blobs per Session.
+
+Pass `{ limits }` to `exportCheckpoint` or include `limits` in the
+`restoreSession` options to set the codec limits for that operation.
+Each omitted field uses its default, independently of `durableBudget`.
+
+| Field | Default |
+| --- | ---: |
+| `hardBytes` | 64 MiB |
+| `maxSectionBytes` | 64 MiB |
+| `maxStringBytes` | 16 MiB |
+| `maxMessages` | 1,000,000 |
+| `maxBlocksPerMessage` | 4,096 |
+| `chunkBytes` | 64 KiB |
+
+Supply byte sizes in bytes. The first five fields accept unsigned bigints or
+safe integers. `chunkBytes` takes an unsigned 32-bit number. AgentCore
+allows up to 1 GiB for `hardBytes` and 1 MiB for `chunkBytes`.
 
 The installed package locates the addon and shared library in the platform
 package. Keep that package's native files unpacked when bundling an Electron

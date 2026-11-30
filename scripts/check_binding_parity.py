@@ -137,7 +137,7 @@ def node_apis(root):
     functions = set(re.findall(r"^export function (\w+)", types, re.M))
     result.update(functions.intersection(re.findall(r"^  (\w+),", exported, re.M),
                                          re.findall(r"^function (\w+)\(", source, re.M)))
-    for interface in ("RunResult", "CheckpointExport", "ToolContext"):
+    for interface in ("RunResult", "CheckpointExport", "CheckpointLimits", "ToolContext"):
         body = scoped(types, "export interface " + interface)
         result.update(f"{interface}.{field}" for field in re.findall(r"^  (\w+)\??:", body, re.M))
     for cls in ("Runtime", "Session", "UiRequest", "ToolError"):

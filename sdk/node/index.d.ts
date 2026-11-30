@@ -218,6 +218,15 @@ export interface SessionDescription extends Record<string, unknown> {
   conversation: { message_count: bigint; compact_boundary: bigint };
 }
 
+export interface CheckpointLimits {
+  hardBytes?: number | bigint;
+  maxSectionBytes?: number | bigint;
+  maxStringBytes?: number | bigint;
+  maxMessages?: number | bigint;
+  maxBlocksPerMessage?: number | bigint;
+  chunkBytes?: number;
+}
+
 export interface CheckpointExport {
   generation: bigint;
   totalBytes: bigint;
@@ -238,7 +247,7 @@ export class Session {
   describeTeam(): TeamDescription | null;
   pollTeam(): string | null;
   readonly restoreReport: RestoreReport | null;
-  exportCheckpoint(directory: string): Promise<CheckpointExport>;
+  exportCheckpoint(directory: string, options?: { limits?: CheckpointLimits }): Promise<CheckpointExport>;
   readonly runtime: Runtime;
   model: string;
   run(prompt: RunInput, options?: RunOptions): Promise<RunResult>;
@@ -251,13 +260,13 @@ export class Session {
   clearGoal(): void;
   stream(prompt: RunInput, options?: Omit<RunOptions, 'onEvent'>): EventStream;
   abort(): Promise<CancelResult>;
-  submit(text: string): number;
+  submit(text: string, options?: { inputId?: number | bigint }): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): SessionDescription;
   setPromptProfile(profile: readonly PromptSection[] | null): void;
   updatePermissionRules(rules: Pick<SessionOptions, 'allow' | 'ask' | 'deny'>): void;
-  compact(): Promise<CompactResult>;
+  compact(options?: { compactId?: number | bigint }): Promise<CompactResult>;
   abortCompact(): Promise<void>;
   setModel(model: string): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
@@ -379,7 +388,7 @@ export class Runtime {
   resolveWorkspaceSkillCatalog(query?: SkillCatalogQuery): SkillCatalog;
   releaseCatalog(catalog: SkillCatalog): void;
   session(model: string, options?: SessionOptions): Session;
-  restoreSession(directory: string, options?: Omit<SessionOptions, 'promptProfile'>): Promise<Session>;
+  restoreSession(directory: string, options?: Omit<SessionOptions, 'promptProfile'> & { limits?: CheckpointLimits }): Promise<Session>;
   close(): void;
 }
 

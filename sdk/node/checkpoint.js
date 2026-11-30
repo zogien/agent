@@ -5,7 +5,7 @@ const fsp = fs.promises;
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 
-const MAX_CHECKPOINT = 64 * 1024 * 1024;
+const MAX_CHECKPOINT = 1024 * 1024 * 1024;
 const MAX_BLOB = 128 * 1024 * 1024;
 const MAX_STORE = 1024 * 1024 * 1024;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -118,7 +118,7 @@ function sessionParts(id) {
   return ['.metacodes', 'agentcore', 'sessions', id, 'tool-results', 'sha256'];
 }
 
-async function exportSnapshot(session, target) {
+async function exportSnapshot(session, target, limits) {
   const id = session.describe().session_id;
   const dest = path.resolve(target);
   return exclusive(session._native, dest + '.lock', async () => {
@@ -130,9 +130,9 @@ async function exportSnapshot(session, target) {
       const file = await fsp.open(binary, 'wx', 0o600);
       let report;
       try {
-        report = session._native.sessionExport(session._handle, (buffer, length) => fs.writeSync(file.fd, buffer, 0, length));
+        report = session._native.sessionExport(session._handle, (buffer, length) => fs.writeSync(file.fd, buffer, 0, length), limits);
       } finally { await file.close(); }
-      const checkpoint = await transfer(binary, null, MAX_CHECKPOINT);
+      const checkpoint = await transfer(binary, null, report.totalBytes);
       const blobs = [];
       const source = await directory(session._workspaceHome, sessionParts(id)).catch(error => {
         if (error.code !== 'ENOENT') throw error;
@@ -187,7 +187,7 @@ async function restoreSnapshot(native, source, home, createSession) {
     let session;
     try {
       const binary = path.join(stage, 'checkpoint.bin');
-      await transfer(path.join(root, 'checkpoint.bin'), binary, MAX_CHECKPOINT, data.checkpoint);
+      await transfer(path.join(root, 'checkpoint.bin'), binary, data.checkpoint.size, data.checkpoint);
       for (const entry of data.blobs) {
         const name = entry.sha256 + '.blob';
         await transfer(path.join(blobs, name), path.join(stage, name), entry.size, entry);

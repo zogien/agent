@@ -7,8 +7,11 @@ the ABI checkpoint stream and the logical Session's content-addressed tool
 results. The host supplies workspace, credentials, permissions and tool
 registrations on restore. Restore also takes the current host's model capabilities,
 durable budget and journal mode. The checkpoint supplies the prompt profile.
-Node runs synchronous ABI compaction on a session worker and exposes its
-context estimates and usage counters as bigints.
+Node maps the per-operation `limits` option on export and restore to
+`checkpoint_limits_v1`. Node runs synchronous ABI compaction on a session
+worker and exposes its context estimates and usage counters as bigints.
+`compact({ compactId })` supplies the host operation ID, which must be
+nonzero and greater than the last admitted ID.
 
 The AgentCore bundle is a thin binary facade over the existing internal
 execution engine. Consumers do not add implementation source to their build
@@ -1391,6 +1394,10 @@ running them, and feeding each lead Run the `poll` input until the inbox is
 empty.
 
 ### Active-Run input
+
+Node `submit(text, { inputId })` and Python `submit(text, input_id=...)` pass
+the host's correlation ID through to `submit_input`. Automatic IDs start at
+1 in each Run and advance past the largest accepted ID.
 
 Revision 20 adds `session->submit_input(session, run_id, input, out_receipt,
 out_error)`, which hands the active Run more user text (#270).
