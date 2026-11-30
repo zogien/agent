@@ -6,7 +6,7 @@
 //! daemon readiness probe, the tool envelope and the doctor report.
 
 const std = @import("std");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 const platform = @import("platform");
 const pfs = platform.fs;
 const paths = platform.paths;

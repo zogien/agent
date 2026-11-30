@@ -82,6 +82,12 @@ curl, as `install.sh`'s do, so a proxy set for one works for the other.
 Installs older than the first release with `update` take one more
 `install.sh` run.
 
+When a newer release is out, an interactive `metacodes` start of a release
+install says so and offers to update right there (`1`), skip this time (`2`)
+or skip that version (`3`). It learns about a release from a background check
+at most once a day, so the notice shows from the start after the check.
+`METACODES_NO_UPDATE_CHECK=1` turns it off.
+
 The release unit is complete on every supported platform: the TUI, TinyKG (CLI
 and daemon) and both Lean governance kernels under `libexec/metacodes/`, each
 pinned into the executable ([release/LAYOUT.md](../release/LAYOUT.md)). Runtime
@@ -128,7 +134,7 @@ Each built-in vendor reads its key from its own variable — `DEEPSEEK_API_KEY`,
 or `KIMI_API_KEY` (the Kimi Code subscription, `kimi-code`),
 `DASHSCOPE_API_KEY`, `MINIMAX_API_KEY`, `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock
 API key) — and its integration notes (endpoints, thinking parameters, known
-differences, sources) are the header of `src/api/dialects/<vendor>.zig`.
+differences, sources) are the header of `packages/ai/src/api/dialects/<vendor>.zig`.
 `KIMI_API_KEY` belongs to Kimi Code: the open-platform profile reads
 `MOONSHOT_API_KEY` only.
 
@@ -207,7 +213,9 @@ naming the variable, when one is set.
 at Metask's OAuth server `https://www.metask-ai.com`, as the public client
 `metacodes` asking for `read model:invoke`: the browser returns to
 `http://localhost:<port>/auth/metask/callback`, and you choose a model and a
-reasoning level from the `/v1/models` of the gateway the sign-in names. There
+reasoning level from the `/v1/models` of the gateway the sign-in names. A model
+the gateway can turn thinking off and on for but lists no levels for is offered
+`off` and `on`; a model with a single choice is not asked for one. There
 is no API key to choose: the session calls that gateway with its own access
 token, billed to the account. The access and rotating refresh tokens, with the
 gateway and model URLs, are stored as the Metask session in
@@ -228,7 +236,16 @@ Metask's JSON device authorization flow and stores the same session. It prints
 model and reasoning level, as `metacodes login` does, and stores them the same
 way; without one (a script that confirms the code elsewhere) it stores only
 the session and says so, and a start on it names its model with `--model`.
-`/login metask` is the same in the TUI. A plain start signs in with the stored
+`/login metask` is the same in the TUI. In an SSH session the browser could
+not come back to this machine: `metacodes login` takes the device code by
+itself, and `/login` asks which way with the code first (`--no-browser` keeps
+the browser sign-in, and then prints the `ssh -L` forward its callback needs).
+A browser sign-in finished on another computer ends on a page that does not
+load; paste that page's address at the prompt (or into the `/login` pane) and
+the sign-in finishes here, for Metask and for `login --provider <id>` sign-ins
+alike. `metacodes login` waits for the browser ten minutes
+(`METACODES_LOGIN_CALLBACK_TIMEOUT_MS`), then stops and stores nothing. A
+plain start signs in with the stored
 session unless a key signs Metask in (`--api-key`, `METASK_API_KEY`, or a key
 in `auth.json` from `metacodes login --api-key` or a sign-in older than this).
 Set `METASK_SITE_URL` for a local control plane (`http://localhost:3000`);

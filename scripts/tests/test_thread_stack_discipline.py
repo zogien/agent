@@ -5,7 +5,7 @@ to ``NtCreateThreadEx`` as the stack *commit*, so every such thread charges
 16 MiB of private commit for its whole life; an idle AgentCore Session kept
 three of them. Production code therefore spawns through
 ``platform.thread.spawn(stack, ...)``, which makes the choice explicit (see
-src/platform/thread.zig). Test blocks may use ``std.Thread.spawn`` directly:
+packages/base/src/platform/thread.zig). Test blocks may use ``std.Thread.spawn`` directly:
 their threads never reach a Host.
 """
 from __future__ import annotations
@@ -19,21 +19,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # The wrapper itself.
-ALLOWED = {Path("src/platform/thread.zig")}
+WRAPPER = Path("packages/base/src/platform/thread.zig")
+ALLOWED = {WRAPPER}
 # Also catches `const Thread = std.Thread;` followed by `Thread.spawn(`.
 DIRECT_SPAWN = re.compile(r"\bThread\s*\.\s*spawn\s*\(")
 TEST_OPEN = re.compile(r"^(\s*)test\b.*\{\s*$")
 
+SOURCE_ROOTS = ("src", "apps", "packages")
+
 
 def zig_sources(root: Path) -> list[Path]:
-    """Root-relative paths of the Zig files under ``src/``, sorted."""
+    """Root-relative paths of the Zig files under ``src/``, ``apps/`` and ``packages/``, a package's ``tests/`` aside, sorted."""
     src = root / "src"
     if not src.is_dir():
         raise NotADirectoryError(str(src))
     found = []
-    for current, _dirnames, filenames in os.walk(src):
-        here = Path(current).relative_to(root)
-        found.extend(here / name for name in filenames if name.endswith(".zig"))
+    for name in SOURCE_ROOTS:
+        for current, dirnames, filenames in os.walk(root / name):
+            here = Path(current).relative_to(root)
+            if name != "src" and len(here.parts) == 2:
+                dirnames[:] = [d for d in dirnames if d != "tests"]
+            found.extend(here / filename for filename in filenames if filename.endswith(".zig"))
     return sorted(path for path in found if path not in ALLOWED)
 
 
@@ -73,13 +79,14 @@ class ThreadStackDisciplineTest(unittest.TestCase):
             violations(ROOT),
             [],
             "spawn production threads with @import(\"platform\").thread.spawn(stack, ...) "
-            "and pick the stack class (see src/platform/thread.zig)",
+            "and pick the stack class (see packages/base/src/platform/thread.zig)",
         )
 
     def test_scanner_skips_tests_comments_and_the_wrapper(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "src" / "platform").mkdir(parents=True)
+            (root / "src").mkdir()
+            (root / WRAPPER).parent.mkdir(parents=True)
             (root / "src" / "direct.zig").write_text(
                 "fn start() !void {\n"
                 "    _ = try std.Thread.spawn(.{}, run, .{});\n"
@@ -121,7 +128,7 @@ class ThreadStackDisciplineTest(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            (root / "src" / "platform" / "thread.zig").write_text(
+            (root / WRAPPER).write_text(
                 "pub fn spawn() void {\n    _ = std.Thread.spawn(.{}, f, .{});\n}\n",
                 encoding="utf-8",
             )

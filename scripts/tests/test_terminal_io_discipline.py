@@ -6,7 +6,7 @@ write in the process into EINTR. A key read that takes that for end of input
 cancels a reverse search, closes the transcript viewer or denies a permission
 prompt; a write loop that stops on it drops the rest of a frame (#340).
 
-In ``src/repl/`` and ``src/permission/prompt.zig``:
+In ``apps/cli/src/repl/`` and ``packages/guard/src/permission/prompt.zig``:
 
 * a raw terminal read (``platform_term.readInput(``, ``pfs.read(``,
   ``std.c.read(``) is followed within a few lines by the retry check
@@ -33,8 +33,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SCOPE_DIRS = (Path("src/repl"),)
-SCOPE_FILES = (Path("src/permission/prompt.zig"),)
+SCOPE_DIRS = (Path("apps/cli/src/repl"),)
+SCOPE_FILES = (Path("packages/guard/src/permission/prompt.zig"),)
 RAW_READ = re.compile(r"\b(?:platform_term\.readInput|pfs\.read|std\.c\.read)\s*\(")
 RAW_WRITE = re.compile(r"\b(?:pfs\.write|std\.c\.write|posix\.write)\s*\(")
 RETRY = re.compile(r"\b(?:retryInterruptedRead|readInterrupted)\s*\(")
@@ -53,9 +53,11 @@ def governed_sources(root: Path) -> list[Path]:
     for directory in SCOPE_DIRS:
         base = root / directory
         if not base.is_dir():
-            raise NotADirectoryError(str(base))
+            continue
         found.extend(path.relative_to(root) for path in base.rglob("*.zig"))
     found.extend(path for path in SCOPE_FILES if (root / path).is_file())
+    if not found:
+        raise NotADirectoryError(str(root))
     return sorted(found)
 
 
@@ -120,14 +122,14 @@ class TerminalIoDisciplineTest(unittest.TestCase):
         )
 
     def test_the_rule_still_sees_headless_and_permission_input(self):
-        self.assertIn(Path("src/permission/prompt.zig"), governed_sources(ROOT))
+        self.assertIn(Path("packages/guard/src/permission/prompt.zig"), governed_sources(ROOT))
 
     def test_scanner_reports_unchecked_reads_and_raw_writes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write(
                 root,
-                "src/repl/viewer.zig",
+                "apps/cli/src/repl/viewer.zig",
                 "fn run() void {\n"
                 "    const n = platform_term.readInput(fd, &b);\n"
                 "    if (n <= 0) break;\n"
@@ -137,7 +139,7 @@ class TerminalIoDisciplineTest(unittest.TestCase):
             )
             write(
                 root,
-                "src/repl/fine.zig",
+                "apps/cli/src/repl/fine.zig",
                 "fn run() void {\n"
                 "    const n = platform_term.readInput(fd, &b);\n"
                 "    if (n < 0) {\n"
@@ -155,24 +157,24 @@ class TerminalIoDisciplineTest(unittest.TestCase):
             )
             write(
                 root,
-                "src/repl/dialog.zig",
+                "apps/cli/src/repl/dialog.zig",
                 "fn run() void {\n"
                 "    const n = pfs.read(in_fd, &buf);\n"
                 "    if (n < 0 and input.retryInterruptedRead(in_fd)) continue;\n"
                 "    _ = std.c.read(0, &b, 1); // no EINTR: poll reported data\n"
                 "}\n",
             )
-            write(root, "src/permission/prompt.zig", "const n = platform_term.readInput(0, &buf);\n")
+            write(root, "packages/guard/src/permission/prompt.zig", "const n = platform_term.readInput(0, &buf);\n")
             write(root, "src/other/elsewhere.zig", "_ = pfs.write(fd, x);\n")
             self.assertEqual(
                 violations(root),
                 [
-                    "src/permission/prompt.zig:1: raw read without the EINTR retry (use input.readKey)",
-                    "src/repl/dialog.zig:2: read past platform_term.readInput (key records are decoded there)",
-                    "src/repl/dialog.zig:4: read past platform_term.readInput (key records are decoded there)",
-                    "src/repl/viewer.zig:2: raw read without the EINTR retry (use input.readKey)",
-                    "src/repl/viewer.zig:4: raw write (use pfs.writeAll)",
-                    "src/repl/viewer.zig:5: raw write (use pfs.writeAll)",
+                    "apps/cli/src/repl/dialog.zig:2: read past platform_term.readInput (key records are decoded there)",
+                    "apps/cli/src/repl/dialog.zig:4: read past platform_term.readInput (key records are decoded there)",
+                    "apps/cli/src/repl/viewer.zig:2: raw read without the EINTR retry (use input.readKey)",
+                    "apps/cli/src/repl/viewer.zig:4: raw write (use pfs.writeAll)",
+                    "apps/cli/src/repl/viewer.zig:5: raw write (use pfs.writeAll)",
+                    "packages/guard/src/permission/prompt.zig:1: raw read without the EINTR retry (use input.readKey)",
                 ],
             )
 
@@ -181,7 +183,7 @@ class TerminalIoDisciplineTest(unittest.TestCase):
             root = Path(directory)
             write(
                 root,
-                "src/repl/late.zig",
+                "apps/cli/src/repl/late.zig",
                 "const n = platform_term.readInput(in_fd, &buf);\n"
                 "log(n);\n"
                 "redraw();\n"
@@ -190,7 +192,7 @@ class TerminalIoDisciplineTest(unittest.TestCase):
             )
             self.assertEqual(
                 violations(root),
-                ["src/repl/late.zig:1: raw read without the EINTR retry (use input.readKey)"],
+                ["apps/cli/src/repl/late.zig:1: raw read without the EINTR retry (use input.readKey)"],
             )
 
     def test_missing_scope_is_an_error_not_an_empty_scan(self):

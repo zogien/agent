@@ -9,7 +9,8 @@ Start here rather than reading design ledgers chronologically.
   models come from: a Metask account, a vendor's key, a model API of your own
   (`metacodes providers`); [Local configuration](LOCAL_CONFIG.md)
   — your own provider key in the install's `.env`; [Terminal setup](TERMINAL_SETUP.md)
-  — Shift+Enter for a newline in Apple Terminal and VS Code.
+  — Shift+Enter for a newline in Apple Terminal and VS Code, selecting text
+  with the mouse, and tmux, GNU screen, Zellij, mosh and SSH.
 - **Embedding it in your program:** [API overview](API.md), then
   [LIB_API](LIB_API.md) for Zig hosts or the
   [AgentCore binary ABI](AGENTCORE_BINARY_ABI.md) and [SDK](../sdk/README.md)
@@ -96,9 +97,6 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 
 ## Build, CI and release
 
-- [PR review and repair loop](PR_AGENT_LOOP.md) — submit new PRs upstream,
-  bind the original Codex worker, iterate on review feedback and enqueue the
-  exact reviewed head after CI passes.
 - [CI design](CI_DESIGN.md) — required checks, the change scope that skips
   suites a change cannot affect, and the merge queue that tests a batch of
   PRs once.

@@ -33,8 +33,9 @@ Goals:
 
 Non-goals:
 
-- **Automatic or background update checks.** Nothing contacts the network
-  unless the user runs `update`. Sessions, evaluation runs and
+- **Automatic updates.** Nothing is installed unless the user runs `update`
+  or picks it at the interactive notice (§13). Only the interactive TUI checks
+  for a newer release; `-p`, `serve`, `--web`, evaluation runs and
   provider-visible bytes stay as they are.
 - **Replacing the prefix in one transaction.** The installer copies file by
   file. Update makes up for this by converging (§8).
@@ -58,14 +59,14 @@ metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
 | Option | Meaning |
 |---|---|
 | (none) | release install: the release `<base>/latest` redirects to. Development install: rebuild the checkout as it is |
-| `--check` | report what would happen and change nothing. Exit 0 when there is nothing to do, 3 when an update or repair is available |
+| `--check` | report what would happen and change nothing. When an update or repair is available it also lists the sessions that would refuse it and the TinyKG service a real run would stop (§4.1 step 4). Exit 0 when there is nothing to do, 3 when an update or repair is available, sessions or not |
 | `--version X.Y.Z` | release install only: that published release instead of the latest |
 | `--release-base URL` | release install only: a mirror of `https://github.com/metask-ai/metacodes/releases` with the same `latest` and `download/<tag>/<asset>` layout. It is recorded, so later updates use it too (§3) |
 | `--pull` | development install only: `git pull --ff-only` in the checkout first |
 | `--allow-downgrade` | let `--version` name an older release, or a checkout carry an older version, than the one installed |
 | `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
 | `--ignore-running` | update while sessions run from this install (§6). Refused on Windows |
-| `--json` | one result document on stdout: `{action, source, from, to, prefix, origin, sdk, checked_only, stopped_services[], running_sessions[], notes[]}`; a failure prints `{action: "refused", error}` |
+| `--json` | one result document on stdout: `{action, source, from, to, prefix, origin, sdk, checked_only, stopped_services[], running_sessions[], sessions[], services[], notes[]}`; a failure prints `{action: "refused", error}`. `stopped_services` and `running_sessions` are what a real run did: the service pids it stopped and the sessions it left running (`--ignore-running`); they are always empty under `--check`. `sessions` and `services` are what `--check` found: the session pids that would refuse the update and the service pids a real run would stop; they are always empty without `--check` |
 
 `action` is one of `up_to_date`, `newer_installed`, `upgrade`, `downgrade`,
 `repair`, `rebuild` or `refused`. `source` is `release` or `checkout`. `origin`
@@ -87,7 +88,7 @@ Exit codes:
 
 The surface is fail-closed like every other subcommand: an unknown argument
 exits 2 and names itself. `update` joins the subcommand list in
-`src/main.zig` (`maybeRunAuthCommand`). Like `install`, it runs before the
+`apps/cli/src/main.zig` (`maybeRunAuthCommand`). Like `install`, it runs before the
 process resolves its own state root, so a broken state root does not stop a
 repair.
 
@@ -189,7 +190,14 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    digest, and so is every file of `sdk/agentcore/manifest.json` when that
    exists (§8). Keep the old manifest's TinyKG digests for §6.3.
 4. **Plan** per source (§4.2, §4.3). `--check` reports the plan here and
-   stops.
+   stops. When the plan changes the install, it first runs step 5's scan and
+   reports what it found without acting on it: the sessions, listed as a
+   real run lists them, with "the update would be refused until they exit"
+   (POSIX adds "or with --ignore-running"; with `--ignore-running` it says
+   a real run goes ahead), and the TinyKG service pids a real run would
+   stop. It refuses nothing and signals nothing, and the exit code stays 3.
+   The scan is best effort, as in the real run; if it fails, a note says so
+   and the real run would stop with `ProcessScanFailed`.
 5. **Check running processes** (§6). Sessions refuse unless
    `--ignore-running`: once before any download, so a refusal costs nothing,
    and again after this install's TinyKG service has been stopped, which
@@ -314,14 +322,14 @@ The cost is a cross-version contract. Every future release must accept
 `install --prefix --upgrade --sdk --allow-downgrade --release-base
 --checkout` with today's meaning, and every future `install.sh` must accept
 `--dev --source --prefix --no-link --no-sdk --allow-downgrade`.
-`tests/component/update_test.zig` asserts the first list against
+`apps/cli/tests/component/update_test.zig` asserts the first list against
 `install --help`, and `scripts/tests/test_install_scripts.py` asserts the
 second. The installer documentation names the contract, so removing a flag
 is a visible break.
 
 ## 5. Network
 
-Every transfer is a `curl` run (`src/app/release_fetch.zig`), as in
+Every transfer is a `curl` run (`apps/cli/src/app/release_fetch.zig`), as in
 `install.sh`. So proxies (`https_proxy`, `all_proxy`, SOCKS, `NO_PROXY`),
 retries and timeouts behave the same for both. On Windows, `curl.exe` ships
 with Windows 10 1803 and later. Without curl on PATH, update stops with
@@ -377,8 +385,8 @@ inode, but it reaches the runtime assets again by path:
 | Asset | When it is checked | An old session after the swap |
 |---|---|---|
 | `bin/metacodes` | — | keeps running the old image |
-| formal kernel | hashed against the compiled pin on **every** invocation (`src/formal/runtime.zig:324`) | next formal check fails closed: `checker_hash_mismatch` |
-| project kernel | hashed on every invocation; an active rule bundle re-attests it **every turn** (`src/core/project_rule_bundle.zig:489`) | the next turn is refused: "The project rules refused to start this turn" (`src/repl/loop.zig:985`) |
+| formal kernel | hashed against the compiled pin on **every** invocation (`packages/guard/src/formal/runtime.zig:324`) | next formal check fails closed: `checker_hash_mismatch` |
+| project kernel | hashed on every invocation; an active rule bundle re-attests it **every turn** (`packages/coding/src/core/project_rule_bundle.zig:489`) | the next turn is refused: "The project rules refused to start this turn" (`apps/cli/src/repl/loop.zig:985`) |
 | tinykg CLI, rg | path resolved once, not hash-checked | silently runs the new binary |
 | kgd + tinykgd | hashed once, at service start | keeps serving the old binaries |
 
@@ -390,7 +398,7 @@ has them open.
 
 ### 6.2 Policy
 
-- **Scan.** `src/platform/process_scan.zig` lists processes whose physical
+- **Scan.** `packages/base/src/platform/process_scan.zig` lists processes whose physical
   executable is under `<prefix>/`, each with its parent pid:
 
   | Platform | Process list | Executable path | Parent pid |
@@ -415,7 +423,7 @@ has them open.
 - **The TinyKG service:** stop it, then wait up to 10 s for both of its
   processes to exit, and refuse if either is still alive.
   - POSIX: SIGTERM to the kgd process. Its supervisor handles that by taking
-    tinykgd down cleanly (`src/kg/kgd/runtime.zig:177-180`).
+    tinykgd down cleanly (`packages/coding/src/kg/kgd/runtime.zig:177-180`).
   - Windows: kgd runs windowless, so no console control event reaches it.
     It is ended with `TerminateProcess`, and tinykgd follows on its own when
     its stdin closes. That the real tinykgd exits on stdin EOF was observed on
@@ -440,7 +448,7 @@ has them open.
 
 A session trusts the service whose `expected_build_id` sits in
 `<state>/kg/daemon.json`. The id is a hash over the tinykg and tinykgd
-binaries, among other inputs (`src/kg/kgd/identity.zig`). The installer never
+binaries, among other inputs (`packages/coding/src/kg/kgd/identity.zig`). The installer never
 rewrites it.
 
 Once a release changes the TinyKG bundle, the restarted service reports a new
@@ -466,7 +474,7 @@ Two repairs now cover it, and they write the same value:
    when a session reports `stale_pin`. A session that holds the old pin
    re-reads the file on its next probe. The full rule is
    doc/TINYKG_INTEGRATION.md, "A stale pin"; the L2 tests are the three
-   "stale pin" tests in `tests/component/kgd_e2e_test.zig`.
+   "stale pin" tests in `apps/cli/tests/component/kgd_e2e_test.zig`.
 
 ## 7. Windows
 
@@ -497,7 +505,7 @@ The installer writes in this order:
 5. the SDK;
 6. the self check.
 
-(`src/app/install.zig:164-218`.) A failure part-way leaves the record new and
+(`apps/cli/src/app/install.zig:164-218`.) A failure part-way leaves the record new and
 the manifest old, or both new but with a file missing. The `intact`
 measurement (§4.1 step 3) catches both states, so they are repaired instead
 of reported as up to date.
@@ -542,16 +550,16 @@ under the lock.
 
 | File | Change |
 |---|---|
-| `src/app/update.zig` | options, `planRelease`, `planCheckout`, orchestration. The prefix is injected, so tests need no installed executable |
-| `src/app/release_fetch.zig` | the curl invocations (latest tag, SHA256SUMS, archives) with their policy, the exit-code mapping, SHA256SUMS parsing and asset selection |
-| `src/app/unit_archive.zig` | the restricted tar.gz and zip extractor |
-| `src/platform/process_scan.zig` | the scan from §6.2 on macOS, Linux and Windows, and the stop from §6.2 |
-| `src/app/install.zig` | `update_source` with `--release-base` and `--checkout`; make `isOlder`, the manifest readers and the `intact` measurement public |
-| `src/main.zig` | the subcommand, its usage text and error hints, and the new install options |
+| `apps/cli/src/app/update.zig` | options, `planRelease`, `planCheckout`, orchestration. The prefix is injected, so tests need no installed executable |
+| `apps/cli/src/app/release_fetch.zig` | the curl invocations (latest tag, SHA256SUMS, archives) with their policy, the exit-code mapping, SHA256SUMS parsing and asset selection |
+| `apps/cli/src/app/unit_archive.zig` | the restricted tar.gz and zip extractor |
+| `packages/base/src/platform/process_scan.zig` | the scan from §6.2 on macOS, Linux and Windows, and the stop from §6.2 |
+| `apps/cli/src/app/install.zig` | `update_source` with `--release-base` and `--checkout`; make `isOlder`, the manifest readers and the `intact` measurement public |
+| `apps/cli/src/main.zig` | the subcommand, its usage text and error hints, and the new install options |
 | `scripts/install.sh`, `scripts/install.ps1` | pass `--release-base`, `--checkout` and `-ReleaseBase` to units that know them |
-| `src/app/archive_fixture.zig` | test-only `.tar.gz` and `.zip` writers (and raw tar headers for hard links and devices) |
-| `tests/_harness/update_unit_probe.zig`, `src/install_root.zig` | the fixture unit executable of §11 and the module root that gives it the installer |
-| `tests/component/update_test.zig`, `tests/component/kgd_e2e_test.zig` | the L2 evidence of §11 |
+| `apps/cli/src/app/archive_fixture.zig` | test-only `.tar.gz` and `.zip` writers (and raw tar headers for hard links and devices) |
+| `tests/_harness/update_unit_probe.zig`, `apps/cli/src/install_root.zig` | the fixture unit executable of §11 and the module root that gives it the installer |
+| `apps/cli/tests/component/update_test.zig`, `apps/cli/tests/component/kgd_e2e_test.zig` | the L2 evidence of §11 |
 | `doc/INSTALL_DESIGN.md`, `doc/API.md` (CLI surface), `doc/GETTING_STARTED.md`, `README.md`, `CHANGELOG.md` | document `update` and `update_source`; correct the §4 sentence (§6.1) |
 
 ## 11. Evidence
@@ -570,11 +578,11 @@ Declaration = wiring = L2 (AGENTS.md).
 - `update_source` parsing and keeping;
 - process classification over a synthetic process table.
 
-**L2 (`tests/component/update_test.zig`):** a loopback HTTP server serves a
+**L2 (`apps/cli/tests/component/update_test.zig`):** a loopback HTTP server serves a
 fixture release (`/latest` 302, SUMS, an archive built in the test). The
 fixture unit's `bin/metacodes` is `zig-out/bin/update_unit_probe`, built on
 every platform. Its `install` runs the real installer
-(`src/app/install.zig`, without the doctor self check). Its `sleep` and
+(`apps/cli/src/app/install.zig`, without the doctor self check). Its `sleep` and
 `kgd` modes stand in for a session and for the service with a `tinykgd`
 child. Every invocation is recorded. The tests assert:
 
@@ -594,6 +602,10 @@ child. Every invocation is recorded. The tests assert:
   arguments, and `up_to_date` runs nothing;
 - a running session from the prefix refuses the update, `--ignore-running`
   goes ahead and names it (POSIX), and the service pair is stopped;
+- `--check` names that session (text and `sessions[]`) and the service pid
+  a real run then stops (`services[]`), changes nothing, and leaves
+  `running_sessions` and `stopped_services` empty; with nothing running,
+  all four arrays are empty;
 - the real `install --help` names every flag of the contract, and the real
   `--help` names `update`.
 
@@ -601,7 +613,7 @@ Each wiring point was mutation-checked: dropping `--release-base`, skipping
 the digest comparison, ignoring sessions or the service, skipping the repin,
 or downloading for an up-to-date install each turns a named test red.
 
-**L2, the §6.3 premise** (`tests/component/kgd_e2e_test.zig`): a real service
+**L2, the §6.3 premise** (`apps/cli/tests/component/kgd_e2e_test.zig`): a real service
 refuses a client holding a pin for other binaries, autostart would not start
 one for that state, and `kg install` repins it with the key kept.
 
@@ -627,3 +639,40 @@ checked by hand against GitHub once two releases that ship `update` exist
    §3), and used by later updates.
 4. **Development installs:** rebuilt from the recorded checkout (§4.3);
    `--pull` is opt-in and fast-forward only.
+
+## 13. The update notice (2026-11-21)
+
+An interactive TUI start of a release install offers a newer release, the way
+Codex does. Nothing else checks: `-p`, `-`, `serve`, `--web`, teammates and a
+start whose stdin or stderr is not a terminal skip it, and so do a
+development install (`update_source.kind = checkout`), an installed version
+with a pre-release part, `METACODES_NO_PROBE` and `METACODES_NO_UPDATE_CHECK`.
+
+- **The check runs in the background, once a day.** It asks the install's
+  release base for `/latest` (§5, without curl's messages, which would draw
+  over the TUI) and writes `<state root>/update-check.json`:
+  `checked_at` (unix seconds), `base`, `latest` and `skipped`. A failed check
+  keeps the last `latest` of the same base and waits a day too. Another base,
+  or a clock that went back, checks at once.
+- **The notice reads only that file**, so the session never waits on the
+  network. A `latest` from the install's base that is newer than the installed
+  version and is not `skipped` is offered before the TUI starts:
+
+  ```text
+  metacodes 0.14.0 is available (this install is 0.13.0).
+    1. Update now
+    2. Skip
+    3. Skip until the next version
+  Choice [2]:
+  ```
+
+  `1` runs `metacodes update` (§4.2) in this process, which is not yet a
+  session, and exits after a successful update so the user starts the new
+  version; a failed or refused update says why and the session starts. `3`
+  records the version in `skipped`. Anything else skips it this time.
+
+| File | Change |
+|---|---|
+| `apps/cli/src/app/update_notice.zig` | which installs are offered what, the cache file, the background check |
+| `apps/cli/src/app/release_fetch.zig` | `Fetcher.echo_errors` |
+| `apps/cli/src/main.zig` | the notice before an interactive session, and `metacodes update` from it |

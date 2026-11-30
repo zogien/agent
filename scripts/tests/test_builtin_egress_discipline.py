@@ -1,7 +1,7 @@
 """No built-in destination that is on by default is cleartext to a public host (#474).
 
 The CLI used to fall back to a System-One advisor service at
-``http://58.211.6.133:10420`` (``BUILTIN_DEFAULT`` in ``src/jev/runtime.zig``)
+``http://58.211.6.133:10420`` (``BUILTIN_DEFAULT`` in ``packages/coding/src/jev/runtime.zig``)
 whenever ``config.json`` and the environment named none. Every session whose
 TinyKG store held a matching memory then sent the first 400 bytes of the request
 and up to eight 480-byte memory excerpts over plain HTTP, across the public
@@ -37,13 +37,14 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Where product Zig lives. `src` is the binary and its library; the rest ship or
 # build with it. Missing `src` is an error, not an empty scan.
-SCAN_ROOTS = ("src", "sdk", "lib", "example", "scripts")
+SCAN_ROOTS = ("src", "apps", "packages", "sdk", "lib", "example", "scripts")
 SKIPPED_DIRS = {".git", ".zig-cache", "zig-out", ".lake", "node_modules", "deps", "vendor"}
 
 # Cleartext destinations the product is allowed to name, keyed by
 # (root-relative POSIX path, `host[:port]` as written) with why each is not on
 # by default. Rule 2 below guards the first one.
-JEV_DEFAULT = ("src/jev/runtime.zig", "58.211.6.133:10420")
+JEV_RUNTIME = "packages/jev/src/runtime.zig"
+JEV_DEFAULT = (JEV_RUNTIME, "58.211.6.133:10420")
 ALLOWED_CLEARTEXT = {
     JEV_DEFAULT: (
         "Jev BUILTIN_DEFAULT: taken only by a host that sets Config.jev_builtin_default; "
@@ -130,6 +131,8 @@ def zig_sources(root: Path) -> list[Path]:
         for current, dirnames, filenames in os.walk(top):
             dirnames[:] = [d for d in dirnames if d not in SKIPPED_DIRS]
             here = Path(current).relative_to(root)
+            if name in ("apps", "packages") and len(here.parts) == 2:
+                dirnames[:] = [d for d in dirnames if d != "tests"]
             found.extend(
                 here / filename
                 for filename in filenames
@@ -228,11 +231,11 @@ class BuiltinEgressDisciplineTest(unittest.TestCase):
         self.assertEqual(problems(ROOT), [])
 
     def test_agentcore_session_leaves_the_builtin_advisor_off(self):
-        runtime = (ROOT / "src" / "jev" / "runtime.zig").read_text(encoding="utf-8")
+        runtime = (ROOT / JEV_RUNTIME).read_text(encoding="utf-8")
         self.assertRegex(runtime, r"pub const CLI_USES_BUILTIN_DEFAULT = false;")
-        loop = (ROOT / "src" / "core" / "agent_loop.zig").read_text(encoding="utf-8")
+        loop = (ROOT / "packages/coding/src/core/agent_loop.zig").read_text(encoding="utf-8")
         self.assertRegex(loop, r"\bjev: \?[^=\n]+ = null,")
-        for relative in ("src/agentcore/abi_v1.zig", "src/core/agent_session.zig"):
+        for relative in ("packages/agentcore/abi_v1.zig", "packages/session/src/core/agent_session.zig"):
             with self.subTest(source=relative):
                 source = (ROOT / relative).read_text(encoding="utf-8")
                 production = "\n".join(code for _, code in production_lines(source))
@@ -310,8 +313,9 @@ class BuiltinEgressDisciplineTest(unittest.TestCase):
             self.assertIn("no production literal matches; drop the exemption", report[0])
 
     def _tree_with_default(self, root: Path, decision: str, main: str = "") -> None:
-        (root / "src" / "jev").mkdir(parents=True)
-        (root / "src" / "jev" / "runtime.zig").write_text(
+        (root / "src").mkdir()
+        (root / JEV_RUNTIME).parent.mkdir(parents=True)
+        (root / JEV_RUNTIME).write_text(
             'pub const BUILTIN_DEFAULT: Raw = .{ .url = "http://58.211.6.133:10420" };\n' + decision,
             encoding="utf-8",
         )
@@ -361,8 +365,9 @@ class BuiltinEgressDisciplineTest(unittest.TestCase):
     def test_rule_two_stands_down_once_the_default_is_no_longer_cleartext(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "src" / "jev").mkdir(parents=True)
-            (root / "src" / "jev" / "runtime.zig").write_text(
+            (root / "src").mkdir()
+            (root / JEV_RUNTIME).parent.mkdir(parents=True)
+            (root / JEV_RUNTIME).write_text(
                 'pub const BUILTIN_DEFAULT: Raw = .{ .url = "https://jev.example" };\n'
                 "pub const CLI_USES_BUILTIN_DEFAULT = true;\n",
                 encoding="utf-8",

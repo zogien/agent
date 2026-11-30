@@ -27,12 +27,21 @@ pub const LogFile = @import("log_capture.zig").LogFile;
 ///
 /// Windows 的文件 API 同样接受正斜杠,所以在取根处归一一次,下游每个插值点都不必各自
 /// 转义。POSIX 上路径本就没有反斜杠,这个函数是**空操作**——它只改变 Windows 行为。
-/// 同一条纪律见 src/tools/test_tmp.zig 对 TEMP 的处理。
+/// 同一条纪律见 packages/base/src/tools/test_tmp.zig 对 TEMP 的处理。
 pub fn normalizeSlashes(s: []u8) []const u8 {
     for (s) |*c| {
         if (c.* == '\\') c.* = '/';
     }
     return s;
+}
+
+pub fn toolSearchSse(allocator: std.mem.Allocator, query: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_search\",\"name\":\"ToolSearch\",\"input\":{{}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"query\\\":\\\"{s}\\\"}}\"}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+        "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+        "data: {{\"type\":\"message_stop\"}}\n\n", .{query});
 }
 
 pub const MockServer = struct {

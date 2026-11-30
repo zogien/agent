@@ -19,7 +19,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const core = @import("metacodes-core");
-const fixture = @import("../_harness/agent_session_fixture.zig");
+const fixture = @import("../agent_session_fixture.zig");
 
 const CredentialRun = fixture.CredentialRun(core, core.protocol.ui_event);
 const FINAL_SSE = fixture.final_sse;

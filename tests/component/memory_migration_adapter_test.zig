@@ -1,5 +1,5 @@
 const std = @import("std");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const revision_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const revision_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

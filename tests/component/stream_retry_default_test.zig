@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const agent_loop = cc.agent_loop;
 
@@ -36,7 +36,7 @@ const THINKING_THEN_EOF = START ++
 const TEXT_THEN_ERROR = START ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
     "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"PARTIAL_SENTINEL\"}}\n\n" ++
-    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}\n\n";
 
 /// A tool call whose arguments were still streaming when the body ended.
 const TOOL_ARGS_THEN_EOF = START ++
@@ -233,6 +233,12 @@ const Fixture = struct {
     }
 };
 
+fn expectRestartNudged(first: []const u8, reissue: []const u8) !void {
+    const nudge = agent_loop.RESTART_AFTER_STREAM_CUT;
+    try std.testing.expectEqual(std.mem.count(u8, first, nudge) + 1, std.mem.count(u8, reissue, nudge));
+    try std.testing.expect(reissue.len > first.len);
+}
+
 fn tmpRoot(tmp: *std.testing.TmpDir, buf: []u8) ![]const u8 {
     return harness.normalizeSlashes(buf[0..try tmp.dir.realPath(std.testing.io, buf)]);
 }
@@ -262,9 +268,9 @@ test "issue #461: after a file-writing tool, a response cut after partial text i
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, fx.result.stop_reason);
     // Three model requests: the tool call, the cut answer, its re-issue.
     try std.testing.expectEqual(@as(usize, 3), fx.requests());
-    // The re-issue repeats the second request byte for byte: the tool's result
-    // from the earlier turn is kept, nothing of the cut answer is added.
-    try std.testing.expectEqualStrings(try fx.body(1), try fx.body(2));
+    // The re-issue repeats the second request plus the restart request: the
+    // tool's result from the earlier turn is kept, nothing of the cut answer is added.
+    try expectRestartNudged(try fx.body(1), try fx.body(2));
     try std.testing.expect(std.mem.indexOf(u8, try fx.body(2), "\"tool_use_id\":\"toolu_write\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, try fx.body(2), "PARTIAL_SENTINEL") == null);
     // The tool ran exactly once.
@@ -291,7 +297,7 @@ test "issue #461: a response cut after thinking only is re-issued and its thinki
 
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, fx.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), fx.requests());
-    try std.testing.expectEqualStrings(try fx.body(0), try fx.body(1));
+    try expectRestartNudged(try fx.body(0), try fx.body(1));
     try std.testing.expectEqualStrings(
         "begin 0\n" ++
             "thinking 17\n" ++
@@ -320,27 +326,29 @@ test "issue #461: two distinct model requests in one Run each get their own re-i
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try tmpRoot(&tmp, &root_buf);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "marker-461.md", .data = "x" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "marker-461.md", .data = "reissued-read-result" });
     var input: std.Io.Writer.Allocating = .init(a);
     defer input.deinit();
-    try input.writer.writeAll("{\"pattern\":\"*.md\",\"path\":");
-    try std.json.Stringify.encodeJsonString(root, .{}, &input.writer);
+    const marker = try std.fs.path.join(a, &.{ root, "marker-461.md" });
+    defer a.free(marker);
+    try input.writer.writeAll("{\"file_path\":");
+    try std.json.Stringify.encodeJsonString(marker, .{}, &input.writer);
     try input.writer.writeAll("}");
-    const glob_call = try toolCallSse(a, "toolu_glob", "Glob", input.written());
-    defer a.free(glob_call);
+    const read_call = try toolCallSse(a, "toolu_read", "Read", input.written());
+    defer a.free(read_call);
 
-    // Request 1 is cut, re-issued, and calls Glob; request 2 is cut,
+    // Request 1 is cut, re-issued, and reads the marker file; request 2 is cut,
     // re-issued, and answers.
-    var fx = try Fixture.init(a, &.{ TEXT_THEN_EOF, glob_call, THINKING_THEN_EOF, COMPLETE });
+    var fx = try Fixture.init(a, &.{ TEXT_THEN_EOF, read_call, THINKING_THEN_EOF, COMPLETE });
     defer fx.deinit();
     try fx.run(.{ .root = root });
 
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, fx.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 4), fx.requests());
-    try std.testing.expectEqualStrings(try fx.body(0), try fx.body(1));
-    try std.testing.expectEqualStrings(try fx.body(2), try fx.body(3));
+    try expectRestartNudged(try fx.body(0), try fx.body(1));
+    try expectRestartNudged(try fx.body(2), try fx.body(3));
     try std.testing.expect(!std.mem.eql(u8, try fx.body(1), try fx.body(2)));
-    try std.testing.expect(std.mem.indexOf(u8, try fx.body(3), "marker-461.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try fx.body(3), "reissued-read-result") != null);
     // The first turn's re-issue did not use up the second's: each is the
     // first of its request.
     try std.testing.expectEqual(@as(usize, 2), fx.events.count("retry 1/2 after 0\n"));
@@ -357,7 +365,7 @@ test "issue #461: when both attempts of one request are cut, the Run ends api_er
 
     try std.testing.expectEqual(agent_loop.StopReason.api_error, fx.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), fx.requests());
-    try std.testing.expectEqualStrings(try fx.body(0), try fx.body(1));
+    try expectRestartNudged(try fx.body(0), try fx.body(1));
     try std.testing.expectEqualStrings(
         "begin 0\n" ++
             "text 16\n" ++
@@ -475,6 +483,7 @@ test "issue #461: an attempt that showed nothing is re-issued at once and withou
     const elapsed_ms = @divTrunc(cc.util_time.nowNs() - started, std.time.ns_per_ms);
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, fx.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), fx.requests());
+    try std.testing.expectEqualStrings(try fx.body(0), try fx.body(1));
     try std.testing.expectEqual(@as(usize, 0), fx.events.count("retry "));
     try std.testing.expect(elapsed_ms < 30_000);
 }

@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const OK_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n" ++
@@ -436,9 +436,9 @@ test "L2 #221: Windows request-setup Unexpected is a retried, named connect fail
     try std.testing.expectEqual(@as(u32, 96), injector.remaining); // retried up to the bound
     try std.testing.expectEqual(@as(usize, 0), srv.requestCount());
     const summary = cc.api_last_error.take(&buf) orelse return error.TestExpectedLastError;
-    try std.testing.expect(std.mem.indexOf(u8, summary, "重试 3 次") != null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "gave up after 3 attempts") != null);
     try std.testing.expect(std.mem.indexOf(u8, summary, "ConnectFailed") != null);
-    try std.testing.expect(std.mem.indexOf(u8, summary, "连接被拒绝") != null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "connection refused") != null);
 }
 
 test "L2 #221: request-setup Unexpected elsewhere is not a connect failure" {
@@ -481,7 +481,7 @@ test "L2 #221: a refused connection is retried and the summary names the cause" 
     const expected: anyerror = if (@import("builtin").os.tag == .windows) error.ConnectFailed else error.ConnectionRefused;
     try std.testing.expectError(expected, result);
     const summary = cc.api_last_error.take(&buf) orelse return error.TestExpectedLastError;
-    try std.testing.expect(std.mem.indexOf(u8, summary, "重试 2 次") != null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "gave up after 2 attempts") != null);
     try std.testing.expect(std.mem.indexOf(u8, summary, @errorName(expected)) != null);
 }
 
@@ -532,4 +532,55 @@ test "L2: 永远断 → max_retries 后返 TransientNetwork(不无限循环)" {
 test "L2: retryDelayMs attempt=1 不下溢" {
     const d = cc.client_mod.retryDelayMs(1, 500);
     try std.testing.expect(d >= 500);
+}
+
+test "L2: a provider that rejects cache_control gets the request again without it, for the rest of the session" {
+    const a = std.testing.allocator;
+    const rejected =
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Anthropic feature at \\\"cache_control\\\" (top-level field) is not supported when converting /v1/messages to an OpenAI-compatible upstream\"}}";
+    const bodies = [_][]const u8{ rejected, OK_SSE, OK_SSE };
+    const statuses = [_][]const u8{ "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" };
+    var srv = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = mkClient(a, io_runtime.io(), url);
+    defer client.deinit();
+
+    const empty: []const cc.types_mod.ApiMessage = &.{};
+    var first = try client.sendMessageStream(empty, null, null);
+    try drainStream(&first);
+    first.deinit();
+    var second = try client.sendMessageStream(empty, null, null);
+    try drainStream(&second);
+    second.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(0).?.raw, "\"cache_control\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.raw, "\"cache_control\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(2).?.raw, "\"cache_control\"") == null);
+}
+
+test "L2: any other 400 is not resent" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startRepeatingStatus(
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"A parameter specified in the request is not valid\"}}",
+        "HTTP/1.1 400 Bad Request",
+        "",
+    );
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = mkClient(a, io_runtime.io(), url);
+    defer client.deinit();
+
+    const empty: []const cc.types_mod.ApiMessage = &.{};
+    try std.testing.expectError(error.HttpError, client.sendMessageStream(empty, null, null));
+    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
 }

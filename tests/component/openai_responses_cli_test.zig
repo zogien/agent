@@ -1,7 +1,7 @@
 //! CLI flags and terminal diagnostics for the Responses protocol.
 const std = @import("std");
-const cc = @import("metacodes-core").test_support;
-const failure_fixture = @import("../_harness/openai_responses_failure.zig");
+const cc = @import("cc");
+const failure_fixture = @import("../openai_responses_failure.zig");
 
 // ── flag/env 面:--openai-protocol 解析(声明=接线)────────────────────────────
 

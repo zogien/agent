@@ -2327,25 +2327,9 @@ static napi_value unlock_file(napi_env env, napi_callback_info info) {
 }
 
 static napi_value load_locked(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
+    size_t argc = 1;
+    napi_value argv[1];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    if (g_api == NULL) {
-        owned_t rg = {0};
-        if (argc == 2 && !get_string(env, argv[1], &rg)) return NULL;
-        if (rg.ptr) {
-#ifdef _WIN32
-            int failed = _putenv_s("RG_BIN", (const char *)rg.ptr);
-#else
-            int failed = setenv("RG_BIN", (const char *)rg.ptr, 1);
-#endif
-            free(rg.ptr);
-            if (failed) {
-                napi_throw_error(env, "LOAD_FAILED", "cannot configure bundled ripgrep");
-                return NULL;
-            }
-        }
-    }
     owned_t path;
     if (!get_string(env, argv[0], &path)) return NULL;
     if (path.ptr == NULL) {

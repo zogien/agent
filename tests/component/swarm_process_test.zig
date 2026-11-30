@@ -5,7 +5,7 @@
 //! 在带 live MockServer 线程的组件测试里 fork() 多线程进程不安全,须用干净的进程 harness。
 
 const std = @import("std");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 const pfs = @import("platform").fs; // 可移植文件 IO(std.c.open 的 O 在 Windows 是 void)
 
 const tp = cc.swarm_teammate_process;
@@ -21,7 +21,7 @@ var g_mock_cwd_len: usize = 0;
 /// flag 按**字节**存,不存 slice:`extra_flags` 由 spawnTeammateProcess 在栈上组装,
 /// 断言发生在它返回之后。今天元素恰好都是静态字面量所以存 slice 也不会崩,但那是巧合,
 /// 不是契约——将来有人改成堆上拼的 flag,存 slice 的测试就读到已释放内存了。
-var g_mock_flags: [8][64]u8 = undefined;
+var g_mock_flags: [8][128]u8 = undefined;
 var g_mock_flag_lens: [8]usize = undefined;
 var g_mock_flags_len: usize = 0;
 
@@ -63,7 +63,7 @@ test "L2 SW6 D: 无 worktree base 时 lead-spawn 接线(登记 member=process + 
     defer sw.deinit();
 
     g_mock_name_len = 0;
-    const pid = try tp.spawnTeammateProcess(&sw, "worker", "", "", "", "0123456789abcdef01234567", null, &mockSpawn, true);
+    const pid = try tp.spawnTeammateProcess(&sw, "worker", "", "", "", "", "0123456789abcdef01234567", null, &mockSpawn, true);
     try std.testing.expectEqual(@as(i64, 99999), pid);
     // mock 收到 name。
     try std.testing.expectEqualStrings("worker", g_mock_name[0..g_mock_name_len]);
@@ -93,7 +93,7 @@ test "L2 SW6 D2: 保留名 team-lead 不能 spawn 进程外" {
     try team.save(a, &tf, team.configPath(home, "proj", &pbuf));
     var sw = swctx.SwarmContext{ .allocator = a, .session = test_session, .state_root = home, .team_sanitized = try a.dupe(u8, "proj") };
     defer sw.deinit();
-    try std.testing.expectError(error.ReservedName, tp.spawnTeammateProcess(&sw, "Team-Lead", "", "", "", "0123456789abcdef01234567", null, &mockSpawn, true));
+    try std.testing.expectError(error.ReservedName, tp.spawnTeammateProcess(&sw, "Team-Lead", "", "", "", "", "0123456789abcdef01234567", null, &mockSpawn, true));
 }
 
 test "L2 SW6: process teammate rejects a parent session different from swarm routing" {
@@ -111,7 +111,7 @@ test "L2 SW6: process teammate rejects a parent session different from swarm rou
     defer sw.deinit();
     try std.testing.expectError(
         error.SessionMismatch,
-        tp.spawnTeammateProcess(&sw, "worker", "", "", "", "fedcba987654321001234567", null, &mockSpawn, true),
+        tp.spawnTeammateProcess(&sw, "worker", "", "", "", "", "fedcba987654321001234567", null, &mockSpawn, true),
     );
     var cfg: [std.fs.max_path_bytes]u8 = undefined;
     var after = team.load(a, team.configPath(home, "proj", &cfg)) orelse return error.NoConfig;
@@ -258,7 +258,7 @@ test "L2: lead LSP and preview settings reach the teammate process" {
     const Features = cc.types_mod.PreviewFeatures;
     for ([_]struct { lsp: bool, preview: Features, flag: ?[]const u8 }{
         .{ .lsp = true, .preview = .none, .flag = null },
-        .{ .lsp = true, .preview = .all, .flag = "--preview=execute_code,teamwork,comment_guard" },
+        .{ .lsp = true, .preview = .all, .flag = "--preview=execute_code,teamwork,comment_guard,background_watchdog,monitor_events" },
         .{ .lsp = false, .preview = .none, .flag = null },
         .{ .lsp = false, .preview = .{ .comment_guard = true }, .flag = "--preview=comment_guard" },
     }) |scenario| {
@@ -275,7 +275,7 @@ test "L2: lead LSP and preview settings reach the teammate process" {
         sw.preview = scenario.preview;
 
         g_mock_flags_len = 0;
-        _ = try tp.spawnTeammateProcess(&sw, "worker", "", "", "", "0123456789abcdef01234567", null, &mockSpawn, scenario.lsp);
+        _ = try tp.spawnTeammateProcess(&sw, "worker", "", "", "", "", "0123456789abcdef01234567", null, &mockSpawn, scenario.lsp);
         // 两侧都断言:开着时不得平白多塞 flag,关着时必须带上。
         try std.testing.expectEqual(!scenario.lsp, mockSawFlag("--no-lsp"));
         try std.testing.expect(mockSawFlag("--no-preview"));

@@ -1,7 +1,7 @@
 //! Regression coverage for the swarm config/mailbox replace/read race.
 
 const std = @import("std");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const team = cc.swarm_team;
 

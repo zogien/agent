@@ -9,7 +9,7 @@ Electron main process.
 const { Runtime } = require('@zogien/agent-sdk');
 
 async function summarize(model) {
-  const runtime = new Runtime({ tools: ['Read', 'Glob', 'Grep'] });
+  const runtime = new Runtime({ tools: ['Read'] });
   try {
     const session = runtime.session(model, { provider: 'anthropic', workspace: '.' });
     return await session.run('Summarize the repository in three lines.');

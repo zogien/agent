@@ -12,7 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const iv = cc.isolated_verifier;
 const gate_mod = cc.check_gate;

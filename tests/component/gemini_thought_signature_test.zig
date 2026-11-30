@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 
 const gemini = cc.api_gemini;
 const types = cc.types_mod;

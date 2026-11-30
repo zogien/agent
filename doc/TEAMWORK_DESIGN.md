@@ -2,7 +2,7 @@
 
 > 状态:阶段 0(共享类型、配置、运行目录、预算账本)、内置 reviewer(评审结果契约、证据核验、
 > open-issues 台账,§6)与 seat 驱动(metacodes 子 agent、Claude Code 子进程、写入隔离,§7)已落地于
-> `src/teamwork/`;runtime 编排、独立完成审计与合回已接入,见 §10。用户入口与 MCP Manager 的
+> `packages/teamwork/src/`;runtime 编排、独立完成审计与合回已接入,见 §10。用户入口与 MCP Manager 的
 > 使用方式以 [API.md](API.md) 与 [TEAMWORK_MCP.md](TEAMWORK_MCP.md) 为准。
 > 来源:umbrella issue #514 及子 issue #515–#525。工作方式借鉴 Google Antigravity 的
 > `/teamwork` 预览功能(先批准再开跑、写的人不验、完成必须审计、状态全部落盘);本文与代码中的
@@ -41,7 +41,7 @@ artifact CAS)。
 
 ## 2. worker 契约
 
-`src/teamwork/types.zig` 中的 `SeatDriver` 是所有 harness 的统一接口:
+`packages/teamwork/src/types.zig` 中的 `SeatDriver` 是所有 harness 的统一接口:
 
 ```zig
 pub const SeatPaths = struct { packet: []const u8, handoff: []const u8, workspace: []const u8 };
@@ -83,7 +83,7 @@ pub const SeatOutcome = union(enum) { finished: Handoff, failed: SeatError, budg
 
 ## 3. 配置
 
-`src/teamwork/config.zig`,三步都是纯函数:
+`packages/teamwork/src/config.zig`,三步都是纯函数:
 
 1. `parse(arena, text, diag) ParseError!Layer` / `parseValue(arena, std.json.Value, diag)`:
    把一个来源的 `teamwork` 对象解析成 `Layer`(每个字段都可缺省)。
@@ -117,6 +117,19 @@ pub const SeatOutcome = union(enum) { finished: Handoff, failed: SeatError, budg
 `check_command`(可选,顶层)是宿主钉住的检查命令,`Config.Enabled.check_command: ?CheckCommand`。
 runtime 用它核验 reviewer 的批准(§6.2);各层逐字段覆盖,与其他标量相同。
 
+`candidates`(可选,顶层,#525)开启并行候选:整数 N(1–4,1 即不开启)让每个候选都用
+`seats.implementer`;数组(2–4 项,每项与 seat 对象同格式)给每个候选单独的 implementer seat,
+可以混用 harness。开启时必须同时给 `candidate_estimate_usd`(一个候选的预估花费),runtime 在
+启动前检查 N 倍预估不超过剩余预算(§10.1)。`seats.judge` 配置择优的 judge seat,默认 metacodes。
+两个字段由高层整体覆盖低层。结果是 `Config.Enabled.candidates`(`slice()` 给出每个候选的
+`SeatSpec`)与 `candidate_estimate_usd`。没有候选的配置,配置指纹与引入候选之前逐字节相同,
+旧运行照常恢复。
+
+`manager_budget_usd`(可选,顶层,#545)是外部 Manager 的美元额度,从 `budget_usd` 中划出。
+`seats.manager` 配成 `claude_code` 时必须给出,且只能用 `cost` 预算;此时 runtime 自己启动这个
+Manager(§10.2)。Manager 为默认 `metacodes` 时即内置确定性 SWE loop,不能写这个字段。没有这个
+字段的配置,配置指纹与引入它之前逐字节相同。
+
 **校验规则**(每条一个 error,各有单元测试):
 
 | 规则 | error |
@@ -135,13 +148,17 @@ runtime 用它核验 reviewer 的批准(§6.2);各层逐字段覆盖,与其他�
 | `budget_usd` 不是有限正数 | `InvalidBudget` |
 | `check_command` 为空白、超过 1024 字节或含 NUL | `InvalidCheckCommand`(空字符串在解析阶段即 `WrongType`) |
 | reviewer 是外部 harness 却没有 `check_command`(其工具调用不可观测,批准将永远无法核验) | `ExternalReviewerWithoutCheck` |
+| `candidates` 为 0 或大于 4,或数组少于 2 项、多于 4 项 | `InvalidCandidates` |
+| 有两个以上候选却没有 `candidate_estimate_usd` / 有它却没有候选 / 它不是有限正数 | `CandidateEstimateMissing` / `CandidateEstimateWithoutCandidates` / `InvalidCandidateEstimate` |
+| 外部 Manager 没有 `manager_budget_usd` / 内置 Manager 却有它 / 它不是小于 `budget_usd` 的有限正数 | `ManagerBudgetMissing` / `ManagerBudgetWithoutExternalManager` / `InvalidManagerBudget` |
+| 外部 Manager 是 `wallclock_only`(花费未知,不能当作零) | `ExternalManagerWallclockOnly` |
 
 即使 `enabled` 为假,所有 seat 也照样校验,坏配置在启动时就报错。`Diagnostic` 记录出错的
 角色和字段。类型层面同样排除了非法状态:`HarnessConfig = union(Harness) { metacodes, claude_code: ExternalHarness }`,
 metacodes seat 根本没有放 `command` 的位置;`BudgetEnforcement.wallclock_only` 自带
 `WallclockLimit`。
 
-**CLI 接线**:`src/teamwork/command.zig` 从 `<state root>/config.json` 读出
+**CLI 接线**:`packages/teamwork/src/command.zig` 从 `<state root>/config.json` 读出
 `teamwork` 成员交给 `config.parseValue`,仓库根目录 `.metacodes/teamwork.json`
 交给 `config.parse`,再叠加 CLI Layer,经 `merge` / `validate` 后才启动 App。
 入口是 `metacodes teamwork run --request-file <file> --approve --budget-usd <cap>`;
@@ -149,10 +166,11 @@ metacodes seat 根本没有放 `command` 的位置;`BudgetEnforcement.wallclock_
 `--config-json` 可覆盖 seat 的 harness/model/effort;`--max-rounds` 与
 `--check-command` 接入 runtime 的真实 dispatch cap / pinned check。
 
-CLI 使用确定性 SWE manager 和请求文件,`--approve` 直接批准请求文件,不执行 interviewer;
-manager 的外部 harness 或 model/effort 配置明确拒绝。
+CLI 使用请求文件,`--approve` 直接批准请求文件,不执行 interviewer。Manager 默认是确定性
+SWE loop(不接受 model/effort);`seats.manager` 为 `claude_code` 时由 runtime 启动外部 Manager
+(§10.2)。`teamwork mcp` 拒绝外部 `seats.manager`(`UnsupportedManager`):那里 MCP 客户端就是 Manager。
 
-**请求参数段与面试(#518)**:`src/teamwork/interview.zig`。请求开头可以有若干方括号参数段:
+**请求参数段与面试(#518)**:`packages/teamwork/src/interview.zig`。请求开头可以有若干方括号参数段:
 `[skip-interview]` 与 `[seats=<role>:<harness>[:<model>],...]`。`parseSegments` 去掉参数段,
 其余文本即待批准文本;没有前导 `[` 时原样使用。`seats` 是只对本次运行生效的配置层,位于
 项目配置之上、CLI 覆盖之下。未知、重复、未闭合或格式错误的参数段直接报错,不当作请求文本。
@@ -178,20 +196,25 @@ pending receipt 只展示不结算。`teamwork mcp` 复用批准门禁,由
 
 ## 4. 运行目录
 
-`src/teamwork/run_dir.zig`,根在**工作区之外**:
+`packages/teamwork/src/run_dir.zig`,根在**工作区之外**:
 
 ```
 <state_root>/teamwork/<run_id>/
   ORIGINAL_REQUEST.md     只写一次;审计的基准(用户批准后才写)
   interview/              面试期间的临时快照 worktree,面试结束即删(#518)
   budget.jsonl            预算账本(§5)
+  budget.jsonl.hold       外部 Manager 的额度保留(§5、§10.2),结算后删除
+  manager-relay.sh        外部 Manager 的 MCP 中继脚本(§10.2),runtime 写
   open_issues.json        评审发现台账(#517),初始为 []
+  candidates/candidate-<n>/  并行候选各自的 worktree(#525);选中后只留选中的那个
+  judging/                judge 的工作目录:合格候选的 candidate-<n>.diff 与 candidate-<n>.review.json
   seats/<seat_id>/
     packet.md             runtime 写
     handoff.md            seat 写
     progress.md           seat 写
   seat-status/<id>.json   runtime 写:{seat_id, role, harness, status}，不在 worker 可写目录内
     review.json           reviewer seat 写(§6.1)
+    judgment.json         judge seat 写(§10.1)
     open_issues.json      runtime 写给本 seat 的台账只读副本(§6.3)
     harness.log           Claude Code 驱动写:CLI 的 stderr 与兼容性诊断(§7.4)
 ```
@@ -208,7 +231,7 @@ pending receipt 只展示不结算。`teamwork mcp` 复用批准门禁,由
   `recorded`(含 `has_handoff`),读不出的(建目录后、首次写 status 前崩溃,或记录被破坏、
   记录里的 seat_id 与目录不符)给出 `damaged`,由 runtime 决定重新登记还是放弃;临时文件和
   非法名字忽略。结果按 seat id 排序。
-- 所有带路径的文件操作都经 `src/platform/fs.zig` 与 `src/platform/dir.zig`。
+- 所有带路径的文件操作都经 `packages/base/src/platform/fs.zig` 与 `packages/base/src/platform/dir.zig`。
 
 **缓存契约**:run id、时间戳和运行目录的绝对路径都不进入 metacodes 发给 provider 的字节。
 packet 引用同一运行里的其他文件时,用相对于 seat 目录的路径(`seat_relative_original_request`
@@ -219,7 +242,7 @@ packet 引用同一运行里的其他文件时,用相对于 seat 目录的路径
 
 ## 5. 预算账本
 
-`src/teamwork/ledger.zig`,`budget.jsonl` 每行一条:
+`packages/teamwork/src/ledger.zig`,`budget.jsonl` 每行一条:
 
 ```json
 {"seat_id":"implementer-1","harness":"claude_code","usd":0.42,"wallclock_ms":61000,"source":"harness_reported"}
@@ -235,7 +258,7 @@ packet 引用同一运行里的其他文件时,用相对于 seat 目录的路径
 - `Ledger.load` 从磁盘重新求和。最后一行没有换行符说明追加时崩溃:丢弃并把文件截断到最后一个
   完整行,保证下一次追加从新行开始;**完整行**解析失败则不是崩溃产物,返回 `CorruptLedger`
   (预算数据宁可停也不猜)。
-- `remainingUsd()` 是 metacodes seat 子 agent 的 `cost_budget_usd`(`src/core/subagent.zig`),也是
+- `remainingUsd()` 是 metacodes seat 子 agent 的 `cost_budget_usd`(`packages/coding/src/core/subagent.zig`),也是
   Claude Code seat 的 `--max-budget-usd`(§7)。
 - 账本只有 runtime 写,不是线程安全的,由 runtime 串行化。
 
@@ -246,13 +269,19 @@ packet 引用同一运行里的其他文件时,用相对于 seat 目录的路径
 入账并停止继续花费;若完成记账已落盘则只清理旧预留,不重复扣除。显式 `wallclock_only` 仍然
 只承诺时间上限。成本模式下,缺少有效结果/花费报告不会被当作零花费后继续重试。
 
+外部 Manager(§10.2)与 worker 同时运行,所以它的额度是另一份回执 `budget.jsonl.hold`
+(`Ledger.hold`),写法与 pending 相同(临时文件 fsync 后不覆盖地安装)。持有期间这笔额度不计入
+`remainingUsd()`,worker 和审计都用不到;`isExhausted()` 按已花加保留计算。Manager 的记账结算并
+删除它;重开时没有结算的保留按 `reserved` 全额入账一次,之后的重开不再重复扣除。额度必须给其他
+seat 留下余量,否则 `BudgetExhausted`。
+
 ## 6. 内置 reviewer 与 open-issues 台账(#517)
 
-`src/teamwork/reviewer.zig` 与 `src/teamwork/issues.zig`。reviewer seat 可以是任何 harness;
+`packages/teamwork/src/reviewer.zig` 与 `packages/teamwork/src/issues.zig`。reviewer seat 可以是任何 harness;
 评审是否成立由 runtime 按机制判定,不看 seat 自己怎么说。
 
 **内置、不可被遮蔽**:宪章 `reviewer.charter` 是编译期常量(原创文本),`charterSha256()` 供运行
-记录;工具为 `Read`、`Grep`、`Glob`、`Bash`(`reviewer.tools`)。teamwork seat 从不经过
+记录;工具为 `Read`、`Bash`(`reviewer.tools`)。teamwork seat 从不经过
 `AgentDef` 查找(同 [ISOLATED_VERIFIER_DESIGN.md](ISOLATED_VERIFIER_DESIGN.md) §2),所以项目里
 名为 `reviewer` 的 agent 只影响 `Agent` 工具,不影响 teamwork 评审;有单元测试固定这一点。
 
@@ -333,7 +362,7 @@ packet:原始请求的相对路径、钉住的检查命令、未解决问题、`
 
 ## 7. seat 驱动(#515、#519、#520、#521)
 
-`src/teamwork/drivers/`。`factory.zig` 是唯一按 harness 分派的地方:
+`packages/teamwork/src/drivers/`。`factory.zig` 是唯一按 harness 分派的地方:
 
 ```zig
 pub const Deps = struct { metacodes: metacodes.Deps, claude_code: claude_code.Options };
@@ -369,7 +398,7 @@ pub fn forSeat(spec: *const SeatSpec, deps: Deps, binding: common.Binding) Drive
   (`drivers_test` 断言两次运行只有这一项不同)。seat 目录的真实路径和 cwd 由 CLI 自己写进它生成的
   环境消息,再加上它自己的日期、git 状态等;这些内容和 CLI 的 transcript 由 Claude Code 生成,
   runtime 不控制,也不保证它们跨运行稳定。
-- **宪章**(`charters.forRole(role)`):interviewer、implementer、manager 为原创文本;reviewer 即
+- **宪章**(`charters.forRole(role)`):interviewer、implementer、manager、judge 为原创文本;reviewer 即
   `reviewer.charter`(§6);verifier 是标明的占位,真正的宪章在 verifier 模块(#516)。
   两种 harness 都收到同一角色宪章(Claude Code 通过 `--append-system-prompt`)。
   `charters.digest(role)` 是编译期 SHA-256,runtime 将其写入控制器的 seat 状态文件,恢复时保留。
@@ -403,9 +432,11 @@ ledger.remainingUsd()`;`spec.model`/`spec.effort` 作为覆盖。用量经 `Writ
 Linux 上 implementer seat 的 Bash 跑在 bubblewrap 里:根目录只读挂载,工作区和 seat 目录按物理路径可写绑定。
 macOS 和 Linux 均只提供本次调用的私有临时目录。原仓库和控制器文件位于系统临时目录时也受保护。
 
-Windows,以及没有可用 bwrap(未安装、或内核/容器不允许所需命名空间)的 Linux,在模型请求前
-即拒绝 seat,不会因探测失败而把原生文件操作切换成无沙箱模式。Read/Write/Edit 等原生文件工具
-经 `metacodes-fs-helper` 在沙箱内打开文件;Grep/Glob 的搜索命令也经过相同边界。
+Windows 上 teamwork 不启动:`teamwork run`/`resume`/`mcp`、REPL `/teamwork` 与
+`Run.start`/`Run.reopen` 在写入任何运行状态前返回 `UnsupportedPlatform`(Windows 没有 seat
+沙箱后端,也不计算批准、审计与合回所绑定的工作区树 id)。没有可用 bwrap(未安装、或内核/容器
+不允许所需命名空间)的 Linux,在模型请求前即拒绝 seat,不会因探测失败而把原生文件操作切换成无沙箱模式。Read/Write/Edit 等原生文件工具
+经 `metacodes-fs-helper` 在沙箱内打开文件。
 两个后端都允许写工作区(构建缓存),所以对非 implementer seat,Bash 挡不住对工作区
 的改动;reviewer 仍由工作区树 id 检查兜底。完整边界见 [沙箱执行](SANDBOX_DESIGN.md)。
 
@@ -480,9 +511,9 @@ Windows,以及没有可用 bwrap(未安装、或内核/容器不允许所需命�
 `src/lib.zig` 导出 `teamwork_types`、`teamwork_config`、`teamwork_run_dir`、`teamwork_ledger`、
 `teamwork_issues`、`teamwork_reviewer`、`teamwork_charters`、`teamwork_drivers`(`drivers/factory.zig`)、
 `teamwork_runtime`、`teamwork_swe_loop`、`teamwork_audit`、`teamwork_merge_back`、
-`teamwork_verifier_auditor`、`teamwork_mcp_server` 与 `teamwork_interview`
+`teamwork_verifier_auditor`、`teamwork_mcp_server`、`teamwork_progress`、`teamwork_interview` 与 `teamwork_judge`
 (与 swarm 子系统相同的方式);`stub_driver.zig` 与 `drivers/drivers_test.zig` 只由测试引用。单元测试同时进入
-`zig build test:units`(`src/main.zig` 的测试根)与 `zig build test:lib`。
+`zig build test:units`(`apps/cli/src/main.zig` 的测试根)与 `zig build test:lib`。
 
 ## 9. 不做
 
@@ -503,15 +534,17 @@ Manager 只驱动 `dispatch(implementer/reviewer)`、`status`、`requestCompleti
 approved -> implementing -> reviewing -> review_approved -> auditing -> merging -> done
                ^               |              |               |
                +-- 修改/拒绝 ---+              +-- 过期 -> reviewing
-               +------------------------- 第一次审计失败 --------+
+               +------------------- 第一次审计 FAIL / UNVERIFIED ---+
 ```
 
 每个角色最多派 `max_rounds` 个 seat(默认 3)。reviewer 的结论经过工具调用记录、台账与固定
 检查命令核验;批准绑定工作区树 id。审计前树变了就重新评审,审计后树变了就终止。
 `VerifierAuditor` 在与批准树一致的独立快照上执行固定检查,然后调用 `core/isolated_verifier.verify`。
 审计请求用 `$WORKSPACE` 标识候选快照,不会包含生成的快照路径。只有绑定到批准树的 PASS 才合回,
-FAIL 第一次进入修复轮、第二次失败终止;
-UNVERIFIED 与 unavailable 均不会放行。审计花费必须成功写入预算账本。
+FAIL 第一次进入修复轮;UNVERIFIED 第一次进入 leads 轮:报告里 verifier 收集的证据和未能确认的项
+作为线索写进下一轮 implementer 与 reviewer 的 packet。两种情况下第二次审计仍不是 PASS 都终止
+(`audit_failed` / `audit_unverified`),不合回;unavailable 直接终止。UNVERIFIED 与 unavailable
+均不会放行。审计花费必须成功写入预算账本。
 
 `merge_back.mergeBack` 生成二进制补丁,比较用户从启动以来的改动与候选改动。两者修改相同或
 包含关系的路径时停在 `merge_conflict`,保留工作区、worktree、`merge.patch` 与冲突列表。
@@ -521,6 +554,19 @@ UNVERIFIED 与 unavailable 均不会放行。审计花费必须成功写入预�
 `runtime.lock` 的内核锁保证同一个运行只有一个控制进程,第二次恢复返回 `RunBusy`。
 `run.json` 原子记录批准配置、状态、树 id、轮数、审计次数与配置 SHA-256。首次 checkout 中断时可以用同一运行 ID 恢复。
 恢复时必须提供相同的预算、seat/harness/model、固定检查和有效权限配置,否则 `ConfigurationChanged`。
+美元预算用完是暂停:运行停在 `budget_exhausted`,`run.json` 的 `detail` 记下停在哪个阶段
+(`{"resume":"implementing"}`;评审已批准或审计中则为 `review_approved` 加树 id;候选阶段停下为
+`approved`)。worktree 和账本都保留,停下的审计不计入审计次数。候选阶段续跑时,已有结论的候选
+(通过或未通过,连同通过时的 reviewer seat)保留,未完成的候选在原 worktree 里接着做(implementer
+已完成的只重跑 reviewer),之后照常择优。新上限扣掉外部 Manager 的额度(`manager_budget_usd`)后不够未完成候选的预估费用,
+或不够留出这份额度时 `CapNotRaised`,
+运行保持暂停;续跑的候选 seat 仍受原批准的每角色派发次数限制,超出即 `rounds_exhausted`。`wallclock_only` seat 用完时间也停在 `budget_exhausted`,
+但 `detail` 为 null:提高美元上限解决不了,不能续跑。外部 Manager 还持有额度时,停下后仍保留运行锁,
+等 `finishManager` 结算完才释放,续跑不会把同一笔额度再按预留扣一次。只有用户显式批准更高上限
+(`teamwork resume <id> --approve --budget-usd <新上限>`,即 `Run.reopenWithCap`)才能回到那个阶段继续:
+新上限必须大于原上限且大于已花加保留,否则 `CapNotRaised`;运行不是可续跑的预算暂停时
+`NotResumable`。之前的花费照旧算在新上限里,`run.json` 改存新上限及其指纹;不带 `--budget-usd`
+的恢复和项目配置都不会改上限。续跑仍要经过评审、审计,才会合回。
 控制器的 seat 状态文件记录宪章 SHA-256 并在恢复后保留。崩溃时未完成的 seat
 记为 interrupted;如果丢失了付费结果,先按预算预留规则停止。中断的审计可以在预算允许时重跑,
 中断的合回停下交由用户检查。
@@ -528,19 +574,124 @@ UNVERIFIED 与 unavailable 均不会放行。审计花费必须成功写入预�
 L2 测试在临时 git 仓库驱动真实 worktree、账本与合回,覆盖成功交付、跨轮问题、过期批准、两次
 审计失败、预算中止、冲突保留、恢复与配置变更拒绝。模型调用均用脚本化 provider/假 CLI。
 
+### 10.1 并行候选与择优(#525)
+
+配置了 `candidates` 的运行在 `Run.start` 时不建单线 worktree。`start` 在写任何文件前读出运行目录
+里的预算账本(面试的花费也在其中),候选数乘以 `candidate_estimate_usd` 超过剩余额度即返回
+`CandidateBudgetExceeded`,不写 `ORIGINAL_REQUEST.md`、`run.json`,不启动任何 seat。
+
+`Run.runCandidates()` 只能在 `approved` 调用(之前 `dispatch` 返回 `CandidatesPending`),再检查
+一次预估,然后进入 `candidates` 阶段,按顺序处理每个候选:
+
+1. 在 `candidates/candidate-<n>` 从启动快照建 worktree;
+2. 以该候选的 seat 跑 implementer,再跑 reviewer。评审照常核验(观测到的 Bash、固定检查重跑、
+   零修改),但用候选自己的空台账,不写运行的 `open_issues.json`;
+3. 批准且核验通过的候选为 `approved`(记下批准的树),其余为 `rejected`。
+
+seat 按顺序运行:预算账本一次只预留一个付费 seat(§5)。候选的 implementer 与 reviewer 共用
+`implementer-<k>` / `reviewer-<k>` 序号;每个角色的派发上限因此是 `max_rounds + N - 1`,即全部
+候选算作一轮。预算耗尽或取消时运行照常结束。
+
+没有候选通过时运行以 `no_candidate_approved` 结束,不跑 judge,候选 worktree 保留。否则 runtime
+在 `judging/` 放入每个合格候选的 `candidate-<n>.diff`(相对启动快照)和 review 副本,派出
+judge seat(宪章原创,工具同其他只读角色)。packet 列出每个候选和 runtime 核验过的事实,
+只写 `candidate-<n>` 与相对文件名,不含 run id、路径和时间。judge 写 `judgment.json`:
+
+```json
+{"selected": "candidate-2", "eliminated": [{"candidate": "candidate-1", "reason": "..."}]}
+```
+
+`judge.parse` 严格校验:`selected` 必须是合格候选;其余每个候选恰好出现一次,理由非空且不超过
+1000 字节。不合格的 judgment 记为 `judgment.invalid`,在 judge 的派发上限内换新 judge seat 重来;
+到上限即 `rounds_exhausted`。
+
+选中后,未选中的已批准候选记为 `eliminated`,其余 worktree 都删除,选中的 worktree 成为运行的
+worktree,运行进入 `review_approved`(批准的树)。之后与单线运行相同:`requestCompletion` 复核
+批准、审计(#516)、合回(#523)。所以只有选中的候选会被审计和合回;审计失败的修复轮也在它的
+worktree 里进行。
+
+每个未选中的候选生成一条 TinyKG `lesson`(`kg/lesson.zig`):头部 `verdict=failed task=- run=<run id>`,
+`holds_when` 是请求首行,`uncertain` 写 runtime 核验过的事实,`lesson` 写 judge 的理由。runtime
+按 `KgRemember` 对学习轮的同一条准入规则检查:信封可解析、头部与宿主绑定一致、单次至多 4 条,
+通过后才交给 `Deps.pitfalls`。CLI 与 REPL 接到 `App.kg`;KG 不可用时跳过,不影响运行。
+
+`run.json` 记录每个候选的状态和批准的树。选中后恢复时,worktree 指向选中的候选;在 `candidates`
+阶段崩溃的运行恢复为 `failed(candidates_interrupted)`。快照的 `candidates` 字段(MCP、
+`teamwork.snapshot`、TUI 面板)显示每个候选的状态。MCP manager 用 `teamwork_run_candidates`。
+
+### 10.2 外部 Manager(#545)
+
+`seats.manager` 为 `claude_code` 时,`manager.drive(run, options)` 代替 `swe_loop.drive`;CLI 的
+`teamwork run` / `resume` 与 REPL 的 `/teamwork` 都经这个入口。worker 各 seat 的 harness 照常
+独立配置,与 Manager 的 harness 无关。顺序:
+
+1. `Run.openManager` 登记 `manager-<n>` seat,写 packet(固定说明加批准的请求原文,不含 run id、
+   路径和时间)。剩余额度不大于 `manager_budget_usd` 时运行以 `budget_exhausted` 结束;Manager
+   seat 数同样受 `max_rounds` 限制。
+2. 在 Manager 的沙箱里做兼容性探测(`--version`、`--help` 含 `manager_required_help_text`)。
+   不通过时 seat 为 `failed`,运行以 `failed(manager_unavailable)` 结束,不花钱。
+3. 在 seat 目录建两个 FIFO `mcp.in` / `mcp.out`,控制器以读写方式打开,在运行目录写
+   `manager-relay.sh`。Manager 的 MCP 配置只有一个 stdio 服务 `teamwork`:`/bin/sh
+   manager-relay.sh <mcp.in> <mcp.out>`,中继把 Manager 的请求原样送进 FIFO、把应答送回。
+4. `Run.holdManager` 写入额度保留(§5),之后才启动 Manager:
+   ```
+   <command> -p <manager_bootstrap> --output-format stream-json --verbose
+     --permission-mode default --permission-prompts none --no-session-persistence
+     [--model <m>] [--effort <e>] --max-budget-usd <manager_budget_usd>
+     --append-system-prompt <manager 宪章> --strict-mcp-config --mcp-config <上面的配置>
+     --allowedTools mcp__teamwork
+   ```
+   cwd 与唯一可写根是 Manager 自己的 seat 目录(另有 Claude Code 自己的状态目录),沙箱与 worker
+   相同(macOS Seatbelt / Linux bubblewrap,不可用即拒绝);环境变量按同一白名单过滤。默认权限
+   加 `--permission-prompts none`:编辑和 Bash 需要询问,一律拒绝;只有 teamwork 工具预先放行。
+   所以 Manager 改不了 `ORIGINAL_REQUEST.md`、账本、`run.json`、审计报告、worktree 或用户工作区,
+   也无从直接合回。
+5. 控制器在宿主进程里用 `mcp_server.Server.serveFds` 服务这对 FIFO,不在 Manager 的进程树里;
+   dispatch、审计、合回都由它执行,Manager 只能调用 TEAMWORK_MCP.md 的五个工具,`done` 仍只经
+   `requestCompletion`。另一个线程监督 Manager 进程:Manager 退出时触发运行的 abort,服务循环随之
+   结束,未结束的运行转为 `cancelled`;运行的 abort(宿主 Ctrl+C、预算触顶、`teamwork_cancel`)
+   让服务循环结束,正在跑的 worker 也经同一信号停止,不合回。监督线程不直接看运行的 abort,只看
+   控制器的停止信号:服务循环结束后,控制器先等中继读走 `mcp.out` 里已写出的应答(只读探测描述符上
+   `FIONREAD` 为 0,或 Manager 已退出,至多 `reply_delivery_ms` 即 2 秒;macOS 上读写方式打开的 FIFO
+   描述符 `FIONREAD` 恒为 0,所以另开一个只读的),再发停止信号杀掉 Manager 整个进程组。
+   所以停掉 Manager 之前,中继已从 `mcp.out` 取走全部已写出的应答(`teamwork_cancel` 的应答在内),
+   除非 Manager 已经退出或等满 2 秒。这不等于 Manager 一定收到:`cat` 读出之后、写进中继 stdout
+   之前被停,应答仍会丢(监督线程 0–50 ms 的停止检查只是余量,不是上界);运行中止之后,超过
+   FIFO 缓冲的应答在 `writeFrame` 第一次遇到 EAGAIN 时就被放弃。
+6. Manager 结束后由主线程记账:结果事件里有花费按 `harness_reported` 记,否则(被停止、崩溃、
+   超时、没有报告)按 `reserved` 记满额度。这笔记账结算保留。
+
+Manager 外面还包了一层 `lifeline_script`:它的 stdin 是只有控制器持有写端的管道,控制器进程一旦
+死掉,读到 EOF 就杀掉整个进程组,所以不会留下孤儿 Manager。控制器崩溃后保留由重开消费(§5),
+Manager seat 标为 interrupted;重开后 `teamwork resume` 启动新的 `manager-<n+1>`,它只能看到快照,
+runtime 不会自行重放任何 dispatch。
+
+缓存契约:`-p` 提示词、宪章与 packet 都不含 run id、路径和时间;MCP 配置里的 FIFO 与中继路径
+随运行变化,但它们只交给 Claude Code 启动中继进程,不进入模型请求;Claude Code 自己生成的环境
+消息与 transcript 不受 runtime 控制(同 §7.1)。Windows 没有外部 Manager(`UnsupportedPlatform`)。
+
+L2(`runtime_test.zig` 的 `teamwork manager L2`,`teamwork_command_test.zig`):假 Manager CLI 读取
+自己的 `--mcp-config`,经真实中继发 MCP 请求派活并完成交付;在沙箱里改受保护文件全部失败;
+先请求完成得到 `NotApproved`;切换 Manager harness 决定是否启动 Manager 进程,切换 implementer
+harness 独立生效;预算触顶与宿主取消都会停掉 Manager 与 worker 且不合回;Manager 调
+`teamwork_cancel` 后,即使中继读端慢半秒,也先收到全部应答再被停掉、按 `reserved` 记满额度;崩溃后重开只扣一次
+保留;控制器关闭 lifeline 后 Manager 的整个进程组消失。`mcp_server_test.zig` 单独覆盖只用外部
+MCP 客户端时的预算边界(`budget.manager` 为 `outside_ledger`,花费只含 worker)。
+
 ## 11. 实现状态
 
 | Issue | 内容 | 状态 |
 |---|---|---|
 | #515 | runtime / seat 分层、角色配置、worker 契约 | 类型、配置、驱动、runtime、确定性 SWE Manager 已接通(§7、§10)。 |
-| #516 | 独立 verifier / 完成审计 | `VerifierAuditor` 已接隔离 verifier,最多两次审计,失败反馈修复轮;只有 PASS 交付。UNVERIFIED 后的 leads 轮仍待做。 |
-| #517 | reviewer 角色与 open-issues 台账 | runtime 已接证据观测、跨轮台账、固定检查重跑与过期批准检查。Windows `workspaceTree` 尚不支持。 |
+| #516 | 独立 verifier / 完成审计 | 已完成:`VerifierAuditor` 已接隔离 verifier,最多两次审计;第一次 FAIL 反馈修复轮,第一次 UNVERIFIED 把证据与未确认项作为线索反馈 leads 轮,第二次仍非 PASS 即终止且不合回;只有 PASS 交付。 |
+| #517 | reviewer 角色与 open-issues 台账 | 已完成:runtime 已接证据观测、跨轮台账、固定检查重跑与过期批准检查。Windows 不计算 `workspaceTree`(`Unsupported`),teamwork 在 Windows 上启动前即以 `UnsupportedPlatform` 拒绝(§7.3),Windows CI 腿有测试覆盖。 |
 | #518 | `/teamwork` 命令、面试与批准 | 已完成:CLI 显式批准入口、配置加载、状态和恢复;请求参数段 `[skip-interview]` / `[seats=...]`(CLI 与 REPL);REPL `/teamwork` 的 interviewer 面试、批准/修改/拒绝与后台运行;`request_source` 记录批准来源(§3)。 |
 | #519 | 运行状态目录与写入隔离 | 原生工具与外部 Worker 均使用 Sandbox Foundations;无后端就拒绝。增加 `.git` 拒写、宪章摘要、运行锁。稳定路径别名已由 #544 完成。 |
 | #544 | seat 稳定路径别名 | 已做(§7.1):`$WORKSPACE` / `$SEAT` 在工具准入层解析,隔离 verifier 的快照同样用 `$WORKSPACE`;metacodes seat 的首个 provider 请求跨运行逐字节相同;Claude Code seat 只有 `--add-dir` 取值随运行变化。 |
 | #520 | 运行级预算 | 付费调用前预留、退出记账、丢失报告/崩溃时消耗预留、恢复固定原策略、预算触顶停止且不合回。 |
 | #521 | Claude Code 作为 worker | 已做(§7.4):钉住的 argv 与版本/参数探测、环境白名单、进程组、macOS Seatbelt / Linux bubblewrap 沙箱、结果事件记账、失败映射及 L2(假 CLI)。待做:真实 CLI 的手动 e2e job(需预算上限,不进默认 gate) |
 | #522 | Claude Code 作为 Manager(MCP) | stdio MCP 接口驱动用户预先批准的 Run,复用独立审计和预算规则。详见 [TEAMWORK_MCP.md](TEAMWORK_MCP.md)。 |
+| #545 | 自动启动外部 Manager | 已做(§10.2):`seats.manager` 为 `claude_code` 时 runtime 在沙箱里启动 Manager,经 FIFO 中继服务同一 MCP 接口,控制器留在宿主进程;`manager_budget_usd` 额度启动前 durable 保留、结束结算、丢失结果全额消耗,重开不重复发放;宿主取消、预算触顶停掉 Manager 与 worker 且不合回;lifeline 防止孤儿 Manager;快照 `budget.manager` 标明 Manager 花费是否在账本内。 |
 | #523 | worktree 合回 | 审计通过后补丁合回,保留用户并发修改,冲突时保留两边内容(§10)。 |
-| #524 | 进度面板与 AgentCore 事件 | 待做 |
-| #525 | 并行候选与择优 | 待做 |
+| #524 | 进度面板与 AgentCore 事件 | 已做:runtime 每次 seat 状态或阶段变化都把变化和之后的快照发给 `Deps.observer`;interviewer 在等待批准时为 `needs_you`;REPL 用线程安全的 `progress.Board` 驱动输入框上方的面板与 `/teamwork status` 摘要;`teamwork run/resume --events` 输出 `teamwork.snapshot` / `teamwork.event` 线协议行(WIRE_PROTOCOL §1.6)。AgentCore C ABI 没有 teamwork 入口,不带这些事件。 |
+| #525 | 并行候选与择优 | 已做(§10.1):`candidates`(至多 4 个,可混用 harness)各用独立 worktree 并经 reviewer 核验;judge seat 按核验过的测试证据择一,只有选中的进入审计与合回;未选中的理由按 TinyKG lesson 准入写入 KG;启动前按 N 倍预估检查剩余预算;快照显示各候选状态。候选 seat 按顺序运行(账本一次只预留一个付费 seat)。 |

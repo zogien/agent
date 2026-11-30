@@ -1,4 +1,4 @@
-# Terminal setup: Shift+Enter for a newline
+# Terminal setup
 
 > This page documents the terminal bindings and restore command from earlier
 > Metacodes CLI builds.
@@ -8,7 +8,11 @@ terminal can only report Shift+Enter when it tells it apart from Enter, and
 not every terminal does. When the footer says `\ + ⏎ for newline`, Shift+Enter
 submits in this terminal; ending a line with `\` and pressing Enter inserts the
 line break instead. `/terminal-setup` (or `metacodes terminal-setup`) fixes
-that where the terminal's own settings can.
+that where the terminal's own settings can. Further down: [selecting text with
+the mouse](#selecting-text-with-the-mouse) while metacodes runs,
+[multiplexers and remote sessions](#multiplexers-and-remote-sessions) (tmux,
+GNU screen, Zellij, mosh, SSH), and [stopping it and dumb
+terminals](#stopping-it-and-dumb-terminals).
 
 | Terminal | Shift+Enter without setup | What `/terminal-setup` does |
 | --- | --- | --- |
@@ -24,8 +28,8 @@ VS Code binding sends, so a binding Claude Code installed already counts.
 
 metacodes takes `ESC CR` for a newline only when the two bytes arrive together,
 as a terminal writes them for one key press. An Esc you press and then an
-Enter are two keys even when they come quickly: in vim mode Esc still goes to
-NORMAL and Enter submits, and in reverse search Esc still cancels. Pasted text
+Enter are two keys even when they come quickly: in reverse search Esc still
+cancels. Pasted text
 keeps its line breaks. Terminals that send `ESC CR` for Alt+Enter (xterm, VTE
 terminals such as GNOME Terminal, Konsole, Alacritty) now get a newline from
 Alt+Enter too.
@@ -170,18 +174,161 @@ mods = "Shift"
 chars = "\u001b\r"
 ```
 
-Inside tmux, Shift+Enter reaches metacodes only when tmux forwards extended keys
-in CSI u form (see `extended-keys` and `extended-keys-format` in tmux(1)).
+Inside tmux, Shift+Enter reaches metacodes only when tmux forwards modified
+keys: set `extended-keys on` (see [tmux](#tmux) below). metacodes reads both
+forms tmux sends them in, its default `ESC [27;2;13~` and the CSI u form
+`ESC [13;2u` of `extended-keys-format csi-u`. metacodes cannot see that
+setting, so inside tmux the footer says `\ + ⏎ for newline` even when tmux
+forwards the keys.
+
+## Turning the keyboard protocol off
+
+Set `METACODES_NO_KEYBOARD_ENHANCEMENT` (to any value, even `0`, like the other
+`METACODES_NO_*` switches) and metacodes turns on neither the Kitty keyboard
+protocol (`ESC [ > 1 u`) nor xterm modifyOtherKeys (`ESC [ > 4 ; 2 m`), in any
+terminal, and does not ask a terminal it does not recognize about them at
+startup. Leaving, handing the terminal to `$EDITOR`, and being stopped and
+continued (`kill -STOP`, then `kill -CONT`) then send nothing for them either.
+Use it when keys come out garbled, or not at all, with the protocol on, as
+they can in some terminals or behind a multiplexer that rewrites them.
+Shift+Enter then submits in the terminals of the table's first two rows: end a
+line with `\` and press Enter, or bind Shift+Enter to `ESC CR` as above. The
+footer says `\ + ⏎ for newline`, `/doctor` shows the protocol as off and why,
+and `/terminal-setup` says the variable is set.
 
 ## The footer hint
 
 The footer says `shift + ⏎ for newline` when Shift+Enter inserts a newline: the
-terminal speaks the keyboard protocol; VS Code's `keybindings.json` holds the
+terminal speaks the keyboard protocol (outside tmux, see above); VS Code's `keybindings.json` holds the
 binding (whoever added it), and so does that of every profile with shortcuts of
 its own; or `/terminal-setup` mapped it in Apple Terminal, the Terminal running
 now is not the one that was running at setup (setup records it even when run
 from another terminal), and the mapping is still in one of the profiles it
 changed.
+
+## Selecting text with the mouse
+
+metacodes leaves the mouse to the terminal: the wheel scrolls the terminal's
+scrollback and the terminal's own selection works without a key held. With
+`"mouse": true` in `<state root>/config.json` (read when metacodes starts),
+dragging over text copies it through metacodes instead: on macOS and Linux
+the interactive TUI turns on mouse reporting (`ESC [?1002h`, `ESC [?1006h`)
+while it reads keys, and when the left button is released, metacodes copies
+the text under the drag through OSC 52 (and `pbcopy` in a local macOS
+session). It stays off on Windows and inside GNU screen, and when
+`METACODES_NO_MOUSE` is set (to any value, even `0`), whatever
+`config.json` says.
+
+While it is on, the terminal hands the mouse to metacodes:
+
+- The wheel does not scroll the terminal's scrollback, at the prompt or
+  during a reply. In the transcript viewer (Ctrl+X Ctrl+O) it scrolls the
+  transcript.
+- The terminal's own selection, with its own copy and context menu, needs the
+  key that makes the terminal skip mouse reporting:
+
+| Terminal | Select text while metacodes runs |
+| --- | --- |
+| iTerm2 | hold Option while dragging |
+| Ghostty, kitty, WezTerm, Alacritty, Warp, Zed | hold Shift while dragging |
+| VS Code, Cursor and other VS Code builds | Windows and Linux: hold Shift; macOS: hold Option, once `terminal.integrated.macOptionClickForcesSelection` is on (it is off by default) |
+| Apple Terminal | Apple documents no key for it: turn mouse reporting off for the window with View › Allow Mouse Reporting (⌘R), and on again afterwards |
+| tmux | the outer terminal's key above: tmux turns mouse reporting on in the outer terminal for metacodes whatever its `mouse` option says |
+
+The copied text reaches the clipboard only when the terminal takes OSC 52:
+Apple Terminal ignores it, iTerm2 takes it once Settings › General ›
+Selection › Applications in terminal may access clipboard is on, and tmux
+passes it on only with `set-clipboard on` (its default, `external`, keeps
+what programs send). In a local macOS session `pbcopy` copies the text
+anyway; over SSH OSC 52 is the only way. The prompt says which happened:
+
+| Prompt says | When |
+| --- | --- |
+| `Copied to clipboard` | `pbcopy` took the text (a local macOS session) |
+| `Sent to the terminal's clipboard` | OSC 52 was the only way: whether it arrived depends on the terminal |
+| `tmux did not pass it on: set-clipboard on` | inside tmux, whose `set-clipboard` is not `on` (metacodes asks tmux once at start) |
+
+## Multiplexers and remote sessions
+
+### tmux
+
+Recommended in `~/.tmux.conf`:
+
+```tmux
+set -g extended-keys on
+set -as terminal-features 'xterm*:extkeys'
+set -g set-clipboard on
+set -as terminal-features 'xterm*:hyperlinks'
+```
+
+- `extended-keys on` lets Shift+Enter and the other modified keys through
+  (see [Other terminals](#other-terminals)); the `extkeys` feature tells tmux
+  that the outer terminal can send them, for a terminal tmux does not know.
+- `set-clipboard on` lets drag-to-copy reach the outer terminal's clipboard.
+- The `hyperlinks` feature keeps file references in replies clickable; tmux
+  drops OSC 8 links without it.
+
+metacodes turns the keyboard protocol on inside tmux without asking (tmux
+would answer for itself, not for the terminal outside it). tmux takes Ctrl+B
+as its prefix, so the hint to run an agent in the background says
+`ctrl+b ctrl+b`: the first Ctrl+B goes to tmux, the second reaches metacodes.
+
+### GNU screen
+
+Add `altscreen on` to `~/.screenrc`: without it, leaving the transcript viewer
+does not bring back what was on the screen.
+
+- Inside screen metacodes requests no keyboard protocol, which screen does not
+  forward, unless `TERM` names kitty or Ghostty. Shift+Enter therefore
+  submits: end the line with `\` and press Enter.
+- Mouse reporting and drag-to-copy stay off, even with `"mouse": true`:
+  screen 4 does not forward the SGR mouse mode metacodes uses. Select text
+  with the terminal as usual.
+- screen 4 does not pass 24-bit colour on, so text drawn in it comes out in
+  the default colour; screen 5 has `truecolor on`.
+- Ctrl+A is screen's prefix: press Ctrl+A and then `a` to send Ctrl+A (start of
+  line) to metacodes.
+
+### Zellij
+
+Inside Zellij metacodes requests the keyboard protocol only when `TERM` names
+kitty or Ghostty; elsewhere Shift+Enter submits, so end the line with `\` and
+press Enter. Zellij's default key bindings take Ctrl keys such as Ctrl+O and
+Ctrl+T for its own modes; in locked mode (Ctrl+G) every key goes to
+metacodes.
+
+### mosh
+
+mosh 1.4 and later pass OSC 52 copies and 24-bit colour on. mosh delivers
+keys in bursts, so an Esc and an Enter pressed in quick succession can arrive
+together and count as a newline (see the start of this page).
+
+### SSH
+
+`TERM_PROGRAM` does not travel over SSH, so on the remote side metacodes asks
+the terminal about the keyboard protocol at startup instead of knowing it by
+name; the question goes through SSH to the terminal you see. On a slow link
+the answer can come after metacodes stopped waiting for it at startup
+(120 ms); the protocol is turned on when it arrives, and until then
+Shift+Enter submits and the footer says `\ + ⏎ for newline`. Drag-to-copy
+reaches your clipboard only through OSC 52 (see above).
+
+## Stopping it and dumb terminals
+
+Ctrl+Z stops metacodes the way it stops other programs started from a shell:
+metacodes first hands the terminal back (bracketed paste, the keyboard
+protocol and mouse reporting off, the usual line editing back), and `fg`
+brings it back with its modes on again and its prompt drawn again. On Windows
+Ctrl+Z does nothing.
+
+With `TERM=dumb`, as in Emacs's `M-x shell`, metacodes draws no interface: it
+reads a line at a time behind a `> ` prompt, as when its input is a pipe, and
+sends no cursor movements, window titles or terminal modes.
+
+The window title shows the directory and whether metacodes is working. At
+start metacodes saves the title the terminal had (`CSI 22;0 t`) and puts it
+back on exit (`CSI 23;0 t`); a terminal without a title stack is left with
+an empty title instead.
 
 ## How this was established
 
@@ -199,7 +346,7 @@ under the `shift + ⏎` footer, and restore leaving the profile as it was before
 zsh binds `ESC CR` to `self-insert-unmeta`; bash leaves it unbound. The macOS
 CI suite runs the edit, the backup and the restore with the real `plutil` and
 `defaults` against a temporary settings domain
-(`src/app/terminal_setup/apple_terminal.zig`, `setup.zig`). The VS Code side was
+(`apps/cli/src/app/terminal_setup/apple_terminal.zig`, `setup.zig`). The VS Code side was
 driven the same way on Windows (VS Code 1.105, a separate instance with its own
 user data): Shift+Enter reached a console program as `0d` before setup and as
 `1b 0d` after, without a restart; a window opened with `--profile` (a profile

@@ -11,12 +11,12 @@ const path = require('node:path');
 const ABI_REVISION = 29;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
-  'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
+  'Read', 'Write', 'Edit', 'Bash', 'BashOutput', 'KillShell',
   'WebSearch', 'WebFetch', 'AskUserQuestion', 'ReadArtifact',
 ];
-const DEFAULT_TOOLS = ['Read', 'Glob', 'Grep'];
+const DEFAULT_TOOLS = ['Read'];
 const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
-// The CLI agent loop's own default (src/core/agent_loop.zig Options.max_turns).
+// The CLI agent loop's own default (packages/coding/src/core/agent_loop.zig Options.max_turns).
 const DEFAULT_MAX_TURNS = 400;
 const MAX_TURNS = 1000;
 // Revision 28: RunOptionsV1.stream_retry_budget runs from 0 to this.
@@ -64,9 +64,7 @@ function loadNative(explicit) {
   const tried = [];
   for (const candidate of candidateLibraryPaths(explicit)) {
     if (fs.existsSync(candidate)) {
-      const rg = process.env.RG_BIN || bundledRipgrep(candidate);
-      if (rg && !process.env.RG_BIN) process.env.RG_BIN = rg;
-      if (native.abiRevision !== ABI_REVISION || native.load(candidate, rg || '') !== ABI_REVISION)
+      if (native.abiRevision !== ABI_REVISION || native.load(candidate) !== ABI_REVISION)
         throw new Error('AgentCore Node binding ABI revision mismatch');
       loadedLibrary = candidate;
       return native;
@@ -79,14 +77,6 @@ function loadNative(explicit) {
   );
   error.code = 'LIBRARY_NOT_FOUND';
   throw error;
-}
-
-function bundledRipgrep(libraryPath) {
-  const rg = process.platform === 'win32' ? 'rg.exe' : 'rg';
-  for (const candidate of [path.join(path.dirname(libraryPath), rg), path.join(path.dirname(libraryPath), '..', 'bin', rg)]) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
 }
 
 // JSON for a value a handler returned. A value JSON.stringify throws on (a
@@ -394,10 +384,6 @@ class Runtime {
     this.hostTools = [...hostTools];
     this.sessions = new Set();
     this._restores = 0;
-    if ((tools.includes('Glob') || tools.includes('Grep')) && !process.env.RG_BIN) {
-      const rg = bundledRipgrep(loadedLibrary);
-      if (rg) process.env.RG_BIN = rg;
-    }
     const specs = this.hostTools.map(hostTool => {
       const { timeoutMs, abortOnTimeout } = toolDeadline(hostTool.timeoutMs, hostTool.abortOnTimeout);
       return {

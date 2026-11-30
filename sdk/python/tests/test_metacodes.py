@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import copy
 import os
 import sys
 import tempfile
@@ -45,6 +46,16 @@ def tool_failure_cases():
         (metacodes.ToolError(text), metacodes.HOST_FAILED, text),
         (metacodes.ToolError(text, metacodes.HOST_REJECTED), metacodes.HOST_REJECTED, text),
     ]
+RESTART_AFTER_STREAM_CUT = (
+    "Your previous response was cut off mid-stream and none of it was kept. Answer ag"
+    "ain from the start and get to the point: reason briefly, then give the response or make a tool call."
+)
+
+
+def with_restart_request(request):
+    expected = copy.deepcopy(request)
+    expected["messages"][-1]["content"].append({"type": "text", "text": RESTART_AFTER_STREAM_CUT})
+    return expected
 
 
 class PythonSdkTest(unittest.TestCase):
@@ -437,7 +448,7 @@ class PythonSdkTest(unittest.TestCase):
     def test_text_run_returns_final_answer_and_usage(self) -> None:
         events = []
         with MockProvider([("text", "hello from the mock")]) as provider:
-            with metacodes.Runtime(tools=()) as runtime:
+            with metacodes.Runtime() as runtime:
                 session = self.session(runtime, provider)
                 result = session.run("say hello", on_event=events.append)
         self.assertEqual(result.text, "hello from the mock")
@@ -685,7 +696,7 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIsNone(result.model_error)
         # The same request went out twice.
         self.assertEqual(len(provider.requests), 2)
-        self.assertEqual(provider.requests[0], provider.requests[1])
+        self.assertEqual(with_restart_request(provider.requests[0]), provider.requests[1])
         payloads = {}
         for event in events:
             tag, payload = next(iter(event.items()))
@@ -719,7 +730,7 @@ class PythonSdkTest(unittest.TestCase):
                     session.run("think", stream_retry_budget=_native.MAX_STREAM_RETRY_BUDGET + 1)
         self.assertEqual(result.stop_reason, "api_error")
         self.assertEqual(len(provider.requests), 2)
-        self.assertEqual(provider.requests[0], provider.requests[1])
+        self.assertEqual(with_restart_request(provider.requests[0]), provider.requests[1])
         payloads = {}
         for event in events:
             tag, payload = next(iter(event.items()))
@@ -823,28 +834,10 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIn("ExecuteCode", [tool["name"] for tool in provider.requests[0]["tools"]])
         self.assertNotIn("INTERMEDIATE_MUST_STAY_LOCAL", str(provider.requests))
 
-    def test_runtime_points_rg_bin_at_the_bundled_ripgrep(self) -> None:
-        library = _native.load()
-        if library.ripgrep is None:
-            self.skipTest("this library ships no ripgrep beside it")
-        saved = os.environ.pop("RG_BIN", None)
-        try:
-            with metacodes.Runtime(tools=["Grep"]):
-                self.assertEqual(os.environ.get("RG_BIN"), str(library.ripgrep))
-        finally:
-            if saved is None:
-                os.environ.pop("RG_BIN", None)
-            else:
-                os.environ["RG_BIN"] = saved
-
-    def test_builtin_grep_finds_text_in_the_workspace(self) -> None:
-        (self.root / "src.txt").write_text("alpha\nneedle-7731\nomega\n", encoding="utf-8")
-        script = [("tool", "Grep", {"pattern": "needle-[0-9]+", "output_mode": "content"}), ("echo",)]
-        with MockProvider(script) as provider:
-            with metacodes.Runtime(tools=["Grep"]) as runtime:
-                session = self.session(runtime, provider)
-                result = session.run("find the needle")
-        self.assertIn("needle-7731", result.text)
+    def test_unsupported_workspace_tools_are_rejected(self) -> None:
+        for name in ("Glob", "Grep", "CodeMap", "FindSymbol"):
+            with self.subTest(tool=name), self.assertRaisesRegex(ValueError, "unknown built-in tools"):
+                metacodes.Runtime(tools=[name])
 
     def test_permission_request_reaches_the_handler_and_deny_holds(self) -> None:
         requests = []

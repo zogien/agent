@@ -16,7 +16,7 @@
 //! 是否存在(否则又是一个"parse 了但没接线"的静默 no-op)。
 
 const std = @import("std");
-const cc = @import("metacodes-core").test_support;
+const cc = @import("cc");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 

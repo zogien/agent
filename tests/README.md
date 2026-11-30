@@ -5,7 +5,7 @@
 
 | 层 | 内容 | 主要命令 | 依赖 |
 |---|---|---|---|
-| L1 单元 | `src/**/*.zig` 内联 `test` 块 + `tests/unit/` spike | `zig build test:lib` | std + testing.allocator |
+| L1 单元 | `packages/*/src/**/*.zig`、`src/*.zig` 内联 `test` 块 + `tests/unit/` spike | `zig build test:lib`、`zig build test:<包>` | std + testing.allocator |
 | L2 组件 | `tests/component/*.zig`(mock HTTP / pty / 子进程) | `zig build test:spike` | 进程内 mock SSE server |
 | L3 集成 | `tests/integration/*.zig`(真 fs、真子进程、真本地 TinyKG) | 同上,或 `zig build test:integration-monolithic` 单进程对照 | tmp 目录 + bundled TinyKG |
 | L4 合约/门禁 | AgentCore ABI、TinyKG 边界、eval 框架、平台层 | `zig build agentcore:test` / `test:tinykg-binary` / `test:eval` / `test:platform` | 见下 |
@@ -39,7 +39,7 @@ zig build dev:full               # 编译 Debug SDK 动态库并安装 TinyKG
 # 单测试调试:图内文件经主套件 + -Dtfilter 过滤(直接 zig test 单文件会因
 # 模块内相对 import 失败);自包含的平台层文件可以单测
 zig build test:lib -Dtfilter="max_turns"
-METACODES_PROC_TEST=1 zig test src/platform/process.zig -lc --test-filter "capture cwd"
+METACODES_PROC_TEST=1 zig test packages/base/src/platform/process.zig -lc --test-filter "capture cwd"
 ```
 
 TinyKG 相关门禁:`test:tinykg-binary`(bundled/显式二进制边界)、
@@ -65,10 +65,11 @@ tests/
 │   ├── mock_sse_server.zig  进程内 TCP SSE server
 │   ├── fixture_loader.zig
 │   └── diff.zig             彩色 diff 输出
-├── unit/                    独立 spike 单元(termios、stream reader)
+├── unit/                    独立 spike 单元(stream reader)
 ├── component/               组件测试(mock HTTP / pty)
 ├── integration/             集成测试(子进程、真 fs)
 ├── integration_suite.zig    聚合 L2/L3 的 inventory source of truth
+├── contract/                对外契约快照(test:contract):ABI、Zig API、请求字节、事件流、落盘格式、CLI
 ├── agentcore_artifact_consumer/  source-free AgentCore 消费端 fixture
 ├── e2e/                     使用上游 CLI 的真实模型测试
 ├── fixtures/ helpers/       数据与辅助
