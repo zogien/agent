@@ -41,6 +41,15 @@ These rules apply to the entire repository.
 - In permission prompts, preserve interrupted-read
   handling and write terminal output through `pfs.writeAll`.
   `zig build test:terminal-io` checks the relevant sources.
+- Stop a child process tree through the one shared stop routine in
+  `platform.process`, never a new TERM/KILL sequence. It claims the job under
+  the registry lock, sends TERM to the whole process group (Job Object on
+  Windows), sets the KILL time from when TERM was actually sent, sends KILL to
+  the whole group when the grace period ends even if the leader has exited,
+  and reaps the leader last. A time limit is enforced by the registry's single
+  timer thread, which must exist before the child is spawned; it never depends
+  on the model polling for notifications, and expired jobs are stopped in
+  parallel, not one grace period after another.
 - Session state leaves the machine for a service only where the user named it.
   No built-in destination that is on by default is a non-loopback `http://`
   URL, and the CLI takes no built-in System-One advisor (`jev.BUILTIN_DEFAULT`
@@ -182,7 +191,7 @@ Before submitting:
 ```sh
 zig build gate:static
 zig build test:lib -Doptimize=ReleaseSafe
-zig build test:affected
+zig build test
 scripts/test_coverage_audit.sh
 python3 scripts/check_doc_links.py
 python3 scripts/check_doc_facts.py
