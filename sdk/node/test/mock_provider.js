@@ -41,14 +41,14 @@ function textResponse(index, text) {
   ]);
 }
 
-function toolResponse(index, name, input) {
-  return sse([
-    start(index),
-    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `toolu_${index}`, name, input: {} } }],
-    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }],
-    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
-    ...finish('tool_use'),
+function toolResponse(request, calls) {
+  const blocks = calls.flatMap(([name, input], index) => [
+    ['content_block_start', { type: 'content_block_start', index,
+      content_block: { type: 'tool_use', id: `toolu_${request}_${index}`, name, input: {} } }],
+    ['content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }],
+    ['content_block_stop', { type: 'content_block_stop', index }],
   ]);
+  return sse([start(request), ...blocks, ...finish('tool_use')]);
 }
 
 function thinkingCutResponse(index, thinking) {
@@ -105,12 +105,13 @@ async function startMockProvider(script) {
       }
       let payload;
       if (request.url.endsWith('/chat/completions')) payload = openaiTextResponse(step[0] === 'text' ? step[1] : 'unsupported step');
-      else if (step[0] === 'tool') payload = toolResponse(index, step[1], step[2]);
+      else if (step[0] === 'tool') payload = toolResponse(index, [[step[1], step[2]]]);
+      else if (step[0] === 'tools') payload = toolResponse(index, step[1]);
       else if (step[0] === 'echo') payload = textResponse(index, `saw: ${lastToolResult(body)}`);
       else if (step[0] === 'thinking_cut') payload = thinkingCutResponse(index, step[1]);
       else payload = textResponse(index, step[1]);
       response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(payload) });
-      response.end(payload);
+      response.end(payload, step[0] === 'tool' ? step[3] : undefined);
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

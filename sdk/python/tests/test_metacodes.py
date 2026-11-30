@@ -102,6 +102,34 @@ class PythonSdkTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             metacodes.ToolError("invalid", rejected=True)
 
+    def test_abort_reason_from_host_tool(self):
+        reasons = json.loads((Path(__file__).resolve().parents[2] / "fixtures/abort-reasons.json").read_text(encoding="utf-8"))
+        self.assertEqual(metacodes.ABORT_TIMEOUT, reasons["ABORT_TIMEOUT"])
+        self.assertEqual(metacodes.ABORT_USER_REQUEST, reasons["ABORT_USER_REQUEST"])
+        refused = []
+
+        @metacodes.tool()
+        def checked(args):
+            if args.get("invalid"):
+                try:
+                    session.abort(reasons["unknown"])
+                except metacodes.AgentCoreError as error:
+                    refused.append((error.status_name, error.diagnostic))
+                return "checked"
+            session.abort(metacodes.ABORT_TIMEOUT)
+            raise metacodes.ToolError("checked timed out", metacodes.HOST_FAILED)
+
+        script = [("tool", "checked", {}), ("tool", "checked", {"invalid": True}), ("echo",)]
+        with MockProvider(script) as provider, metacodes.Runtime(tools=[], host_tools=[checked]) as runtime:
+            session = self.session(runtime, provider, permission_mode="full_access")
+            self.assertEqual(session.run("stop").stop_reason, "aborted")
+            self.assertEqual(len(provider.requests), 1)
+            result = session.run("continue")
+            self.assertEqual(json.loads(last_tool_result(provider.requests[1]))["error"]["detail"], "checked timed out")
+            self.assertEqual(result.stop_reason, "end_turn")
+            self.assertEqual(result.text, "saw: checked")
+            self.assertEqual(refused, [("INVALID_ARGUMENT", reasons["diagnostic"])])
+
     def test_stream_tool_text_utf8_receipt_and_rejected_text(self):
         def write(_, sink):
             sink.write("雪" * (64 * 1024))
@@ -1229,6 +1257,21 @@ class PythonSdkTest(unittest.TestCase):
         self.assertNotIn("error", box)
         self.assertEqual(box["result"].stop_reason, "aborted")
         self.assertEqual(len(provider.requests), 1)
+
+    def test_stream_abort_forwards_reason(self):
+        wait, started, release = self.blocking_tool()
+        with MockProvider([("tool", "wait", {})]) as provider, metacodes.Runtime(tools=[], host_tools=[wait]) as runtime:
+            stream = self.session(runtime, provider, permission_mode="full_access").stream("start")
+            try:
+                self.assertTrue(started.wait(10))
+                with self.assertRaisesRegex(metacodes.AgentCoreError, "INVALID_ARGUMENT"):
+                    stream.abort(99)
+                stream.abort(metacodes.ABORT_TIMEOUT)
+            finally:
+                release.set()
+            list(stream)
+            self.assertEqual(stream.result.stop_reason, "aborted")
+            self.assertEqual(len(provider.requests), 1)
 
     # -- Permissions -------------------------------------------------------
 
