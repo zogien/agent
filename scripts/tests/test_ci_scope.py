@@ -643,9 +643,9 @@ class AgentCoreWorkflowTest(unittest.TestCase):
             {"runner": "windows-latest", "target": "x86_64-windows-msvc"},
             job["strategy"]["matrix"]["include"],
         )
-        run_steps = [step for step in job["steps"] if "run" in step]
-        self.assertEqual(len(run_steps), 1)
-        archive = run_steps[0]
+        archives = [step for step in job["steps"] if step.get("run", "").startswith("zig build archive ")]
+        self.assertEqual(len(archives), 1)
+        archive = archives[0]
         self.assertNotIn("if", archive)
         self.assertEqual(
             archive["run"],

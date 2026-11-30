@@ -11,7 +11,7 @@ test "Responses(TUI): the terminal error summary retains the provider failure fr
         _ = cc.api_last_error.take(&last);
         try failure_fixture.expectApiError(cc.api_openai.OpenAIClient, cc.types_mod.ApiMessage, failure.sse);
         const detail = cc.api_last_error.take(&last) orelse return error.TestExpectedLastError;
-        try std.testing.expect(std.mem.startsWith(u8, detail, "API 错误帧: "));
+        try std.testing.expect(std.mem.startsWith(u8, detail, "API error frame: "));
         try std.testing.expect(std.mem.indexOf(u8, detail, failure.message) != null);
     }
 }

@@ -2533,6 +2533,8 @@ pub fn build(b: *std.Build) void {
         "-m",
         "unittest",
         "scripts.tests.test_ci_evidence",
+        "scripts.tests.test_ci_scope.AgentCoreWorkflowTest",
+        "scripts.tests.test_check_changelog_sections",
         "-v",
     });
     const ci_evidence_test_step = b.step("test:ci-evidence", "Test CI evidence");
