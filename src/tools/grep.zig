@@ -180,6 +180,10 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
     } else {
         try paginateCapture(&spawned.stdout, &projected, offset, head_limit);
     }
+    if (projected.bytes == 0) {
+        out.* = .initInline(try allocator.alloc(u8, 0));
+        return;
+    }
     try projected.seal();
     out.* = try result_spool.finishCaptureAsBody(
         allocator,
