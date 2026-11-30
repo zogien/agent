@@ -716,6 +716,41 @@ test('abortOnTimeout requires a tool deadline', () => {
   assert.throws(() => metacodes.streamTool({ ...spec, mediaType: 'text_utf8' }), TypeError);
 });
 
+test('session.abort preserves a native timeout queued behind the running handler', { skip, timeout: 20000 }, async t => {
+  const sawTimeout = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const worker = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { startMockProvider, lastToolResult } = require(workerData.mock);
+    (async () => {
+      const provider = await startMockProvider([
+        ['tool', 'slow', {}], ['tool', 'park', {}, () => {
+          const { error } = JSON.parse(lastToolResult(provider.requests[1]));
+          Atomics.store(workerData.sawTimeout, 0, error.detail === 'slow timed out' ? 1 : -1);
+          Atomics.notify(workerData.sawTimeout, 0);
+        }],
+      ]);
+      parentPort.postMessage(provider.baseUrl);
+    })();
+  `, { eval: true, workerData: { mock: require.resolve('./mock_provider'), sawTimeout } });
+  t.after(() => worker.terminate());
+  const [baseUrl] = await once(worker, 'message');
+  let signal, observed, cancellation;
+  const slow = metacodes.tool({ name: 'slow', timeoutMs: 500, handler(_, context) {
+    signal = context.signal;
+    Atomics.wait(sawTimeout, 0, 0, 10000);
+    observed = Atomics.load(sawTimeout, 0);
+    cancellation = session.abort();
+    return 'late';
+  } });
+  const park = metacodes.tool({ name: 'park', handler: () => new Promise(() => {}) });
+  const { session } = open(t, { tools: [], hostTools: [slow, park] }, { baseUrl }, workspace(t), { permissionMode: 'full_access' });
+  assert.equal((await session.run('call slow')).stopReason, 'aborted');
+  assert.equal(observed, 1);
+  assert.deepEqual(await cancellation, { status: 'cancelled' });
+  assert.ok(signal.reason instanceof DOMException);
+  assert.equal(signal.reason.name, 'TimeoutError');
+});
+
 test('a handler returning after native expiry observes the deadline reason', { skip }, async t => {
   let signal;
   const tool = metacodes.tool({ name: 'commit', timeoutMs: 100, abortOnTimeout: true, handler(_, ctx) {
@@ -1221,17 +1256,23 @@ test('abort immediately after starting a Run reaches admission', { skip, timeout
   assert.equal((await stream.result).stopReason, 'aborted');
 });
 
-test('a host tool can await cancellation of its own Run', { skip, timeout: TIMEOUT }, async (t) => {
+test('a host tool aborted before its deadline can await cancellation of its own Run', { skip, timeout: TIMEOUT }, async (t) => {
   let observed;
   const finished = new Promise(resolve => { observed = resolve; });
-  const cancel = metacodes.tool({ name: 'cancel', async handler(_, context) {
-    const result = await session.abort();
-    observed([result.status, context.signal.aborted]);
+  const cancel = metacodes.tool({ name: 'cancel', timeoutMs: 10000, async handler(_, context) {
+    const cancellation = session.abort();
+    const immediate = context.signal.reason;
+    observed([immediate, (await cancellation).status, context.signal.reason]);
   } });
   const provider = await withProvider(t, [['tool', 'cancel', {}]]);
   const { session } = open(t, { tools: [], hostTools: [cancel] }, provider, workspace(t), { permissionMode: 'full_access' });
   assert.equal((await session.run('cancel from tool')).stopReason, 'aborted');
-  assert.deepEqual(await finished, ['cancelled', true]);
+  const [immediate, status, finalReason] = await finished;
+  assert.ok(immediate instanceof DOMException);
+  assert.equal(immediate.name, 'AbortError');
+  assert.equal(status, 'cancelled');
+  assert.equal(finalReason, immediate);
+  assert.equal(provider.requests.length, 1);
 });
 
 test('terminating Workers with pending host callbacks leaves the process usable', { skip, timeout: TIMEOUT }, async (t) => {

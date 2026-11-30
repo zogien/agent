@@ -250,9 +250,12 @@ function toolDeadline(timeoutMs, abortOnTimeout) {
   return { timeoutMs: timeoutOption(timeoutMs, 'timeoutMs'), abortOnTimeout };
 }
 
-function abortCalls(calls) {
-  for (const controller of calls.values()) controller.abort(new DOMException('Run ended', 'AbortError'));
-  calls.clear();
+function abortCalls(calls, ids = calls.keys()) {
+  for (const id of ids) {
+    const controller = calls.get(id);
+    calls.delete(id);
+    controller?.abort(new DOMException('Run ended', 'AbortError'));
+  }
 }
 
 function streamMediaCode(mediaType) {
@@ -817,13 +820,14 @@ class Session {
   _abort(active, reason = ABORT_USER_REQUEST) {
     if (!active || this._active !== active) return Promise.resolve({ status: 'already_finished' });
     if (active.cancel) return active.cancel;
+    let pendingIds;
     try {
-      this._native.sessionAbort(this._handle, active.runId, reason);
+      pendingIds = this._native.sessionAbort(this._handle, active.runId, reason);
     } catch (error) {
       return Promise.resolve({ status: 'failed', diagnostic: error.message });
     }
     active.cancel = new Promise(resolve => { active.finishCancel = resolve; });
-    abortCalls(active.calls);
+    abortCalls(active.calls, pendingIds);
     return active.cancel;
   }
 

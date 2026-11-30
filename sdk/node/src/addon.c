@@ -1860,6 +1860,25 @@ static napi_value session_abort_compact(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+static napi_value pending_call_ids(napi_env env, pending_t *pending) {
+    size_t count = 0;
+    for (pending_t *p = pending; p; p = p->next) {
+        if (!p->done) count++;
+    }
+    napi_value buffer, ids;
+    void *data;
+    if (napi_create_arraybuffer(env, count * sizeof(uint64_t), &data, &buffer) != napi_ok ||
+        napi_create_typedarray(env, napi_biguint64_array, count, buffer, 0, &ids) != napi_ok) {
+        napi_throw_error(env, NULL, "cannot allocate pending call IDs");
+        return NULL;
+    }
+    uint64_t *next = data;
+    for (pending_t *p = pending; p; p = p->next) {
+        if (!p->done) *next++ = p->id;
+    }
+    return ids;
+}
+
 static napi_value session_abort(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -1875,17 +1894,20 @@ static napi_value session_abort(napi_env env, napi_callback_info info) {
     }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     mutex_lock(&gate);
-    uint32_t status = session->native_running && session->run_id == run_id
-        ? request_abort(session, reason, &diagnostic) : METASK_AGENTCORE_STATUS_TOO_LATE;
+    bool matching = session->native_running && session->run_id == run_id;
+    napi_value ids = pending_call_ids(env, matching ? session->pending : NULL);
+    if (!ids) {
+        mutex_unlock(&gate);
+        return NULL;
+    }
+    uint32_t status = matching ? request_abort(session, reason, &diagnostic) : METASK_AGENTCORE_STATUS_TOO_LATE;
     mutex_unlock(&gate);
     if (status != METASK_AGENTCORE_STATUS_OK && status != METASK_AGENTCORE_STATUS_STALE_RUN && status != METASK_AGENTCORE_STATUS_TOO_LATE) {
         throw_status(env, "session.abort", status, &diagnostic);
         return NULL;
     }
     g_api->buffer_release(&diagnostic);
-    napi_value value;
-    napi_create_uint32(env, status, &value);
-    return value;
+    return ids;
 }
 
 /* sessionSubmit(session, runId, inputId, text) -> receipt sequence */
