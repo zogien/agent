@@ -683,9 +683,15 @@ status. `session_run_input` remains the callback quiescence boundary.
 Node's `streamTool` transfers each JS write to the waiting SDK callback
 thread and resolves the write promise after the sink responds. Python's
 `stream_tool` writes directly on that thread. In Node, an optional
-`timeoutMs` on either host tool form starts at dispatch to JavaScript.
-An expired call returns `HOST_FAILED` with UTF-8 detail `<name> timed out`
-and aborts the handler's signal. Late completions are discarded.
+`timeoutMs` on either host tool form starts at native dispatch, including time
+queued for JavaScript. The binding skips expired calls, signals running handlers
+with `TimeoutError`, discards late completions and returns `HOST_FAILED` with
+UTF-8 detail `<name> timed out`. With `abortOnTimeout: true`, the callback
+calls `abort(run_id, ABORT_TIMEOUT)` before returning the failure. The tool
+result enters the conversation and the Run ends with `aborted`. Node applies
+the same deadline clock to Session `uiTimeoutMs`. Expired UI requests and
+outstanding prompts cancelled by a Run abort return `UI_CANCELLED`. A Session
+without a UI handler reports `UI_UNAVAILABLE`.
 
 Each contributed provider name is the reversible namespaced global tool name,
 is classified as native `execute`, and remains subject to Session selection,

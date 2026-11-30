@@ -14,6 +14,11 @@ must do about it under `### Migration`.
 
 ### Added
 
+- Node tools can set `abortOnTimeout: true` with `timeoutMs` to end the Run on
+  expiry. Node Sessions accept `uiTimeoutMs`, and UI requests expose a signal.
+  Node and Python Session and stream `abort(reason)` accept `ABORT_TIMEOUT`
+  and default to `ABORT_USER_REQUEST`.
+
 - Node checkpoint export and restore accept per-operation codec limits.
   Node hosts can assign a compaction ID. Node and Python hosts can assign
   IDs to submitted input and match them to adoption events.
@@ -30,6 +35,11 @@ must do about it under `### Migration`.
   byte and chunk counts, and the checkpoint digest.
 
 ### Fixed
+
+- Node skips tool and UI handlers whose deadline elapsed in the JavaScript
+  queue. Running handlers receive `TimeoutError` on expiry and `AbortError`
+  on Run cancellation. Interrupted permission prompts now preserve the
+  kernel's recoverable cancellation result in conversation history.
 
 - Closing a permission prompt through AgentCore denies the tool call with a
   recoverable explanation and keeps the Run and Session usable.
