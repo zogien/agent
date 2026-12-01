@@ -14,6 +14,8 @@ must do about it under `### Migration`.
 
 ### Changed
 
+- AgentCore now carries upstream MetaCodes `main` through `a06459f7`, after
+  MetaCodes 0.14.0 and before its next release. ABI revision 29 is unchanged.
 - On Windows the Bash tool prefers Git Bash. Its description asks the model
   for bash syntax, and read-only searches such as `rg -n pattern src` use
   the POSIX permission classifier. With PowerShell, recognized read-only
