@@ -14,6 +14,8 @@ must do about it under `### Migration`.
 
 ### Changed
 
+- AgentCore now carries upstream MetaCodes `main` through `1ed6ae35`, after
+  MetaCodes 0.14.0 and before its next release. ABI revision 29 is unchanged.
 - C ABI, Zig, Node and Python hosts can explicitly select `Glob` and `Grep` on
   every platform. Node and Python now select `Read`, `Glob` and `Grep` by
   default. Workspace search works with the shell disabled.
