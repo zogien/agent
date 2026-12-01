@@ -19,11 +19,22 @@ to list matching paths and `rg -n -F` to locate literal text, then Read the
 matching lines. Supply the resulting paths when delegating to the read-only
 Explore or Plan agent. Use Edit and Write for file changes. CodeMap outlines a source file or glob,
 and FindSymbol locates named definitions across files. Both use the project's
-language server and are deferred: the initial request lists their names and
-purposes; use `ToolSearch` to load their schemas before calling them. Read also
+language server. Built-in tools send their schemas from the first request and
+keep the tool list fixed for the session. MCP tools connected at startup do too
+when there are at most 30 of them; otherwise, and for servers that connect later,
+the model fetches a tool's schema with `ToolSearch` and calls it through
+`CallTool`. Both stay in the list even before an MCP server connects. Read also
 accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
+
+On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
+installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+`offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
+They run the bundled ripgrep, are read tools like Read (no approval inside the
+workspace), return `No matches found` for an empty search and report a ripgrep
+failure as an error. Everywhere else the tool list has neither. A Host cannot
+select them explicitly: `builtin_tools` naming `Glob` or `Grep` is rejected.
 
 ## Compatibility matrix
 
@@ -244,7 +255,7 @@ normative model; the entry points are:
 | `METACODES_STREAM_BODY_IDLE_TIMEOUT_MS` | stream liveness, **body phase** (response head accepted): unset = automatic, `clamp(max_tokens × 100 ms, 600000, 1800000)` — a gateway may generate an entire tool call before writing a byte of it, so the tolerated silence scales with the response the request allows; an explicit value is a flat limit in ms; 0 disables body-phase monitoring. Past the limit the client shuts down the connection and the turn ends with `StreamStalled`. The headless CLI reports an unsuccessful run. A stall, a stream that ended without a stop report, or a dropped connection before any visible output can be retried once. Independently of this limit, once an endpoint has been seen to send keepalives mid-stream (three pings or SSE comments, each ending a silence of at least 2 s), a streamed body with no byte at all, keepalives included, for max(4 × the longest such interval, 2 minutes) is judged a dead connection and reported as `连接已断: <n> ms 内无任何字节,连 keepalive 也没有…`; 0 here disables that rule as well |
 | `metacodes login --provider <id> --oauth-token-json <file>` | import an OAuth token into that provider's own store; refresh, single flight, and rotated-refresh persistence then run themselves |
 | `metacodes login --provider <id> [--key-page <page>] [--api-key-stdin] [--no-check]` | for a provider that declares key pages and no sign-in it can run — every built-in vendor but Metask: `openai`, `gemini`, `qwen`, `minimax`, `kimi`, `deepseek`, `zai-coding-plan`, `kimi-code`, `bedrock` (OpenAI's OAuth sign-in runs instead once an OAuth client is configured for it, or with `--client-id`): open the key page (the one for the default channel's region; `--key-page` picks another), read the pasted key with echo off (or from stdin, or `--api-key <key>`), check it with a GET the provider does not bill, the key placed where the provider's requests carry it (Gemini's `x-goog-api-key`), and store it in `<state root>/keys/<id>.json` (0600). A 401/403, or what the provider words as a wrong key (Gemini's 400 `API_KEY_INVALID`), refuses it; nothing is stored then. Only that provider's resolution reads the file, after its environment aliases: when one of them is set in the shell or in `.env`, the login says so by the variable's name (`warning: DASHSCOPE_API_KEY is set in your shell and is used before the stored key: …`); `metacodes logout --provider <id>` removes it. `METACODES_KEY_CHECK_URL` (https, or http to a loopback host) replaces the check URL for a local mock |
-| `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets` and `directory_presets` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as deferred `mcp__<id>__<tool>` (listed under the prompt's `# Deferred tools`, activated with `ToolSearch select:mcp__<id>__<tool>`), `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
+| `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets` and `directory_presets` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when startup connects at most 30 MCP tools, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
 
@@ -875,6 +886,19 @@ its context, the provider credentials, and `workspace_root` alive until the Sess
 is destroyed. Use `RuntimeHost.replace` for a staged generation change; do not
 mutate a live Session's tool catalog directly.
 
+When a restore reads its conversation from mutable storage, Zig hosts can supply
+`RestoredSessionState.read_after_register`. The callback loads the caller-owned
+conversation once the runtime holds its ID, before team membership is published.
+It returns `RestoredSessionState.ReadError`: `OutOfMemory`, `TranscriptNotFound`,
+what reading a transcript can fail with, and SessionHost's
+`SuspendedPermissionModeMismatch` and `SuspendedModelMismatch`. A read error
+releases the ID and fails the open. SessionHost's `open(.resume)` reads this way
+so that an ID another Session of the runtime has open is `SessionAlreadyOpen`
+before anything is read: no read races the transcript and `ui_requests.json`
+that Session is writing, and no mismatch is reported from them. A team member
+whose suspended request refuses the reopen fails before it joins its team's
+roster, so a refused member is never listed there.
+
 ### Session configuration classes
 
 Each setting belongs to the Session that was configured with it, and changes
@@ -1318,7 +1342,24 @@ UI requests on a long-lived Session (#446; the wire side is
   waits, and a team lead does not read its inbox, so a teammate's reply
   waits there, unread, and becomes the lead's next Run after the resumed Run
   and the queue. The resumed Run keeps the suspended Run's `trace_id`, turn
-  limit and `stream_retry_budget`. A question's answers reach the model as
+  limit and `stream_retry_budget`. Reopening a Session with an outstanding
+  suspended call requires its effective permission mode and model at suspension.
+  A mismatch makes `open(.resume)` return `SuspendedPermissionModeMismatch`
+  or `SuspendedModelMismatch` before the driver starts or a member joins its
+  team, and logs the recorded mode and model beside the ones the open asked
+  for. Any other mode is refused, a narrower one too: permission modes have no
+  order. The request and any recorded answer remain available when reopened
+  with matching settings. A record written before these settings were kept
+  (`ui_requests.json` version 1) cannot be checked, so its Run is never resumed
+  with an answer: the Session opens, and the request is cancelled, also over an
+  answer it recorded. The resumed Run only records the call failing with
+  `InputAborted` and stops without a model request (`ui_request_closed`
+  `cancelled`, `run_done` `aborted`), a log line names the request, and the
+  Session takes new work as usual. Such a request takes no answer
+  (`NoSuchRequest`), also when the project rules refuse the Run that records
+  its cancellation and the request is announced again; an `interrupt` or the
+  next open cancels it again. An already consumed request does not constrain
+  a reopen. A question's answers reach the model as
   AskUserQuestion's result; a custom UI's `result` is the tool's result as
   is (the kernel's suspension convention); a cancelled or expired request is
   the call failing with `InputAborted`. Request ids are kept too, so none is

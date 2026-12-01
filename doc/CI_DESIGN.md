@@ -9,7 +9,10 @@ offline TTY suites. This document covers how a required job skips work (§1),
 which of that work a change has to pay for (§2), how approved PRs
 land after validation against current main (§3), and how one
 platform's work is spread over several runners so that a run takes about as
-long as its longest leg rather than the sum of a platform's steps (§4).
+long as its longest leg rather than the sum of a platform's steps (§4),
+which run writes the caches the others read (§5), and where the macOS and
+Windows gates run: a self-hosted VM pool first, the hosted legs as the
+fallback (§6).
 
 ## 1. Required checks and how a job skips work
 
@@ -33,8 +36,8 @@ meaning its decision job failed, runs the step.
 | `FAST_PATH` | `Release fast path` job (`scripts/release_fast_path.py`) | `true` for a generated release or reopen bump over a green base: only the checkout and the version state gate run ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §3). |
 | `SUITES` | `Change scope` job (`scripts/ci_scope.py`) | `false` for a documentation-only or Bench-only change: unrelated build, Lean, unit, integration, product and release steps are skipped. |
 | `BENCH_TESTS` | `Change scope` job | `true` for a Bench-only change (`scope=bench`): runs the 16 Bench/Harbor Python unit suites in parallel on all three platforms' `product` legs plus `scripts/lint.py` on Linux `checks`, without installing Lean or running unrelated suites. |
-| `BENCH_SMOKE` | `Change scope` job | `true` for Bench changes that touch Bench Python runtime, manifests, `scripts/bench_assets.zig`, `scripts/eval/bench_cli_smoke.py`, or delete Bench files: installs Zig on the POSIX `product` legs, checks `scripts/bench_assets.zig` formatting and runs `zig build test:bench-smoke`. Pure Bench viewer static/test/doc edits leave it `false` and skip Zig compilation altogether. |
-| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` (such as `packages/agentcore/` and its SDK bindings) or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`, `apps/cli/src/app/bench_cli.zig`): the TTY shards run nothing. |
+| `BENCH_SMOKE` | `Change scope` job | `true` for Bench changes that touch Bench Python runtime, manifests, `bench/assets.zig`, `scripts/workbuddy_assets.zig`, `bench/bench_cli_smoke.py`, or delete Bench files: installs Zig on the POSIX `product` legs, checks the formatting of both asset lists and runs `zig build test:bench-smoke`. Pure Bench viewer static/test/doc edits leave it `false` and skip Zig compilation altogether. |
+| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` (such as `packages/agentcore/` and its SDK bindings) or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`, `apps/cli/src/app/bench_cli.zig`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
 | `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only or teamwork-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
 | `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli` (such as `agentcore`-only changes): the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
@@ -60,14 +63,249 @@ inputs; moving into a code/input tree takes the wider scope.
 | Scope | Every changed path is | What runs |
 |---|---|---|
 | `docs` | `doc/**`, top-level `*.md`, release-document sources, plus protocol edits limited to documentation paths; additions, edits and deletions | Documentation links/facts, their tests, gate manifest, version state and whitespace; independently selected protocol references and release-document checks |
-| `bench` | documentation, `scripts/eval/harbor/**`, `scripts/eval/tests/test_bench_*.py`, `scripts/eval/tests/test_harbor_*.py`, `scripts/eval/bench_cli_smoke.py`, `scripts/eval/bench_ui_smoke.py`, `scripts/bench_assets.zig` | Documentation/version/whitespace/gate-manifest checks, `scripts/lint.py`, and the 16 Bench/Harbor Python unit suites in parallel on all three platforms (`BENCH_TESTS=true`). Pure viewer static assets (`scripts/eval/harbor/viewer/static/**`), Bench tests, `bench_ui_smoke.py` and Bench READMEs skip Zig compilation (`BENCH_SMOKE=false`); Bench runtime/manifest edits, `scripts/bench_assets.zig`, `bench_cli_smoke.py` or Bench deletions also run `zig build test:bench-smoke` on POSIX (`BENCH_SMOKE=true`). Unrelated suites, Lean, release, TTY and SDK are skipped. |
+| `bench` | documentation, `bench/**`, `scripts/workbuddy_assets.zig` | Documentation/version/whitespace/gate-manifest checks, `scripts/lint.py`, and the 16 Bench/Harbor Python unit suites in parallel on all three platforms (`BENCH_TESTS=true`). Pure viewer static assets (`bench/harbor/viewer/static/**`), Bench tests (`bench/tests/**`), `bench_ui_smoke.py` and Bench Markdown skip Zig compilation (`BENCH_SMOKE=false`); Bench runtime/manifest edits, the asset lists, `bench_cli_smoke.py` or Bench deletions also run `zig build test:bench-smoke` on POSIX (`BENCH_SMOKE=true`). Unrelated suites, Lean, release, TTY and SDK are skipped. |
 | `eval` | documentation, Bench, `scripts/eval/**` or `evals/**` | All three gates in full; the TTY jobs report success without running |
 | `tests` | one of the above or a test under `scripts/tests/test_*.py` or in the `tests` package | TTY cases run TTY. Shared TTY helpers and other shared test fixtures run units, integration, product and TTY. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. |
 | `packages` | one of the above, a file of a product package in `layers.zon`, or an AgentCore SDK binding file (`sdk/python/**`, `sdk/node/**`, `sdk/rust/**`, `sdk/metask/agentcore.h`, `sdk/zig/{protocol,root,build}.zig`), when every affected package is trusted (below) | The affected packages' `test:<package>` steps in place of `test:units` (skipping the ReleaseSafe core gate and native platform modules) plus contract snapshots. `SDK bindings` runs only when `agentcore` is affected; `test:integration`, `test:product`, CLI `release` steps and TTY run only when `cli` is affected (or a TTY test case changed). |
+| `ci` | one of the above, `.github/workflows/ci.yml`, `scripts/ci_scope.py` or a `build/<domain>.zig` file, when every changed CI file's affected jobs are known (below) | What the other paths select, plus the gate legs and jobs the CI files affect |
 | `full` | anything else | Everything |
 
-Manual runs are always `full`, and so are an empty diff and any error.
-Neither CI workflow runs on ordinary pushes to main.
+Manual and scheduled runs are always `full`, and so are a pull request
+labelled `migration` (the labels come from the event, so labelling reruns
+CI), an empty diff and any error. Neither CI workflow runs on ordinary pushes to main; their nightly
+run on main is a full run on all three platforms that saves the caches (§5).
+
+### Affected packages
+
+On a narrowed package run confined to the terminal UI (`apps/cli/src/repl/tui/`),
+its package tests (`apps/cli/tests/`) and documentation, the product leg runs
+`test:product-runtime`. This keeps the installed CLI and daemon smokes, including
+the interactive Bench smoke. Changes to the evaluation harness, shared inputs or
+core runtime keep the complete offline evaluation. The nightly run and a migration
+test-ID comparison include it too.
+
+`layers.zon` assigns every path under `src/`, `apps/`, `packages/` and
+`tests/` to a package and
+lists what each may import (`allowed_dependencies`); `layer:check` holds the
+imports to it, except for what `layer_baseline.zon` still lists. A change to
+a product package affects that package and every package that depends on it,
+directly or not. The scope job writes that set as `packages=`.
+
+The set is narrower than everything only if the declared dependencies are the
+real ones, so a package is **trusted** when no baseline entry involves it: no
+upward or deep import from or into one of its files, no package cycle it is
+part of, no module wiring or wide module root it owns. A change takes the
+`packages` scope only when every package in its affected set is trusted and
+has a `test:<package>` build step; otherwise it is `full`, and the reason
+names the packages and their entry counts. The rules are read from the
+candidate tree, so the pull request that empties a package's entries is the
+first one narrowed for it. There is no global switch: the scope opens up
+package by package as the migration empties the baseline, upper packages
+first, because a package's affected set includes everything above it. On
+the tree of 0b (#792) every product package but `agentcore` has entries, and
+`agentcore`'s set includes `cli`, so every product change is still `full`.
+Since migration step 1.3c `cli` was the first package narrowed: it has no
+entries, nothing depends on it, and `test:cli` runs its tests (the inline
+tests of `apps/cli/src`, the picker root, the component suite in
+`apps/cli/tests/` and the termios spike). A change confined to `apps/cli/`
+runs `test:cli` in place of `test:units`. Its tests live in the `tests`
+package (`apps/cli/tests/` is listed there, so they may use the harness),
+but a test inside a product package's directory counts as a change to that
+package. With `layer_baseline.zon` empty and `test:base`, `test:ai`,
+`test:kernel`, `test:guard`, `test:coding`, `test:session`, `test:teamwork`,
+`test:facade`, `test:agentcore` and `test:cli` declared in `build.zig`, every
+product package above `base` narrows to its affected closure under the
+`packages` scope; a change touching `base` affects every product package and
+stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
+and ReleaseSafe core gate continue to run.
+
+### CI files
+
+Every CI file runs the Linux checks leg, which tests the workflow and the
+scope decision; a CI file whose effect is not known takes the full scope.
+
+- **`build/<domain>.zig`.** `build.zig` keeps the options, the module wiring
+  and the aggregate steps; each file under `build/` adds one domain's steps
+  and is listed in `BUILD_DOMAINS` with the legs that run them:
+  `agentcore.zig` units, release, SDK bindings and TTY (its native-target
+  outputs control `windows:tty`); `checks.zig` (source
+  guards and script suites) and `docs.zig` units; `eval.zig` product;
+  `release.zig` units and release. A file not listed, a removed one and
+  `build.zig` itself take the full scope.
+- **`.github/workflows/ci.yml`.** The job blocks of the base and candidate
+  are compared, without comments and blank lines. A changed step of a gate
+  job runs the legs on which its `if:` can hold (`matrix.checks`, ...);
+  a step without one, or a change to the job's own settings, runs every leg.
+  A job sharing the steps through a YAML anchor counts as changed with them.
+  Then every changed or added gate step is evaluated on every matrix row of
+  each job that runs it, with the environment that job maps from the scope
+  outputs: when the step can run there on a full run but cannot on this
+  selection (a step gated on `COMPLETE`, or a step needing two legs on the
+  macOS pool's single row), the change takes the full scope.
+  The TTY jobs and their result jobs run TTY, `sdk-bindings` the SDK
+  bindings, `merged-scopes` (nightly only) nothing more. Triggers,
+  environment, permissions, an added or removed job, and the release fast
+  path, scope, runner plan, migration, test-ID and full-evidence jobs take
+  the full scope.
+- **`scripts/ci_scope.py`.** Its own tests run on the checks leg, and
+  **Change scope replay** (`replay=true`) recomputes the decision for main's
+  last 100 merges with the candidate's rules
+  (`ci_scope.py replay --max-count 100 --ref HEAD^1 --rules HEAD --fail-on-error`):
+  the job summary shows how the new rules judge them, and a decision that
+  fails on one of them fails the step.
+
+The legs are one set of flags for all three platforms, so a Linux step's
+leg also runs on macOS and Windows.
+
+`build.zig`, `build.zig.zon`, `layers.zon`, `layer_baseline.zon`, the
+`testing` package (`tests/_harness/`, `tests/helpers/`), `.github/` other
+than `ci.yml`, `scripts/` outside `scripts/eval/`, the test modules and
+`ci_scope.py`, `vendor/`, the
+toolchain and release manifests, and anything unowned take the full scope.
+So does a release, which changes `build.zig.zon`.
+
+### Tests by dependency
+
+Within a `tests` or `packages` scope the component and integration suites
+(`tests/integration_suite.zig`, run by `test:integration`, and
+`apps/cli/tests/suite.zig`, run by `test:cli`) run only the test files the
+change can reach. `scripts/zig_closure.py` follows every test file's
+`@import` and `@embedFile` closure from the candidate tree. A use of a named
+module goes to the file the module root re-exports under that name
+(`@import("cc").agent_loop`), not the whole module. Only a struct that holds
+nothing but re-exports is followed this way. A struct with fields or
+functions brings in its whole file. A test file that runs a
+built binary (`METACODES_TEST_CLI_BIN`, `zig-out/bin/<name>`) depends on that
+binary's closure. A repository file or directory the test names in a string
+is one of its inputs, and a directory brings in everything under it. `scripts/ci_scope.py` maps the named modules and binaries to their
+root files (`TEST_MODULES`, `TEST_BINARIES`), and
+`scripts/tests/test_zig_closure.py` holds them to `build.zig`. The scope job
+writes the test files no changed path reaches as `skip_tests=`. The gate jobs
+pass it to the suites as `METACODES_TEST_SKIP_FILES`, and
+`scripts/sharded_test_runner.zig` reports those files' tests as skipped
+without running them. The step names, the required checks and the shard
+reporter's coverage check stay as they were. `zig build test:affected` sets
+the same variable.
+
+Every test runs when the scan cannot settle it: a closure that reaches an
+unmapped module, binary or build output, or a missing file, selects its
+test, and so does an `@import` or `@embedFile` whose argument is not a
+string literal. A changed path that is not Zig source selects every test, since a test
+may read it at run time. Documents, script suites and the inputs of other
+suites (`tests/tty/`, `tests/contract/`, `tests/test_ids/`) are the
+exceptions; a test that names one of them still selects itself. A changed
+inventory narrows only when both roots hold nothing but their `_ =
+@import(...)` lines. The test files the base's inventory did not list then
+run too. If the closures cannot be computed, every test runs. A run that skipped a test file is not complete, so
+its test IDs are not compared. The full scope and main's nightly run skip
+nothing.
+
+TTY cases drive the whole binary, so the closure cannot narrow them below
+the domains above. It drops a changed package file only when the binary
+(`apps/cli/src/main.zig`) cannot reach it. What narrows them further is
+`tests/tty/coverage.json`, which records the repository source files each
+case file (`tests/tty/cases/test_*.py`) ran. `tests/tty/coverage.py collect`
+writes it from a `metacodes-debug` built with `-Dtty-coverage`, which records
+every code address the binary reaches (LLVM's trace-pc-guard coverage and
+`tests/tty/coverage_runtime.c`). The map lists only files that some case ran.
+main's nightly **TTY coverage map** job collects it again and uploads it as
+the `tty-coverage-map` artifact, and a pull request commits the refreshed map.
+A changed `.zig` file of a product package that the map lists runs the case
+files that ran it, as `tty_cases=` (`run_tty_tests.py --cases`, `TTY_CASES`).
+The domain rules above still apply, and the TTY run includes their cases too.
+Case files the map does not list, that failed during collection, or that
+recorded no source file (they run no binary, skip offline, or start it with a
+cleared environment that drops the recording directory) run every time. A changed package file the map does not list (new, deleted,
+not Zig, or run by no case, such as a file that only declares types or
+constants), a map older than 14 days at the candidate commit
+(`TTY_COVERAGE_MAX_AGE_DAYS`), a missing map, or one that does not parse
+runs every case, as before. Changes confined to `tests/component/`,
+`tests/contract/`, `tests/integration/` and `tests/test_ids/` run no TTY
+case, since no case reads them. A change to the map itself runs every case.
+`ci_scope.py replay --tests` reports how many component and integration
+test files and TTY cases each commit would run, and `--without-closures`
+reports the same without this narrowing. `--tty-coverage <rev>` replays
+every commit with the map at `<rev>`, whatever its age.
+
+### Inline tests by file
+
+The same closures narrow the inline tests inside the `test:<package>` steps
+of a `packages` scope. Every affected package with an inline test binary
+(the lower packages, rooted at `packages/<package>/src/root.zig`, and
+`cli`, rooted at `apps/cli/src/main.zig`) runs only the tests of its files
+whose closure reaches a changed file or is incomplete, and of the files a
+changed file's own closure reaches, since Zig finds a file's tests only when
+it analyses the file and a change can be the first code to reach it (a new
+`_ = @import`, or a first call into a function that imports it). Files the
+root's test blocks always analyse are exempt from that second rule: a
+top-level test block of the root counts only when every statement in it is
+`_ = @import("<file>.zig");` or `std.testing.refAllDecls(<namespace>);`,
+with `@This()` or a namespace the root declares, and then exempts the files
+those lines import and the namespaces' `pub` re-exports of a file. A file
+with tests in a nested container, and every file once the root itself
+changed, stays subject to it. A change to
+`packages/coding/src/core/agent_loop.zig` runs the tests of the files that
+import it, directly or through a re-export such as
+`@import("metacodes-internal").core.agent_loop`, and no others. A changed
+module root is in the closure of every file that resolves an import through
+it, so a retargeted re-export selects them too; a changed package root
+(`packages/<package>/src/root.zig`) still runs every inline test. The scope job writes the
+files' test namespaces (the path below the root's directory without `.zig`,
+`core/agent_loop.zig` is `core.agent_loop`, which is how Zig names their
+tests) as `test_selection=<package>=<namespace>,... ...`; a package whose
+every tested file is selected has no group. The legs pass it to `zig build`
+as `METACODES_TEST_SELECTION`, `build.zig` gives each package's group only
+to that package's inline binary as `METACODES_TEST_NAMESPACES`, and
+`scripts/recording_test_runner.zig` runs only the tests whose names start
+with one of them. The step's other binaries (the platform, provider and MCP
+roots, `apps/cli/tests`, the picker) run as before. A changed path that is
+neither Zig nor read by a Zig source (a C source, a README) runs every
+inline test, and so does a scope that runs `test:units`. `zig build
+test:affected` sets the same variable. Over the 100 merges up to
+`327dd775`, `ci_scope.py replay --tests` selects 45443 of the 60135 inline
+tests the 31 `packages`-scope merges ran (`--without-closures`), and 13371
+of 20193 for the 19 that changed only `cli`.
+
+### Running the selection
+
+The legs keep their names and report success for a step they skip: the
+unit step reads `UNITS` and `PACKAGE_TESTS`, the product step `PRODUCT`, the
+checks leg's **Changed script unit suites** step `SCRIPT_TESTS`. Every
+output fails open: empty runs `test:units`, integration and product. The
+source-level guards (`gate:static`, which includes `layer:check`), lint and
+`test:contract` run on every scope but `docs`.
+
+Only a run of every Zig and script suite (`complete=true`: `full`, `eval`,
+and `tests` when the suites ran and skipped no test file) records and uploads its executed test IDs.
+A narrowed run's IDs are a subset that `scripts/test_ids.py` would report as
+missing tests, so the **Test IDs (Linux)** job neither compares nor keeps
+them. A `migration` PR always takes the full scope, so its comparison runs;
+on a narrowed run it would fail there. Bases come from complete runs and
+main's nightly run. **Changed script unit suites** runs only on runs that
+are not complete, so no test is recorded twice.
+
+`zig build test:affected` applies the same decision to the working tree,
+untracked files included, against its merge base with `origin/main`
+(`-Daffected-base=<rev>`), and runs the selected suites offline
+(`TTY_SKIP_MODEL=1`; `zig build test` for `full` and `eval`, `windows:tty`
+for TTY on Windows), plus every changed script suite, as CI's checks leg
+does; the AGENTS.md checklist uses it in place of `zig build test`.
+
+### The nightly backstop
+
+main's nightly run (`schedule`, or `gh workflow run ci.yml --ref main`) is
+`full` on Linux, macOS and Windows. Every scope job records its decision,
+with the release fast path's, as the `change-scope` artifact (90 days). The
+nightly **Scopes of the day's merges** job (`scripts/ci_scope.py merged`)
+finds the pull request of every first-parent commit of the last 24 hours,
+reads the record of its newest CI run only (an older run may have had other
+labels) and writes commit, PR, scope, packages and reason to the job
+summary. Without a record the row is `unknown`; a fast-path run, which
+reused the base's suite results, is `fast-path`. When the nightly run
+fails, the `packages`, `tests`, `fast-path` and `unknown` rows are the pull
+requests that may not have run the failing suite. Recomputing the decision measures the rules
+instead: `python3 scripts/ci_scope.py replay --max-count 300 --rules HEAD`,
+with `--assume-cleared` for the end state of the migration.
 
 The scope step writes a **CI change attribution** job summary: the base,
 event, effective scope, reason, planned checks and a status/path/scope table.
@@ -76,7 +314,9 @@ A path's narrow scope does not override a wider scope required by another
 path or by unavailable attribution inputs. This is a plan, not test-result evidence.
 
 `agentcore-windows.yml` keeps its native-gate path filter for pull requests
-and legacy merge groups. Required jobs
+and legacy merge groups, including `build.zig` and every file under `build/`.
+Documentation-only and evaluation-only changes still skip the native build.
+Required jobs
 continue reporting under their existing names; a missing scope output runs
 the expensive steps.
 
@@ -138,7 +378,8 @@ ordering checks; it is not the normal delivery path.
 ### Reusable full-CI evidence
 
 `Full PR evidence` waits for every CI suite, including SDK and Windows TTY,
-to succeed. Only full-scope, non-fast-path PR runs upload `pr-ci-evidence`:
+to succeed; macOS and Windows through `Gates (macOS)` and `Gates (Windows)`,
+wherever the gates ran (§6). Only full-scope, non-fast-path PR runs upload `pr-ci-evidence`:
 the tested merge commit/tree, head/base, repository, run ID and attempt.
 The release fast path finds a merged PR for the exact base commit, requires
 a successful run of `ci.yml`, and compares downloaded evidence with the base's
@@ -182,7 +423,9 @@ over its platform's share:
 |---|---|---|
 | `gates-linux` | `units`, `product`, `release`, `checks` | One flag each, below |
 | `gates-macos` | `units-checks`, `product`, `release` | `units` and `checks` on one; one flag each on the others |
+| `gates-macos-vm` | `all`, on a pool VM (§6) | Every flag of the `gates-macos` legs in one job |
 | `windows-gates` | `units`, `integration`, `product`, `release` | One flag each |
+| `windows-gates-vm` | `all`, on a pool VM (§6) | Every flag of the `windows-gates` legs in one job |
 | `tty-linux` | three shards | Every third case of `tests/tty` |
 | `tty-windows` | eight shards | Every eighth case, under ConPTY |
 
@@ -195,7 +438,18 @@ The gate flags (Windows has no `checks` leg; its version state gate runs on
 | `integration` | Windows only: `zig build test:integration`, whose integration suite waits five minutes for the ReleaseSmall app there |
 | `product` | `zig build test:product` (the smokes, and the evaluation suite as three shards), with the pinned WorkBuddy-Bench checkout (POSIX); the native platform modules on Windows |
 | `release` | The bundle verification, the install prefix, kernel provenance and staging, the release layout, `install.sh` (`install.ps1` on Windows) and the reproducible archive; on POSIX also the footprint red lines (`scripts/perf_baseline.sh`, report-only: written to the job summary, never fails the leg); on macOS also its native ARM64 executable built for the release target and held to it (`scripts/check_binary_baseline.py`); on Windows also the version state gate and the Windows script suites |
-| `checks` | `zig fmt`, the version state gate, `zig build test:lib -Doptimize=ReleaseSafe`, the coverage audit, the documentation checks and notices (Linux), the script unit suites and `git diff --check` |
+| `checks` | The linters (`scripts/lint.py`, Linux), the version state gate, `zig build test:lib -Doptimize=ReleaseSafe`, the contract snapshots (`zig build test:contract`, Linux; `tests/README.md`), the coverage audit, the documentation checks and notices (Linux), the script unit suites and `git diff --check` |
+
+Before any of these, every leg on every platform runs `zig build
+gate:static`: `zig fmt --check`, the scans of `http-status:gate`,
+`subsystem:boundary` and `layer:check`, the `scripts/tests/test_*_discipline.py`
+scans and `git diff --check`, the guards that only read the source. It
+compiles only the three small scanners: the boundary gates' self-tests are test binaries,
+which install the fs-helper, so they stay in `test:units`. They take seconds, and the build runner
+has no fail-fast: inside a suite step a failed guard is reported only when
+the whole step has finished, minutes later (#587). The boundary gates and
+the discipline scans stay in `test:units` as well, so `zig build test`
+alone still runs them.
 
 The rules that keep the split from dropping coverage:
 
@@ -221,11 +475,59 @@ The rules that keep the split from dropping coverage:
   are never skipped, and pass only if every need's result is `success`. A
   failed, cancelled or skipped leg fails the check. `TTY (Windows)` is not
   required, but it reports the same way so that it can become required.
-- **The TTY shards partition the cases.** `run_tty_tests.py --shard K/N`
-  (or `TTY_SHARD`) runs the cases whose index in the sorted list is `K-1`
-  modulo `N`; a TTY case checks that the shards cover the list exactly once.
-  Shards run on separate runners, not concurrently on one, because the
-  cases assert pty timing.
+- **The TTY shards partition the cases.** `tests/tty/domains.json` groups every
+  `tests/tty/cases/test_*.py` module into domains (`smoke`, `runner`, `mcp`,
+  `kg`, `teamwork`, `provider`, `tui`, `e2e`). `run_tty_tests.py --domains`
+  (or `TTY_DOMAINS`, empty = all domains) narrows the run before sharding, so
+  subsystem-local changes (`lsp`, `jev`, `telemetry`, `teamwork`, `mcp`, `kg`,
+  model picker, or single-domain TTY case edits) run only their domains while
+  unreachable CLI transports (`apps/cli/src/web/`, `apps/cli/src/daemon/`) skip
+  TTY. `run_tty_tests.py --shard K/N`
+  (or `TTY_SHARD`) runs the cases whose index in the filtered sorted list is `K-1`
+  modulo `N`; a shard past the end of a narrowed domain list exits 0 after
+  reporting 0 cases, and a TTY case checks both domain coverage and that the
+  shards cover the list exactly once.
+  In CI, shards run on separate runners, not concurrently on one, because
+  the cases assert pty timing. Locally, `run_tty_tests.py --jobs N` runs N
+  of these shards at once on one machine and merges their results (#588):
+  the cases mostly wait for the screen to go quiet, so the wall time drops
+  with the shard count. A case that holds a fixed host resource (the OAuth
+  callback ports of `test_login`) is marked `tty_driver.runs_alone` and runs
+  by itself after the shards; every case has a time limit there, so one
+  hang (#569) fails that case instead of stalling the run
+  ([tests/tty/README.md](https://github.com/metask-ai/metacodes/blob/a06459f7ad9ce0e048059dafdb7d61077d430810/tests/tty/README.md)).
+- **The tests that ran are recorded by ID.** On Linux the `units`,
+  `product` and `checks` legs set `METACODES_TEST_IDS_DIR` before their
+  suites. Every Zig test binary records the tests it runs: the sharded
+  suites through `scripts/sharded_test_runner.zig`, all the others, and the
+  native `zig test packages/base/src/platform/platform.zig` step, through
+  `scripts/recording_test_runner.zig`, which speaks the build runner's
+  protocol as Zig's default runner does, so `--test-timeout` still applies.
+  `METACODES_TEST_ROOT` tells both where the binary's root file lives, so a
+  test's namespace is the same whichever root compiled it. The
+  `scripts/tests` suites and the evaluation shards record too. The legs
+  upload the records as `test-ids-raw-<leg>`; no test runs twice for it.
+  `Test IDs (Linux)` waits for every Linux leg to pass, merges the records
+  into the `test-ids` artifact (kept 90 days) and, on a pull request,
+  compares it with the IDs recorded on the base's tree. The comparison goes
+  to the job summary. It fails a PR labelled `migration` that drops a test
+  without explaining it in `tests/test_ids/` in that PR. The required `Gates (Linux)` check needs this verdict.
+  Full-scope migration runs pin the tested merge, its first parent and both
+  trees after scope selection. The baseline uses the full Linux PR inventory,
+  including tests executed in both units and checks. A same-tree artifact is
+  reusable only if its producer covered that inventory. A scheduled or manual
+  main run that skipped a PR-only shard cannot supply the baseline. On a miss,
+  three independent Linux jobs replay the parent
+  revision's own test setup and recording steps while the head gates run.
+  The base checkout supplies the collector and TTY inventory. The collector
+  verifies each leg, source, root and shard against
+  `tests/test_ids/linux-sources.tsv` at the corresponding revision. Update
+  that inventory alongside changes to the Linux recording plan. Old artifacts
+  require the producer's full-scope record and raw shards for validation.
+  Incomplete head scope or baseline evidence fails the migration check. Adding or removing the label runs CI again
+  ([tests/README.md](../tests/README.md)).
+
+The [baseline replay for migration PR #809](history/TEST_ID_BASELINE_REPLAY.md) measures the Linux work needed to reconstruct a missing base.
 
 What it costs:
 
@@ -237,10 +539,11 @@ What it costs:
   macOS jobs at once. A run uses about thirty jobs, four of them on macOS
   (three gate legs and `SDK bindings (macOS)`), so macOS groups the flags
   instead of giving each its own runner. Runs that overlap can still queue
-  macOS jobs.
-- **Cache lines.** Each gate leg keeps its own setup-zig cache
-  (`cache-key: ${{ matrix.leg }}`), since each builds a different share of
-  the graph. The TTY shards build the same binaries and share one.
+  macOS jobs; the self-hosted pool (§6), when it is on, takes the gates off
+  that limit.
+- **Cache lines.** Each gate leg keeps its own Zig cache line
+  (`gates-<leg>`, §5), since each builds a different share of the graph. The
+  TTY shards build the same binaries and share one.
 - **Build runner jobs.** The suite steps pass `-j$ZIG_BUILD_JOBS`: 8 on the
   four-core Linux and Windows runners, 6 on the three-core macOS one, whose
   7 GB cannot hold more overlapping LLVM builds. The build runner runs that
@@ -267,9 +570,10 @@ ones that land nowhere:
 |---|---|---|---|
 | A Zig test in an existing root (`src/**`, `apps/cli/src/**`, a file the aggregate inventories `tests/integration_suite.zig` or `apps/cli/tests/suite.zig` import) | Nothing to wire | The part that compiles that root | The roots' own inventories and `scripts/test_coverage_audit.sh` |
 | A new test binary or build step | A test binary is created with `addRecordedTest` (its tests then appear in the test IDs); `test:units` if it needs no installed product, `test:integration` if it runs the installed CLI, `test:product` if it drives the built product end to end | Every platform's legs for that part | `test_gate_manifest.py`: `test` is exactly the three parts |
-| A module under `scripts/eval/tests/` | Nothing to wire, unless it shares state outside its own temporary directories with another module (the live checkout, a fixed path): then both declare one `EVAL_SHARD_GROUP`, and the group runs in one shard, in order | An evaluation suite shard of `test:product` | `test_run_shard.py`: the shards partition the modules, and the plugin-v1 group stays in one shard |
-| A case under `tests/tty/cases/` | Nothing to wire | A TTY shard | The TTY case `test_runner_shards` |
+| A module under `scripts/eval/tests/` | Nothing to wire, unless it shares state outside its own temporary directories with another module (the live checkout, a fixed path): then both declare one `EVAL_SHARD_GROUP`, and the group runs in one shard, in order. A long module whose classes share nothing (only temporary directories and ephemeral ports) may declare `EVAL_SHARD_BY_CLASS = True`, and `run_shard.py --jobs` runs each class as its own unit | An evaluation suite shard of `test:product` | `test_run_shard.py`: the shards partition the modules, the `--jobs` units run every test once, and the plugin-v1 group stays in one shard |
+| A case under `tests/tty/cases/` | Nothing to wire, unless it holds a fixed host resource (a fixed port or path) that another case also uses: then mark it `tty_driver.runs_alone`, and local `--jobs` runs it by itself | A TTY shard | The TTY case `test_runner_shards` |
 | A suite under `scripts/tests/` | A command in a `test:*` part of `build.zig`, or a step with a leg flag in `ci.yml` | That part or leg | `test_gate_manifest.py`: every module runs on pull requests, or is listed with where it runs instead |
+| A guard that only reads the source (a `test_*_discipline.py` scan, a boundary gate) | `test:units`, and also `gate:static` in `build.zig` | First on every gate leg, and in `test:units` | `test_gate_manifest.py`: every discipline scan is in `gate:static`; `test_ci_scope.py`: every gate leg runs it before anything else that builds |
 | A step in `ci.yml` | The leg flag of the work it belongs to (`units`, `integration`, `product`, `release`, `checks`) | Those legs | `test_ci_scope.py`: only the listed setup steps carry no flag, and every flag is set by a leg |
 | A smoke or another long command in `test:product` | Captured output (`expectExitCode(0)`) when it should overlap the rest; inheriting the terminal, it waits for every other such command | The product legs | Build Summary durations |
 
@@ -305,3 +609,200 @@ product (8.2), Gates (macOS) / product (7.2) and Gates (Linux) / units
 (7.1). The organization's job limits bound what more legs can buy: a run
 uses about thirty-five jobs, so two overlapping runs already reach the limit
 of 60, and four macOS jobs leave one of the five for every other run.
+
+## 5. Caches: main writes, pull requests read
+
+Every runner starts empty, so a job compiles only what it cannot restore.
+Until November 2026 every run both restored and saved, through setup-zig's
+`use-cache` and `actions/cache`, and two things went wrong (measured
+2026-11-18):
+
+- **The first run of every pull request compiled cold.** A run can restore
+  what its own ref saved and what its base branch saved, never another pull
+  request's caches. Pull requests saved only to their own ref, and since main
+  pushes stopped running CI (§3) nothing saved to `main`: it held three
+  entries, a macOS Lean cache, one 92 MB Zig cache and the Zig tarball.
+- **Pull requests crowded each other out.** Cache keys are immutable, so
+  every run saved a new copy of every line: 2 to 2.9 GB per run of a pull
+  request. The repository held 12.3 GB against GitHub's 10 GB, and GitHub
+  evicts the least recently used entries, so a pull request's entries could
+  be gone before it pushed again.
+
+So one run writes and every other run reads:
+
+| Run | `WARM_CACHE` | Zig cache | Lean toolchain and products |
+|---|---|---|---|
+| `main`'s `schedule` run (19:00 UTC nightly) or a `workflow_dispatch` on `main` | `true` | Starts empty; each line saves what it built under `zig-0.16.0-<os>-<arch>-<line>-run-<run id>-<attempt>` | Restores; the `units` leg saves when no entry holds this hash of the Lean sources |
+| Everything else: pull requests, a legacy merge group, a dispatch on another branch | `false` | Restores the newest entry `main` saved for its line (that key without the run ID, matched as a prefix); saves nothing | Restores; saves nothing |
+
+A line is a gate leg (`gates-<leg>`), a platform's TTY shards (`tty`, saved
+by shard 1), a platform's SDK job (`sdk`) or the AgentCore Windows gate
+(`agentcore-gate`, `agentcore-windows.yml`). setup-zig still points
+`ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` at `.zig-cache`, with its own
+cache off because it saves on every run; `actions/cache` (restore, then save
+at the end of the job) gave way to `actions/cache/restore` and
+`actions/cache/save` for the same reason. setup-zig still caches the Zig
+tarball itself (about 50 MB) under an exact key and saves it only on a miss,
+so once `main`'s warm run holds it a pull request only reads it.
+
+**Why nightly, not after every merge.** Zig 0.16's build runner cannot
+compile tests without running them, so warming a line means running it. A
+run after every merge would bring back the post-merge full run §3 removed,
+and take macOS jobs during the working day. A cache a few hours old costs
+little: Zig recompiles every artifact whose sources changed, so a pull
+request that changes `src/` rebuilds the app and the large test binaries
+from either cache. What `main`'s cache saves is what changes rarely: Zig's
+runtime libraries, the Lean products, TinyKG staging, the tools, and test
+binaries the change does not reach. Dispatch `CI` on `main` to warm at once,
+for example after a Zig or Lean toolchain bump.
+
+**What it costs.** One full CI run a night, about thirty jobs and four on
+macOS, which also reports `main`'s health. A pull request's second push
+restores `main`'s cache, not its own first run's; it recompiles what its
+change reaches either way. The warm run starts each Zig line empty, so an
+entry holds only what the current tree builds and does not grow night after
+night (setup-zig's `cache-size-limit` guarded against that growth before);
+earlier nights' entries are no longer read and are evicted first.
+`rule-control.yml` (dispatch only) and `release.yml` (no Zig cache) keep
+their own settings.
+
+The macOS pool job keeps its caches on its host instead (§6).
+
+`scripts/tests/test_ci_scope.py` (`CacheTest`) pins the wiring: nothing but
+the warm run saves; each restore key is its save key without the run ID, and
+both run wherever Zig is set up; `WARM_CACHE` is true only for `main`'s
+scheduled or dispatched run.
+
+## 6. The macOS and Windows gates: a self-hosted runner first, hosted legs as the fallback
+
+Each of the two platforms has a self-hosted runner for this repository:
+macOS on the organization's Mac Studio, Windows on AIPC. The gates of an
+organization member's pull request try it first; every other pull request
+stays on hosted runners.
+
+**For now, a runner on the host.** Since 2026-11-19 macOS uses
+`MacStudio-metacodes`, a runner on the Mac Studio's own `ci-host` account (no
+VM: an idle macOS guest took all 32 GB), in the runner group
+`metacodes-public-ephemeral` with the label `metacodes-macos-vm`, one job at
+a time (`slots: 1`). Windows stays switched off until AIPC has a runner.
+Nothing isolates one job from the next or from the host account, so the
+guard is who gets there, in two places:
+
+- **The plan** sends a pull request to the runner only when GitHub reports
+  its author as an organization `MEMBER` or `OWNER`, or as a `COLLABORATOR`;
+  everyone else, and an unknown association, goes `hosted` ("external
+  contributor"). It never decides by fork: most members open pull requests
+  from their own forks.
+- **The runner**, whatever a pull request's own `ci.yml` asks for: a hook
+  before every job lets through only the authors on the host's allowlist,
+  which holds the organization's members, and fails any other job, outside
+  collaborators included whatever their access. That is the boundary, since a
+  pull request runs its own copy of this plan; the plan only keeps external
+  pull requests from turning red there. Outside contributors' fork pull
+  requests also wait for a maintainer's approval before any workflow runs.
+
+`COLLABORATOR` counts because GitHub reports a member whose membership is
+private that way when they have direct access to the repository. The
+repository has no outside collaborators (checked 2026-11-19); the plan would
+send one's pull request to the runner and the hook would fail it, so an
+outside collaborator's gates turn red there until they join the allowlist.
+The same holds for a new member until the allowlist is updated. A private member without
+direct access shows as `CONTRIBUTOR` and stays on hosted runners until they
+make the membership public. The single-use VM pools
+([VM_POOLS.md](https://github.com/metask-ai/metacodes/blob/a06459f7ad9ce0e048059dafdb7d61077d430810/doc/VM_POOLS.md)) are kept for AIPC or a later host and would
+serve the same labels and wiring. Below, "pool" means whichever runner
+serves a platform's label.
+
+Hosted macOS is the bottleneck: five jobs at once for the organization, three
+cores and 7 GB each. On 2026-11-17/18 a macOS job waited a median 7.5 minutes
+for a runner (p90 27.8) while Linux and Windows waited seconds, and macOS
+finished last in 38 of 39 runs. Hosted Windows does not queue (median 0.1
+minutes; the legs ran a median 7.2 minutes); its pool can win only on a job's
+own speed, so each platform has its own switch and its own measurements.
+
+**One job on a VM, legs on hosted runners.** A pool VM has the cores and
+memory a hosted runner lacks, so `gates-macos-vm` and `windows-gates-vm` run
+every flag of their hosted legs in one job (`Gates (macOS) / all`, `Gates
+(Windows) / all`, the platform's shared step list, its own cache line
+`gates-all`), without the legs' repeated checkout, setup and compilation.
+Hosted runners keep the split legs of §4. TTY (Windows), the SDK jobs and
+AgentCore Windows stay on hosted runners.
+
+**The pool host keeps its own caches.** The hosted runners start empty
+and restore `main`'s caches (§5); the macOS pool job runs on a persistent
+host, where those downloads cost the host's network about 650 MB a job (the
+`gates-all` Zig cache, 342 MB, and the Lean cache, 312 MB, measured
+2026-11-23 over 114 jobs) for data its disk already held. So the pool job
+restores and saves neither: its checkout skips its own clean, and the step
+`Keep the caches on the pool host` cleans the tree with `git clean -ffdx`
+except `.zig-cache` and `control-plane/lean/.lake`, then fails unless the
+tree is clean. Both stay real directories inside the workspace, at the paths
+the hosted legs use, because tests and the kernel builds expect their
+temporary and output paths under the checkout; `~/.elan` is already in the
+host account's home. `main`'s warm run empties the Zig cache first, so it
+holds what the current tree builds and does not grow night after night.
+Zig's cache is content-addressed and Lake hash-verifies its products, so a
+stale entry is rebuilt, never trusted. A pool of single-use VMs
+([VM_POOLS.md](https://github.com/metask-ai/metacodes/blob/a06459f7ad9ce0e048059dafdb7d61077d430810/doc/VM_POOLS.md)) would start each job cold under this step and
+needs a cache on its host's network instead. The Windows pool job keeps the
+hosted caches until AIPC has a runner.
+
+**The switch.** `.github/runner-pools.json` holds, per platform, `self_hosted`
+(on or off), the pool's `label`, its `slots`, the `pickup_timeout_minutes`,
+the pool job's `zig_build_jobs` and `timeout_minutes`. A file, not a
+repository variable: vars and secrets do not reach a fork's pull request,
+which most pull requests here are, while every pull request's merge commit
+carries `main`'s switch. Switching a pool off is a pull request whose own run
+already obeys it.
+
+**Where a run goes** (`runner-plan`, `scripts/ci_pool_plan.py plan`). With the
+run's read-only token it lists this repository's other CI jobs once, counts
+per platform those that hold or wait for one of its pool's VMs, and decides
+each platform, first match wins:
+
+| Situation | Mode |
+|---|---|
+| Switch off, unreadable or invalid | `hosted` |
+| Release fast path, or a documentation-only change | `hosted` (the gates only check out) |
+| `main`'s warm run (§5) | `both`, so both cache lines stay warm |
+| Not a pull request, or its author is not an organization `MEMBER`, `OWNER` or `COLLABORATOR` | `hosted` |
+| Running plus waiting pool jobs fill the slots | `hosted` |
+| A pool job has waited longer than the pickup timeout | `hosted`: the pool may be down |
+| Otherwise | `self-hosted` |
+| Any error reading GitHub | `hosted` |
+
+**Falling back after dispatch.** Two runs can see the same free slot, and a
+pool can fail after a run chose it. `gates-macos-watch` and
+`windows-gates-watch` (`… watch`) follow their run's pool job: a VM that
+takes it within the pickup timeout is followed to the end and its conclusion
+reported; otherwise `fallback=true`, and the hosted legs, which wait for the
+watch on `self-hosted`, run. If a VM takes the pool job after that, its
+stand-down step sees the finished watch and sets `FAST_PATH=true`, so every
+later step skips (the pool job's env leaves `FAST_PATH` to that step).
+
+**The required checks** (`gates-macos-result`, `gates-windows-result`, `…
+verdict`) never need a pool job: a pool that is down would keep it queued for
+GitHub's 24 hours. Each reads its platform's plan, watch and hosted legs:
+
+| Mode | `Gates (macOS)` / `Gates (Windows)` passes when |
+|---|---|
+| `hosted`, or no plan | the hosted legs succeeded |
+| `self-hosted` | the watch reports the pool job succeeded; after a fallback, the hosted legs succeeded |
+| `both` | the hosted legs succeeded, and the pool job succeeded or no VM took it |
+
+A pool job that fails (a test, or its VM) is a failure, not a fallback, and
+its watch fails with it after writing its outputs, so `gh run rerun --failed`
+reruns the pool job, the watch and the jobs that need it, and the gate decides
+on the new pool job instead of the old `vm_result`; a watch that falls back
+succeeds. Costs: the plan adds a few seconds before
+the macOS and Windows gates; a run on a pool keeps an ubuntu watch job beside
+it; a fallback after dispatch costs the pickup timeout; on the nightly `both`
+run the hosted legs start after the pool job ends, since they wait for the
+watch; a pool job no VM ever takes stays queued in its run until a VM takes
+it (and stands down) or GitHub's 24 hours pass, without affecting the
+required check.
+
+`scripts/tests/test_ci_pool_plan.py` pins the decisions, the watch, the
+stand-down and the verdict for both platforms, and the wiring: each pool job
+is every hosted leg of its platform in one, the required checks never need
+them, and only they use the pools' labels (no workflow uses `self-hosted`).

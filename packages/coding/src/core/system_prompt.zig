@@ -867,21 +867,12 @@ fn buildDeferredToolsSection(
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var any = false;
-    if (tool_defs) |defs| {
-        for (defs) |def| {
-            if (!def.deferred or def.retired or !toolNameEnabled(enabled_tool_names, def.name)) continue;
-            if (tools.getTool(def.name)) |tool| if (tool.tinykg_gated and !kg_ready) continue;
-            const summary = try deferredDescriptionSummary(allocator, def.description);
-            defer allocator.free(summary);
-            try appendDeferredLine(allocator, &buf, &any, def.name, summary);
-        }
-    } else {
-        for (tools.registry) |tool| {
-            if (!tool.deferred or (tool.tinykg_gated and !kg_ready) or !toolNameEnabled(enabled_tool_names, tool.name)) continue;
-            const summary = try deferredDescriptionSummary(allocator, tool.description);
-            defer allocator.free(summary);
-            try appendDeferredLine(allocator, &buf, &any, tool.name, summary);
-        }
+    for (tool_defs orelse &.{}) |def| {
+        if (!def.deferred or def.retired or !toolNameEnabled(enabled_tool_names, def.name)) continue;
+        if (tools.getTool(def.name)) |tool| if (tool.tinykg_gated and !kg_ready) continue;
+        const summary = try deferredDescriptionSummary(allocator, def.description);
+        defer allocator.free(summary);
+        try appendDeferredLine(allocator, &buf, &any, def.name, summary);
     }
     if (!any) return try allocator.dupe(u8, "");
     return try buf.toOwnedSlice(allocator);
@@ -891,7 +882,7 @@ fn buildDeferredToolsSection(
 /// signature. The tool list follows after one blank line.
 const DEFERRED_TOOLS_HEADER =
     \\# Deferred tools
-    \\The tools below are available but their parameter schemas are not loaded yet, so you cannot call them directly. To use one, first call ToolSearch with `select:<name>` (or keywords) to fetch its schema; after that it is callable like any other tool.
+    \\The tools below are available but are not in your tools list. To use one, first call ToolSearch with `select:<name>` (or keywords) to fetch its schema, then call it through CallTool with its exact name and its arguments.
     \\
 ;
 
@@ -1380,8 +1371,7 @@ test "KG prompt enforces staged semantic neighborhood only when KG is ready" {
     try testing.expect(std.mem.indexOf(u8, with_kg, "Persistent task control-plane algorithm") != null);
     try testing.expect(std.mem.indexOf(u8, with_kg, "A title or compact summary alone is insufficient") != null);
     try testing.expect(std.mem.indexOf(u8, with_kg, "never leave finished work claimed/open") != null);
-    try testing.expect(std.mem.indexOf(u8, with_kg, "# Deferred tools") != null);
-    try testing.expect(std.mem.indexOf(u8, with_kg, "FormalAuditTask") != null);
+    try testing.expect(std.mem.indexOf(u8, with_kg, "# Deferred tools") == null);
 
     const without_kg = try buildFull(testing.allocator, "claude-opus-4-7", null, null, null, "", false, "/tmp");
     defer testing.allocator.free(without_kg);
@@ -1389,8 +1379,7 @@ test "KG prompt enforces staged semantic neighborhood only when KG is ready" {
     try testing.expect(std.mem.indexOf(u8, without_kg, "ALIAS BRANCH HAS PRIORITY") == null);
     try testing.expect(std.mem.indexOf(u8, without_kg, "KgContext") == null);
     try testing.expect(std.mem.indexOf(u8, without_kg, "Persistent task control-plane algorithm") == null);
-    try testing.expect(std.mem.indexOf(u8, without_kg, "- TaskList") != null);
-    try testing.expect(std.mem.indexOf(u8, without_kg, "FormalAuditTask") == null);
+    try testing.expect(std.mem.indexOf(u8, without_kg, "# Deferred tools") == null);
 }
 
 test "deferred prompt projection follows runtime catalog without changing stable common path" {
@@ -1780,7 +1769,6 @@ fn allToolDefinitions(allocator: std.mem.Allocator) ![]@import("metacodes-ai").j
         .name = tool.name,
         .description = tool.description,
         .input_schema = .{},
-        .deferred = tool.deferred,
     };
     defs[tools.registry.len] = .{
         .name = "weather__forecast",

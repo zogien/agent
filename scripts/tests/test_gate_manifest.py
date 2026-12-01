@@ -7,6 +7,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def build_source():
+    paths = [ROOT / "build.zig", *sorted((ROOT / "build").glob("*.zig"))]
+    return "".join(path.read_text(encoding="utf-8") for path in paths)
+
+
 def checklist_commands():
     text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     block = re.search(r"Before submitting:\s*\n\s*```sh\n(.*?)\n```", text, re.S)
@@ -87,7 +92,7 @@ class GateManifestTest(unittest.TestCase):
         named by a ci.yml step or a build.zig command (the `test` graph runs on
         every pull request), unless it is listed above."""
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         for path in sorted((ROOT / "scripts" / "tests").glob("test_*.py")):
             module = "scripts.tests." + path.stem
             with self.subTest(suite=path.stem):
@@ -128,7 +133,7 @@ class GateManifestTest(unittest.TestCase):
         checklist runs it first: the build runner has no fail-fast, so inside
         `gate:pr` a failed guard surfaces only at the end (#587)."""
         self.assertEqual(checklist_commands()[0], "zig build gate:static")
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         self.assertIn('const gate_static_step = b.step("gate:static",', build)
         deps = set(re.findall(r"\bgate_static_step\.dependOn\(&?([\w.]+?)(?:\.step)?\)", build))
         self.assertTrue({"gate_fmt", "http_status_gate_run", "subsystem_boundary_run", "gate_diff_check"} <= deps, deps)
@@ -142,7 +147,7 @@ class GateManifestTest(unittest.TestCase):
         self.assertIn("gate_pr_step.dependOn(gate_static_step);", build)
 
     def test_the_test_step_is_exactly_its_three_parts(self):
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         self.assertIn('const units_test_step = b.step("test:units",', build)
         self.assertIn('const integration_test_step = b.step("test:integration",', build)
         self.assertIn('const product_test_step = b.step("test:product",', build)

@@ -250,7 +250,6 @@ pub const Catalog = struct {
                         .required = builtin.input_schema.required,
                         .additional_properties = builtin.input_schema.additional_properties,
                     },
-                    .deferred = builtin.deferred,
                 },
                 .executor = .{ .builtin = builtin },
                 // Preserve the existing AgentLoop prefetch policy for selected
@@ -734,7 +733,7 @@ test "Selection redescribes builtin tool descriptions via describe_fn (缺陷 A)
     try std.testing.expect(bash_desc.len > 0);
     try std.testing.expect(!std.mem.eql(u8, bash_desc, tools.getTool("Bash").?.description));
     if (@import("builtin").os.tag == .windows) {
-        try std.testing.expect(std.mem.indexOf(u8, bash_desc, "PowerShell") != null);
+        try std.testing.expect(std.mem.indexOf(u8, bash_desc, "Windows") != null);
     } else {
         try std.testing.expect(std.mem.indexOf(u8, bash_desc, "/bin/sh") != null);
     }
@@ -1238,6 +1237,7 @@ test "Host stream equal bytes render cache-stable envelopes across artifact root
 
 test "builtin catalog and selection retain every registry permission category" {
     for (tools.registry) |builtin| {
+        if (!builtin.registered()) continue;
         var catalog = try Catalog.init(std.testing.allocator, &.{builtin.name}, &.{});
         defer catalog.deinit();
         var selection = try Selection.init(std.testing.allocator, &catalog, &.{builtin.name});

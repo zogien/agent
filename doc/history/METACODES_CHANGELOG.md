@@ -12,6 +12,278 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **Bench detects stale parent domains and cyclic cache gateway parents.**
+  The monitor asks children to re-run setup when their parent's mirror domains
+  change, while preserving compatibility with older gateway reports.
+  Configuration rejects parent chains that loop back to an earlier gateway.
+
+- **Bench cache gateways can share their caches across machines.** An
+  executor's `gateway` may now be `{"serve_port", "parent", "siblings"}`:
+  gateways on one LAN ask each other over HTCP before their parent, and a
+  parent serves its children over TLS with client certificates that setup
+  issues, limited to the cached domains. The 监控 page shows how many
+  downloads siblings and the parent answered.
+
+- **One Bench submission can evaluate several harnesses.** The 创建作业
+  form's Harness picker is now multi-select: several metacodes versions plus
+  Claude Code, Codex CLI and Pi, each pinned to a version. The same tasks,
+  models and attempts are queued on one profile per harness as a single
+  batch. The batch page (`#/batch/<id>`) opens 逐题对比 over all of them per
+  suite and model, and every column of the compare matrix links its trial's
+  trajectory to the baseline's (轨迹对比).
+- **Bench profiles can run Claude Code, Codex CLI or Pi.** The 创建作业 form's
+  Harness picker runs Harbor's own agent at a fixed version on the same
+  tasks and models, through the same credential relay, as a profile of its
+  own. Its trajectories open on the trial page like metacodes', and the
+  compare matrix links each task's two trials side by side (轨迹对比).
+  SSH executors need `metacodes bench setup --executor <name>` (node
+  protocol 11).
+- **Bench executors can send every task-container download through a cache
+  gateway.** With `"gateway": true` on an SSH executor, setup runs a squid
+  gateway that decrypts and caches PyPI, GitHub, Hugging Face, npm, Go,
+  conda, Rust and the configured mirrors and passes other hosts through;
+  runs put their task containers on an internal Docker network whose only
+  way out is that gateway, while model requests reach the relay directly.
+  The 监控 page shows whether it runs and its hit rate per domain. Runs whose
+  tasks set their own networking keep the previous path.
+
+### Changed
+
+- **Windows without Git Bash searches with Grep and Glob again.** When the
+  Bash tool falls back to PowerShell or cmd, only a narrow set of PowerShell
+  commands runs without approval and cmd asks for everything. The CLI and the
+  Zig `AgentRuntime`'s default `coding` and `offline-coding` profiles now
+  add the ripgrep-backed `Grep` and `Glob` tools in that case, and only when
+  ripgrep resolves (the Windows bundle ships `bin/rg.exe`); they read like
+  `Read` and need no approval inside the workspace, and the Bash
+  description points searches at them. A search that matches nothing
+  returns `No matches found` instead of an `ArtifactCaptureEmpty` error, and
+  a missing or failing ripgrep is an error, never an empty result. With Git
+  Bash, on macOS and on Linux the tool list is unchanged. AgentCore Hosts
+  and the SDKs still cannot name `Glob` or `Grep` in `builtin_tools`.
+
+- **PowerShell searches on Windows run without a prompt.** Without Git Bash,
+  Bash runs through PowerShell, where every command asked for approval. Now
+  `Get-ChildItem`, `Select-String`, `Get-Content`, `Measure-Object`,
+  `Select-Object`, `Get-Location`, `Test-Path`, `Resolve-Path`, `Get-Item`
+  (and aliases such as `ls`, `dir`, `gci`, `cat`, `sls`), `rg` and read-only
+  `git` subcommands run without one when every parameter is a known read-only
+  one. Variables, subexpressions, script blocks, splatting, the call and
+  dot-source operators, redirection to a file and UNC paths still ask, and
+  cmd still asks for everything.
+
+- **Windows runs Bash through Git Bash when it is installed.** Bash,
+  background jobs and Monitor used PowerShell or cmd, which the read-only
+  classifier cannot read, so every search asked for approval. With Git Bash
+  (`METACODES_GIT_BASH_PATH`, the standard install directories, or the
+  install of the `git.exe` on `PATH`) they run with Git's tools first on
+  `PATH`, read-only commands such as `rg -n foo src` run without a prompt,
+  and the Bash description asks for bash syntax. Pinned check commands
+  (`--host-check`, Teamwork checks) run in that shell too, so a check written
+  for PowerShell must call `powershell -Command`. Hooks and skill `!` lines
+  keep PowerShell or cmd. Without Git Bash nothing changes.
+
+- **The Bench platform moved to `bench/`.** Its runtime, page, store,
+  suites, harness adapters, tests and documentation were under
+  `scripts/eval/harbor`, `scripts/eval/tests` and `doc/`; they are now
+  `bench/harbor`, `bench/tests` and
+  [bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes/blob/a06459f7ad9ce0e048059dafdb7d61077d430810/bench/BENCH_WORKBENCH.md), and Python entry
+  points are `python3 -m bench.harbor.<module>`. `metacodes bench`, its
+  state directory and stored results are unchanged. A node now loads its
+  agents from `bench.harbor`, so SSH executors need
+  `metacodes bench setup --executor <name>` (node protocol 12).
+- **Built-in tools keep the provider prompt cache for the whole session.**
+  CodeMap, FindSymbol, BashOutput, KillShell, Monitor, the Cron tools,
+  the Task tools and FormalAuditTask were deferred behind ToolSearch.
+  Loading one added it to the request's tool list, so every later byte of
+  the prompt missed the provider's prefix cache: on DeepSeek bench runs the
+  cache read fell from about 20k tokens to 2k at each activation. They now
+  send their schemas from the first request. ToolSearch stays in the tool
+  list for MCP tools even before a server connects, so a server connecting
+  or leaving mid-session no longer changes the tool list either.
+
+- **MCP tools and Skills no longer change the tool list mid-session.**
+  Loading a deferred MCP tool with ToolSearch still added its schema to the
+  tool list, and activating a Skill with `allowed-tools` narrowed the list
+  until the next message, so each of them cost a full prompt-cache miss.
+  MCP tools connected at startup are now in the tool list from the first
+  request when there are at most 30 of them. Every other MCP tool stays out
+  of it: ToolSearch returns its schema at the end of the conversation and
+  the model calls it through the new `CallTool` tool, which is permissioned,
+  hooked and shown under the called tool's own name. A Skill's tool limits
+  are enforced when a tool is called, as they already were, and its result
+  names the allowed and refused tools instead of shrinking the list.
+
+- **The permission dialog shows a call's whole arguments and says what
+  each answer covers.** It cut the arguments to 60 columns; they are now
+  wrapped in full and folded after ten lines or when the screen fills.
+  Tab opens the arguments, Left/Right or Page Up/Page Down moves between
+  pages, and Tab returns to the folded view. On short screens the argument
+  reader uses the space normally occupied by the answers. Previously,
+  `Yes, always` allowed the whole tool and `Don't ask again` denied it.
+  Each answer now names its scope:
+  - `[y] Yes, once`
+  - `[a] Yes, and allow <tool> in this project from now on`: the tool is
+    remembered for the session and written to the repository's
+    `.claude/settings.local.json`, which the next start there reads. It is
+    offered only where that holds: in a git repository, and not after the
+    session moved into a worktree with `EnterWorktree`. Elsewhere the
+    dialog has no `[a]`.
+  - `[n] No`
+  - `[d] No, and deny <tool> for the rest of this session`
+  - A shell command that is hard to undo gets no `[a]` and starts on No. Every
+    part of it counts, read the way the shell splits and unquotes it: through
+    keywords and subshells, `NAME=value` prefixes, wrappers such as `timeout`,
+    `env`, `xargs` and `npx`, `$(…)` and backticks, `sh -c`, `cmd /c`,
+    `powershell -Command` and `eval`, with program names matched in any case
+    and without `.exe`. It is hard to undo when it deletes files (such as
+    `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `rimraf`, `dd` with `of=`,
+    `mkfs`, `find -delete` or `-exec rm`, `Remove-Item`, `del`, `rd`,
+    `Clear-Content`, `format`), discards work (`git clean`, `git rm`,
+    `git restore`, `git reset --hard`, `git checkout` with `--`, `.`, `-f` or
+    a commit and a path, `git switch -f` or `--discard-changes`,
+    `git stash drop` and `clear`, `git branch -D` or `-d -f`,
+    `git worktree remove -f`, `git reflog expire`, `git tag -d`), pushes or
+    publishes (`git push`, `npm`, `pnpm`, `yarn`, `bun`, `cargo`, `poetry` and
+    `uv publish`, `twine upload`, `gem push`, `docker push`, `podman push`),
+    reaches the network (`curl`, `wget`, `ssh`, `scp`, `sftp`, `rsync`, `nc`,
+    `telnet`, `ftp`, `Invoke-WebRequest`, `Invoke-RestMethod`) or raises
+    privileges (`sudo`, `doas`, `su`, `pkexec`, `runas`). Other tools are not
+    judged this way.
+  - A Bash, Read, Grep or Glob call the permission gate refused shows as
+    `Did not run 1 shell command`, `Did not read 1 file`,
+    `Did not search for 1 pattern` or `Did not look for files` rather than
+    as if it ran.
+
+### Fixed
+
+- **Cancelling a task no longer can kill the whole process with SIGIO on
+  Linux.** `std.Io.Threaded` cancels a blocked task by sending SIGIO to its
+  thread, and each instance's `deinit` restores the SIGIO disposition it found
+  at `init`. When two instances overlapped and the earlier one was
+  deinitialized first, SIGIO went back to its default action, so the next
+  cancellation in the surviving instance terminated the process (a nightly
+  Release `cli-suite` shard ended with `signal IO`). `platform.signal.threadedIo`
+  now records a no-op handler as the saved SIGIO disposition, under the same
+  condition that already keeps SIGPIPE ignored.
+
+- **Dragging the terminal window's edge back and forth no longer stacks
+  rules above the input box (#950).** In Terminal.app and tmux, every redraw
+  that came two or more columns after the last one raised the box two rows;
+  once it reached the top of the screen, its rules (in tmux, whole copies of
+  the box) were left in the scrollback. A resize now wakes the TUI at once,
+  even when the signal lands on another thread. The box, or the spinner and
+  box during a reply, is erased at the first resize of a drag and drawn
+  again once the size has not changed for 300 ms; streamed text keeps
+  flowing meanwhile. A single jump of two columns or more, such as
+  maximizing the window, still raises the box once.
+
+- Changes under `build/` now run the AgentCore Windows native gates.
+  Changing `build/agentcore.zig` also selects TTY checks, whose native-target
+  settings come from that file.
+
+- WorkBuddy overlay installation ignores Python bytecode and cache directories,
+  keeping its file list and content digest stable after source modules are
+  imported and matching the embedded runtime.
+
+- **Bench labels match the selected harness and dataset.** Profile, job,
+  leaderboard and model comparison views use the server's version label,
+  so Claude Code, Codex and Pi versions have no extra `v` prefix. A
+  WorkBuddy dataset shows fixed concurrency even when its profile enables
+  automatic concurrency for Harbor datasets.
+
+- AgentCore checks the local context limit before sampling even when there
+  is no older history to compact or compaction would save too little. At
+  or above the limit, the Run reports a `context_window` failure (#896).
+
+- A suspended SessionHost Run now records its permission mode and model.
+  Reopening with a different mode or model returns an error, logs the
+  recorded mode and model beside the ones the open asked for, and keeps the
+  outstanding request for a matching reopen (#475, #933).
+
+- **A Session with a request suspended by an earlier version opens, and the
+  request is cancelled.** Its record does not say which permission mode and
+  model its Run was suspended under, so that Run is never resumed with an
+  answer. Since #475's fix, `open(.resume)` refused such a Session with
+  `SuspendedRunConfigMissing`, so it could not be opened at all. Now it opens
+  and the request is cancelled, also over an answer recorded before the
+  restart: the resumed Run only records the call failing with `InputAborted`
+  and stops without a model request (`ui_request_closed` `cancelled`,
+  `run_done` `aborted`), a log line names the request, and the Session takes
+  new work. The request takes no answer, also if the project rules refuse the
+  Run that records its cancellation; an interrupt or the next open cancels it
+  again (#933).
+
+- **A process teammate gets the lead's key and `--base-url`, and the model
+  and effort its Task names.** A teammate started with
+  `--teammate-mode process` resolved its credential again: with a lead that
+  had `--api-key` or `METACODES_API_KEY_FD` it had no key, or read the
+  lead's spent descriptor number. It used the provider's own endpoint
+  instead of the lead's `--base-url`, and it ignored the model and effort
+  the `Task` named. While the lead still sends the key it was started with,
+  and the teammate uses the same provider, channel, and endpoint,
+  the lead now hands the key over on a descriptor the teammate reads and
+  closes before it starts anything else. The teammate checks its own
+  resolved route before using the key and stops if the channel configuration
+  changed its destination. The key is never in the arguments
+  or the environment; the teammate uses it as `--api-key`, ahead of a
+  Metask key in its environment or `.env`, and `METACODES_API_KEY_FD` no
+  longer reaches the teammate's environment. With the key, the lead also
+  passes its `--base-url` when the endpoint it is on came from that flag;
+  without the key it passes none, so a teammate on credentials of its own
+  never sends them to the lead's endpoint. A key longer than 4096 bytes is
+  not handed. The Task's `--model` and `--reasoning-effort` follow the
+  lead's. A Task that names a model is
+  refused when the lead's route names neither a provider nor an endpoint,
+  since the model's name alone would then choose the provider. Process
+  teammates stay POSIX-only.
+
+- **`METACODES_API_KEY_FD` works with a provider named at start.** A start
+  that named its provider with `--provider`, `--offer` or
+  `METACODES_PROVIDER` ignored the key on that descriptor: a named provider
+  looked for its environment variables, saved key or sign-in, and
+  `--provider metask` used the Metask sign-in. It now reads the descriptor
+  once and uses its key as it would `--api-key`. On a provider other than
+  Metask, passing it with `--api-key` or with `METASK_API_KEY` set is
+  refused as ambiguous; on Metask, a key given with `--api-key` or in
+  `METASK_API_KEY` comes first and the descriptor is left unread. A
+  provider that a preset, the directory's
+  preset or the stored default chose keeps its own key and leaves the
+  descriptor unread, and a descriptor the start does not read is closed on
+  exec, so no tool, MCP server or language server it starts inherits it.
+
+- **A launched teamwork Manager gets the reply to its last call before it
+  is stopped** (#735). When a run ended (`teamwork_cancel`, the budget,
+  Ctrl+C), the host stopped a Claude Code Manager as soon as the MCP relay
+  had read the replies out of `mcp.out`, which can be before the relay has
+  written them to the Manager, so the reply to `teamwork_cancel` was now
+  and then lost. The host now closes `mcp.out` and stops the Manager once
+  the relay's reader has written everything and exited (it holds the only
+  writer of a third FIFO, `mcp.done`), the Manager has exited, or 2 seconds
+  have passed.
+
+- **WebFetch returns Markdown and plain-text pages as they were sent**
+  (#747). WebFetch extracted text from every response as if it were HTML,
+  so a `text/markdown` or `text/plain` page came back on one line, without
+  its indentation, its `<!-- comments -->` or placeholders such as `<url>`,
+  and `bytes` counted what was left. curl now writes the response's
+  Content-Type after the body, and WebFetch extracts text only from
+  `text/html` and `application/xhtml+xml`. Other `text/*` types and the
+  JSON, XML and JavaScript types (`application/json`, `application/xml`,
+  any other `+json` or `+xml` type, `application/javascript`) come back as
+  sent, decoded as UTF-8, less any control characters other than tab, line
+  feed and carriage return (extraction always dropped those), and `bytes`
+  is the length of what comes back. A response without a Content-Type, or
+  with any other type, is extracted as before. After a redirect, the final
+  response's Content-Type decides; a curl older than 7.84 cannot report it
+  and gives the last Content-Type it received instead. WebFetch also fetches
+  a URL with braces or brackets, such as `?filter[status]=open`, as
+  written: curl expanded `{a,b}` and `[1-3]` into several fetches and
+  rejected other brackets, and that failure counted toward the offline
+  breaker.
+
 ### Removed
 
 - The bundled browser UI (`metacodes --web`) and HTTP/UDS service

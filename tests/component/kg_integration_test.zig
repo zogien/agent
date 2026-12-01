@@ -519,9 +519,6 @@ test "L2 KG governance: freshness and contradiction contract enters the actual A
     defer defs_arena.deinit();
     var pc = cc.tools.PromptContext{ .enabled_tool_names = &names };
     const defs = try cc.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &pc);
-    var activated_tools = std.StringHashMap(void).init(a);
-    defer activated_tools.deinit();
-    for ([_][]const u8{ "TaskCreate", "TaskList", "TaskGet", "TaskUpdate" }) |name| try activated_tools.put(name, {});
 
     var conv = cc.conversation.Conversation.init(a);
     defer conv.deinit();
@@ -533,7 +530,7 @@ test "L2 KG governance: freshness and contradiction contract enters the actual A
     const result = cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
         .max_turns = 1,
         .system_prompt = system_prompt,
-        .activated_tools = &activated_tools,
+        .hide_deferred_tools = true,
     }, &be, a) catch |e| {
         std.debug.print("agent_loop.run failed: {s}\n", .{@errorName(e)});
         return error.SkipZigTest;
@@ -598,7 +595,7 @@ test "L2 KG governance: freshness and contradiction contract enters the actual A
     try std.testing.expect(std.mem.indexOf(u8, tools_field, "successful response contains the bounded task_packet") != null);
     try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"Write\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"ToolSearch\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"FormalAuditTask\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"FormalAuditTask\"") != null);
 }
 
 test "L2 KG governance: lexical query plan binds variants and measures information gain" {

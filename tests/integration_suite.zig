@@ -42,6 +42,7 @@ test {
     _ = @import("component/gemini_provider_test.zig");
     _ = @import("component/gemini_thought_signature_test.zig");
     _ = @import("component/goal_state_test.zig");
+    _ = @import("component/grep_option_injection_test.zig");
     _ = @import("component/harnessmm_test.zig");
     _ = @import("component/http_bodyless_answer_test.zig");
     _ = @import("component/http_error_test.zig");
@@ -150,6 +151,7 @@ test {
     _ = @import("component/verification_checkpoint_test.zig");
     _ = @import("component/verification_final_gate_test.zig");
     _ = @import("component/weak_model_test.zig");
+    _ = @import("component/web_fetch_content_type_test.zig");
     _ = @import("component/web_fetch_encoding_test.zig");
     _ = @import("component/web_search_test.zig");
     _ = @import("component/wire_contract_test.zig");

@@ -283,6 +283,26 @@ a new process with the same state directory and
 If a previous version installed terminal shortcuts, undo them with
 `metacodes terminal-setup --restore`. See [Terminal setup](TERMINAL_SETUP.md).
 
+On Windows, Bash, background jobs and Monitor run through Git Bash when it
+is installed: the absolute `bash.exe` path in `METACODES_GIT_BASH_PATH`,
+then `C:\Program Files\Git\bin\bash.exe` (or the `Program Files (x86)`
+one), then the `bin\bash.exe` of the Git install whose `git.exe` is on
+`PATH`. Each command runs with Git's `/mingw64/bin` and `/usr/bin` first on
+`PATH`, and read-only commands such as `rg -n foo src` run without a
+prompt, as on macOS and Linux. Without Git Bash they run through PowerShell
+7, Windows PowerShell or cmd. In PowerShell, read-only searches such as
+`Get-ChildItem -Recurse -Filter *.zig src | Select-String -SimpleMatch -Pattern x`,
+`Get-Content`, `rg` and read-only `git` subcommands run without a prompt;
+scripts, variables, redirection to a file and every other cmdlet ask. In cmd
+every command asks. Pinned check commands
+(`--host-check`, Teamwork checks) run in the same shell as Bash, because the
+model reruns a failed check there. Hooks and skill `!` lines keep PowerShell
+or cmd either way. metacodes picks the shells once per process.
+
+When capturing Git Bash output through pipes, metacodes uses a Windows Job
+Object so cancellation can stop both the shell and its command. A host that
+refuses this assignment gets a spawn error before the command runs.
+
 `metacodes --help` lists every flag. Embedding the runtime in your own process
 (Zig module or the AgentCore C ABI) starts at [API.md](API.md).
 

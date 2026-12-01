@@ -602,9 +602,7 @@ pub const Options = struct {
     model_switch_compact: ?ModelSwitchCompact = null,
     /// Skill 集合(Task 工具 subagent preload_skills 字段用)。
     skills_set: ?*const @import("../skills/skill.zig").SkillSet = null,
-    /// ToolSearch 激活的 deferred 工具名集。非 null 时:deferred 且不在此集的工具
-    /// 不进 API tools 数组(降低弱后端工具菜单稀释)。null = 不过滤 deferred(全暴露)。
-    activated_tools: ?*const std.StringHashMap(void) = null,
+    hide_deferred_tools: bool = false,
     /// Borrowed immutable upper bound for this execution context. The owner
     /// keeps it alive until this synchronous Run and all tool workers quiesce.
     execution_policy: ?tools_mod.ToolExecutionPolicy = null,
@@ -800,16 +798,12 @@ fn emitProgress(backend: *const UiBackend, sess: @import("metacodes-kernel").ses
 
 const EffectiveToolSet = struct {
     policy_filtered: ?[]json_mod.ToolDefinition = null,
-    filtered_pool: ?[]json_mod.ToolDefinition = null,
-    discovery_filtered: ?[]json_mod.ToolDefinition = null,
     deferred_filtered: ?[]json_mod.ToolDefinition = null,
     cap_filtered: ?[]json_mod.ToolDefinition = null,
     defs: []const json_mod.ToolDefinition = &.{},
 
     fn deinit(self: *EffectiveToolSet, allocator: std.mem.Allocator) void {
         if (self.policy_filtered) |pf| allocator.free(pf);
-        if (self.filtered_pool) |fp| allocator.free(fp);
-        if (self.discovery_filtered) |df| allocator.free(df);
         if (self.deferred_filtered) |df| allocator.free(df);
         if (self.cap_filtered) |cf| allocator.free(cf);
         self.* = .{};
@@ -880,12 +874,12 @@ fn requiredFirstRepairText(
 fn buildEffectiveToolSet(
     allocator: std.mem.Allocator,
     tool_defs: []const json_mod.ToolDefinition,
-    permission_ctx: *const permission_mod.PermissionContext,
-    activated_tools: ?*const std.StringHashMap(void),
+    hide_deferred_tools: bool,
     execution_policy: ?tools_mod.ToolExecutionPolicy,
     provider: provider_mod.Provider,
 ) error{OutOfMemory}!EffectiveToolSet {
     var out = EffectiveToolSet{ .defs = tool_defs };
+    errdefer out.deinit(allocator);
 
     const policy_filtered = blk: {
         const policy = execution_policy orelse break :blk tool_defs;
@@ -900,57 +894,24 @@ fn buildEffectiveToolSet(
     };
     out.defs = policy_filtered;
 
-    const pool_filter = @import("../skills/tool_pool_filter.zig");
-    out.filtered_pool = pool_filter.filterToolDefs(allocator, policy_filtered, permission_ctx.active_skill) catch null;
-    const skill_filtered = if (out.filtered_pool) |fp| fp else policy_filtered;
-    out.defs = skill_filtered;
-
-    // ToolSearch is useful only while at least one deferred schema remains in
-    // the policy/Skill-visible catalog. Reapply the same invariant used by
-    // tools.toToolDefinitionsFull after later runtime filtering, otherwise the
-    // model receives a discovery tool that can only return NoToolMatch.
-    const discovery_filtered = blk: {
-        var has_deferred = false;
-        var has_tool_search = false;
-        for (skill_filtered) |definition| {
-            has_deferred = has_deferred or definition.deferred;
-            has_tool_search = has_tool_search or std.mem.eql(u8, definition.name, "ToolSearch");
-        }
-        if (has_deferred or !has_tool_search) break :blk skill_filtered;
-        var keep: std.ArrayList(json_mod.ToolDefinition) = .empty;
-        errdefer keep.deinit(allocator);
-        for (skill_filtered) |definition| {
-            if (std.mem.eql(u8, definition.name, "ToolSearch")) continue;
-            try keep.append(allocator, definition);
-        }
-        out.discovery_filtered = try keep.toOwnedSlice(allocator);
-        break :blk out.discovery_filtered.?;
-    };
-    out.defs = discovery_filtered;
-
     const effective_tool_defs = blk: {
-        const acts = activated_tools orelse break :blk discovery_filtered;
+        if (!hide_deferred_tools) break :blk policy_filtered;
         var has_deferred = false;
-        for (discovery_filtered) |d| {
+        for (policy_filtered) |d| {
             if (d.deferred) {
                 has_deferred = true;
                 break;
             }
         }
-        if (!has_deferred) break :blk discovery_filtered;
+        if (!has_deferred) break :blk policy_filtered;
 
         var keep: std.ArrayList(json_mod.ToolDefinition) = .empty;
-        for (discovery_filtered) |d| {
-            if (d.deferred and !acts.contains(d.name)) continue;
-            keep.append(allocator, d) catch {
-                keep.deinit(allocator);
-                break :blk discovery_filtered;
-            };
+        errdefer keep.deinit(allocator);
+        for (policy_filtered) |d| {
+            if (d.deferred) continue;
+            try keep.append(allocator, d);
         }
-        out.deferred_filtered = keep.toOwnedSlice(allocator) catch {
-            keep.deinit(allocator);
-            break :blk discovery_filtered;
-        };
+        out.deferred_filtered = try keep.toOwnedSlice(allocator);
         break :blk out.deferred_filtered.?;
     };
     out.defs = effective_tool_defs;
@@ -1381,6 +1342,7 @@ test "CLI permission classification uses builtin metadata after dynamic lookup" 
     var registry = @import("../tools/dynamic.zig").DynRegistry.init(std.testing.allocator);
     defer registry.deinit();
     for (tools_mod.registry) |entry| {
+        if (!entry.registered()) continue;
         try std.testing.expectEqual(entry.category, legacyToolCategory(null, entry.name).?);
         try std.testing.expectEqual(entry.category, legacyToolCategory(&registry, entry.name).?);
         inline for (@typeInfo(types.PermissionMode).@"enum".fields) |field| {
@@ -1431,7 +1393,18 @@ const ToolAdmission = struct {
     learning_pass: bool,
     verifier_leads: bool,
 
-    fn admit(self: *const ToolAdmission, tu: msg.ToolUse, allocator: std.mem.Allocator) !tool_exec_mod.Slot {
+    fn admit(self: *const ToolAdmission, requested: msg.ToolUse, allocator: std.mem.Allocator) !tool_exec_mod.Slot {
+        const tu = if (@import("../tools/call_tool.zig").resolve(requested)) |resolution| switch (resolution) {
+            .call => |call| call,
+            .invalid => |reason| return .{
+                .decision = .denied,
+                .name = requested.name,
+                .id = requested.id,
+                .input = requested.input,
+                .content = try tool_error.errorToJson("InvalidCallTool", "{s}", .{reason}, allocator),
+                .is_error = true,
+            },
+        } else requested;
         const opts = self.opts;
         const permission_ctx = self.permission_ctx;
         const backend = self.backend;
@@ -1697,14 +1670,15 @@ const CodeBridge = struct {
             bridge.total_tool_calls.* +|= 1;
             // The current request's selected menu is a capability ceiling.
             // A saved JS closure never retains authority from a previous Run.
-            var available = false;
-            if (self.tool_ctx.request_tools) |menu| for (menu.advertised) |definition| {
-                if (std.mem.eql(u8, name, definition.name)) {
-                    available = true;
-                    break;
-                }
-            };
-            var slot = if (!available or std.mem.eql(u8, name, "ExecuteCode") or std.mem.eql(u8, name, "AskUserQuestion"))
+            const target = if (@import("../tools/call_tool.zig").resolve(tu)) |resolution| switch (resolution) {
+                .call => |resolved| resolved.name,
+                .invalid => name,
+            } else name;
+            const available = if (self.tool_ctx.request_tools) |menu|
+                menu.advertises(name) and (std.mem.eql(u8, target, name) or menu.advertises(target) or menu.offersDeferred(target))
+            else
+                false;
+            var slot = if (!available or std.mem.eql(u8, target, "ExecuteCode") or std.mem.eql(u8, target, "AskUserQuestion"))
                 tool_exec_mod.Slot{
                     .name = tu.name,
                     .id = tu.id,
@@ -1725,7 +1699,7 @@ const CodeBridge = struct {
             if (bridge.start_backend) |backend|
                 backend.emitEvent(sess, .{ .tool_start = .{ .id = tu.id, .name = tu.name, .input = batch[0].input } });
             // ReadArtifact's turn allowance is shared with ordinary calls.
-            if (batch[0].decision == .run and std.mem.eql(u8, name, "ReadArtifact")) {
+            if (batch[0].decision == .run and std.mem.eql(u8, batch[0].name, "ReadArtifact")) {
                 const cost = result_budget_mod.recoveryReadCost(self.tool_ctx.result_budget);
                 const allowance = result_budget_mod.recoveryAllowanceBytes(self.tool_ctx.result_budget);
                 if (bridge.recovery_charged +| cost > allowance) {
@@ -2945,23 +2919,15 @@ const TurnDriver = struct {
         var effective_tools = try buildEffectiveToolSet(
             allocator,
             tool_defs,
-            permission_ctx,
-            opts.activated_tools,
+            opts.hide_deferred_tools,
             opts.execution_policy,
             provider,
         );
         defer effective_tools.deinit(allocator);
-        // Deferred catalog sees policy + active-skill filtering, but intentionally
-        // precedes activation filtering: unactivated deferred tools are exactly
-        // the tools the catalog exists to advertise.
-        const deferred_catalog_defs = if (effective_tools.discovery_filtered) |defs|
-            defs
-        else if (effective_tools.filtered_pool) |defs|
-            defs
-        else if (effective_tools.policy_filtered) |defs|
-            defs
-        else
-            tool_defs;
+        // Deferred catalog sees policy filtering, but intentionally precedes
+        // the deferred filter: hidden deferred tools are exactly the tools the
+        // catalog exists to advertise.
+        const deferred_catalog_defs = effective_tools.policy_filtered orelse tool_defs;
         if (tool_changes_hook != null) {
             if (try @import("tool_changes.zig").notice(allocator, run_prompt, conversation.activeMessages(), deferred_catalog_defs, refresh.events)) |text| {
                 defer allocator.free(text);
@@ -3435,13 +3401,13 @@ const TurnDriver = struct {
                 if (conversation.mutation_version != before_version) continue :request_recovery;
             }
             const window = context_recovery.admission(provider, opts.model_override);
-            if (window.pressure.isAtBlockingLimit()) {
-                if (opts.abort) |signal| if (signal.isAborted())
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(signal), .turns = turns, .tool_calls = total_tool_calls }) };
-                const keep = forcedAutoCompactKeep() orelse opts.auto_compact_keep_recent;
-                const reason: model_error.ContextWindow.Compaction = if (conversation.compactBoundary(keep) <= conversation.compact_boundary) .no_history else .insufficient;
-                model_error.noteWindowDecision(context_recovery.windowDetail(if (context_recovery.compact_retries == 0) .local else .provider, window, reason));
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+            if (checkContextBlockingLimit(window.pressure, opts.abort)) |stop_reason| {
+                if (stop_reason == .api_error) {
+                    const keep = forcedAutoCompactKeep() orelse opts.auto_compact_keep_recent;
+                    const reason: model_error.ContextWindow.Compaction = if (conversation.compactBoundary(keep) <= conversation.compact_boundary) .no_history else .insufficient;
+                    model_error.noteWindowDecision(context_recovery.windowDetail(if (context_recovery.compact_retries == 0) .local else .provider, window, reason));
+                }
+                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
             }
             if (opts.request_gate) |gate| {
                 if (!gate.allowsRequest(.{
@@ -6869,6 +6835,12 @@ fn runAutoCompactControlled(
     return outcome;
 }
 
+fn checkContextBlockingLimit(pressure: context_pressure_mod.ContextPressure, abort: ?*const AbortSignal) ?StopReason {
+    if (!pressure.isAtBlockingLimit()) return null;
+    if (abort) |signal| if (signal.isAborted()) return stopReasonForAbort(signal);
+    return .api_error;
+}
+
 fn emitContextWarningIfNeeded(
     backend: *const UiBackend,
     sess: @import("metacodes-kernel").session_id.SessionId,
@@ -8604,13 +8576,13 @@ test "previous-model compact uses old model override before smaller-window sampl
 const ContextRecoveryFixture = struct {
     const FakeStream = struct {
         allocator: std.mem.Allocator,
-        attempt: u32 = 0,
+        reject: bool,
         index: u32 = 0,
         rid: log.RequestId = undefined,
 
         fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.attempt == 0) return error.ContextWindowExceeded;
+            if (self.reject) return error.ContextWindowExceeded;
             if (self.index == 0) {
                 self.index += 1;
                 return api_stream.StreamEvent{ .text = try self.allocator.dupe(u8, "ok") };
@@ -8620,7 +8592,7 @@ const ContextRecoveryFixture = struct {
         fn deinit(_: *anyopaque) void {}
         fn stop(ctx: *anyopaque) api_stream.StopReason {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            return if (self.attempt == 0) .unknown else .end_turn;
+            return if (self.reject) .unknown else .end_turn;
         }
         fn requestId(ctx: *anyopaque) log.RequestId {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -8648,7 +8620,7 @@ const ContextRecoveryFixture = struct {
             const st = asState(ctx);
             if (st.sends >= st.streams.len) return error.UnexpectedTestCall;
             const attempt = st.sends;
-            st.streams[attempt] = .{ .allocator = st.allocator, .attempt = if (st.reject_first) attempt else attempt + 1, .rid = log.genRequestId() };
+            st.streams[attempt] = .{ .allocator = st.allocator, .reject = st.reject_first and attempt == 0, .rid = log.genRequestId() };
             st.sends += 1;
             return .{
                 .ctx = @ptrCast(&st.streams[attempt]),
@@ -8796,6 +8768,73 @@ test "context-window admission checks the pending request after skipped or succe
             },
         }
         try std.testing.expectEqual(@as(u32, if (case == .recoverable or case == .warm) 1 else 0), fp.summary_sends);
+    }
+}
+
+test "pre-send context limit with no eligible history" {
+    try expectSkippedCompactAdmission(false, 164_999);
+    try expectSkippedCompactAdmission(false, 165_000);
+}
+
+test "pre-send context limit preserves cancellation" {
+    var signal = AbortSignal.init();
+    signal.abort(.user_interrupt);
+    const pressure = context_pressure_mod.ContextPressure.fromModel(200_000, 32_000, null, 165_000);
+    try std.testing.expectEqual(@as(?StopReason, stopReasonForAbort(&signal)), checkContextBlockingLimit(pressure, &signal));
+}
+
+test "pre-send context limit with insufficient savings preserves committed tool results" {
+    try expectSkippedCompactAdmission(true, 164_999);
+    try expectSkippedCompactAdmission(true, 165_001);
+}
+
+fn expectSkippedCompactAdmission(with_history: bool, target_tokens: usize) !void {
+    const a = std.testing.allocator;
+    var c = Conversation.init(a);
+    defer c.deinit();
+    var fp = ContextRecoveryFixture.FakeProvider{ .allocator = a, .reject_first = false };
+    const provider = fp.provider();
+    const seed = "x";
+    if (with_history) {
+        for (0..9) |i| try c.appendText(if (i % 2 == 0) .user else .assistant, "old message");
+        try staleToolResultFixture(a, &c);
+    }
+    try c.appendText(.user, seed);
+    const base = try estimateNextRequestTokens(a, provider, &c, if (with_history) seed else null, null, null, &.{}, null);
+    const padding = try a.alloc(u8, seed.len + (target_tokens - base) * 4);
+    defer a.free(padding);
+    @memset(padding, 'x');
+    const system = if (with_history) padding else null;
+    if (!with_history) {
+        c.deinit();
+        c = Conversation.init(a);
+        try c.appendText(.user, padding);
+    }
+    try std.testing.expectEqual(target_tokens, try estimateNextRequestTokens(a, provider, &c, system, null, null, &.{}, null));
+    const before = c.len();
+    var capture = ContextRecoveryFixture.Capture{ .allocator = a };
+    defer capture.text.deinit(a);
+    const backend = UiBackend{ .ctx = &capture, .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const permissions = permission_mod.createContext(.bypass_permissions, a);
+    var detail: ?model_error.Detail = null;
+    const result = try run(&c, provider, &.{}, &permissions, .{ .system_prompt = system, .model_error_out = &detail }, &backend, a);
+
+    try std.testing.expectEqual(0, fp.summary_sends);
+    if (target_tokens >= 165_000) {
+        try std.testing.expectEqual(0, fp.sends);
+        try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(.context_window, (detail orelse return error.TestUnexpectedResult).category);
+        try std.testing.expectEqual(before, c.len());
+    } else {
+        try std.testing.expectEqual(1, fp.sends);
+        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+        try std.testing.expect(detail == null);
+    }
+    try std.testing.expectEqual(0, c.activeStart());
+    try std.testing.expectEqualStrings(if (with_history) seed else padding, c.messages.items[before - 1].blocks[0].text);
+    if (with_history) {
+        for (c.messages.items[before - 2].blocks) |block|
+            try std.testing.expectEqual(12 * 1024, block.tool_result.content.len);
     }
 }
 
@@ -9007,7 +9046,7 @@ test "auto-compact preflight keeps serialized request valid UTF-8 after multibyt
     try std.testing.expect(std.mem.indexOf(u8, body, "original_bytes") != null);
 }
 
-test "buildEffectiveToolSet hides unactivated deferred tools for compact estimate" {
+test "buildEffectiveToolSet hides deferred tools for compact estimate" {
     const a = std.testing.allocator;
     const tool_defs = [_]json_mod.ToolDefinition{
         .{
@@ -9017,20 +9056,16 @@ test "buildEffectiveToolSet hides unactivated deferred tools for compact estimat
         },
         .{
             .name = "DeferredHuge",
-            .description = "This deferred schema should not affect the next request estimate until activated.",
+            .description = "This deferred schema should not affect the next request estimate.",
             .input_schema = .{ .prop_specs = &.{.{ .name = "payload", .type = "string", .description = "large hidden payload" }}, .required = &.{"payload"} },
             .deferred = true,
         },
     };
-    var activated = std.StringHashMap(void).init(a);
-    defer activated.deinit();
-    var permission_ctx = permission_mod.PermissionContext{ .allocator = a };
     var state = TestProviderState{};
     var effective = try buildEffectiveToolSet(
         a,
         &tool_defs,
-        &permission_ctx,
-        &activated,
+        true,
         null,
         testProvider(&state),
     );
@@ -9057,15 +9092,11 @@ test "buildEffectiveToolSet applies an execution policy before provider exposure
         .{ .name = "Read", .description = "read", .input_schema = .{} },
         .{ .name = "Write", .description = "write", .input_schema = .{} },
     };
-    var permission_ctx = permission_mod.PermissionContext{
-        .allocator = std.testing.allocator,
-    };
     var provider_state = TestProviderState{};
     var effective = try buildEffectiveToolSet(
         std.testing.allocator,
         &tool_defs,
-        &permission_ctx,
-        null,
+        false,
         .{
             .ctx = @ptrCast(&Policy.sentinel),
             .allowsToolFn = Policy.allowsTool,
