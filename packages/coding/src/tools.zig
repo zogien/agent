@@ -2,6 +2,7 @@ const std = @import("std");
 const json = @import("metacodes-ai").json;
 const util_json = @import("metacodes-base").util.json;
 const permission_category = @import("metacodes-guard").permission.category;
+const shell = @import("metacodes-guard").core.shell;
 
 const code_map_tool = @import("tools/code_map.zig");
 const find_symbol_tool = @import("tools/find_symbol.zig");
@@ -10,6 +11,8 @@ const write_tool = @import("tools/write.zig");
 const edit_tool = @import("tools/edit.zig");
 const apply_patch_tool = @import("tools/apply_patch.zig");
 const task_batch_tool = @import("tools/task_batch.zig");
+const glob_tool = @import("tools/glob.zig");
+const grep_tool = @import("tools/grep.zig");
 const bash_tool = @import("tools/bash.zig");
 const bash_output_tool = @import("tools/bash_output.zig");
 const read_artifact_tool = @import("tools/read_artifact.zig");
@@ -31,6 +34,7 @@ const kg_retrieval = @import("kg/retrieval_protocol.zig");
 const formal_task_audit = @import("formal/task_audit.zig");
 const agent_tool = @import("tools/agent.zig");
 const tool_search_tool = @import("tools/tool_search.zig");
+const call_tool = @import("tools/call_tool.zig");
 const web_search_tool = @import("tools/web_search.zig");
 
 pub const ToolContext = @import("tools/context.zig").ToolContext;
@@ -113,9 +117,6 @@ pub const ToolEntry = struct {
     /// may always downgrade it; extensions cannot grant their own replay.
     replay: ReplayDeclaration = .never,
     result_production: ResultProduction = .bounded_inline,
-    /// deferred(对齐 cc ToolSearch):true = 不进默认 tools 数组,只在 prompt 列名;
-    /// 模型须先调 ToolSearch 激活才可调。降低工具菜单稀释(弱后端会乱抓 Bash 的根因)。
-    deferred: bool = false,
     /// 用户可见名(对齐 cc userFacingName):TUI 工具卡标题用它而非 registry 名。
     /// null = 用 name。如 WebSearch → "Web Search"(带空格)。
     display_name: ?[]const u8 = null,
@@ -129,6 +130,11 @@ pub const ToolEntry = struct {
     /// 执行期必需的进程外可执行依赖。非 null 时 catalog 准入先探测可用性,
     /// 缺失则拒绝创建而不是广告后首调失败。
     runtime_dependency: ?RuntimeDependency = null,
+    bash_search_fallback: bool = false,
+
+    pub fn registered(self: *const ToolEntry) bool {
+        return !self.bash_search_fallback or searchToolsRegistered();
+    }
 
     pub fn run(self: *const ToolEntry, ctx: *const ToolContext, args: []const u8) anyerror!ToolResultBody {
         if (!self.previewAllowed(ctx.preview)) return error.PreviewFeatureDisabled;
@@ -140,6 +146,16 @@ pub const ToolEntry = struct {
         return features.has(feature);
     }
 };
+
+pub const SEARCH_TOOLS = [_][]const u8{ "Glob", "Grep" };
+
+pub fn searchToolsRegistered() bool {
+    const bash_is_posix = switch (shell.detectBashTool().kind) {
+        .sh, .bash => true,
+        .powershell, .cmd => false,
+    };
+    return !bash_is_posix and @import("metacodes-base").util.toolchain.ripgrepAvailable();
+}
 
 const SESSION_TASK_STATUS_VALUES: []const []const u8 = &.{ "pending", "in_progress", "completed", "deleted" };
 const SESSION_TASK_UPDATE_PROPS: []const json.PropSpec = &.{
@@ -212,9 +228,47 @@ pub const registry: []const ToolEntry = &.{
         .result_production = .input_derived,
     },
     .{
+        .name = "Glob",
+        .category = .read,
+        .description = "Find files matching a glob pattern",
+        .describe_fn = descriptions.describeGlob,
+        .input_schema = .{ .type = "object", .prop_specs = &.{
+            .{ .name = "pattern", .type = "string", .description = "The glob pattern to match files against (e.g. **/*.zig)" },
+            .{ .name = "path", .type = "string", .description = "The directory to search in (defaults to cwd)" },
+        }, .required = &.{"pattern"} },
+        .execute = .{ .result_body = glob_tool.executeBody },
+        .replay = .read_only,
+        .result_production = .byte_zero_spool,
+        .runtime_dependency = .ripgrep,
+        .bash_search_fallback = true,
+    },
+    .{
+        .name = "Grep",
+        .category = .read,
+        .description = "Search for patterns in files, or inside a recovered tool-result artifact, using ripgrep",
+        .describe_fn = descriptions.describeGrep,
+        .input_schema = .{ .type = "object", .prop_specs = &.{
+            .{ .name = "pattern", .type = "string", .description = "The regular expression pattern to search for in file contents" },
+            .{ .name = "path", .type = "string", .description = "File or directory to search in (defaults to cwd)" },
+            .{ .name = "artifact_id", .type = "string", .description = "Search a recovered tool-result artifact instead of a path. Use the sha256 artifact_id from a truncated result to find the part you need in one call, rather than paging it with ReadArtifact. Mutually exclusive with path; output_mode must be content or count" },
+            .{ .name = "glob", .type = "string", .description = "Glob pattern to filter files (e.g. *.zig)" },
+            .{ .name = "type", .type = "string", .description = "File type to search (rg --type), e.g. zig, py, js" },
+            .{ .name = "output_mode", .type = "string", .description = "Output mode", .enum_values = &.{ "content", "files_with_matches", "count" } },
+            .{ .name = "-i", .type = "boolean", .description = "Case insensitive search" },
+            .{ .name = "-n", .type = "boolean", .description = "Show line numbers (content mode)" },
+            .{ .name = "multiline", .type = "boolean", .description = "Let patterns match across lines" },
+            .{ .name = "head_limit", .type = "integer", .description = "Maximum output lines (default 250; 0 for no limit)" },
+            .{ .name = "offset", .type = "integer", .description = "Output lines to skip before head_limit applies" },
+        }, .required = &.{"pattern"} },
+        .execute = .{ .result_body = grep_tool.executeBody },
+        .replay = .read_only,
+        .result_production = .byte_zero_spool,
+        .runtime_dependency = .ripgrep,
+        .bash_search_fallback = true,
+    },
+    .{
         .name = "CodeMap",
         .category = .read,
-        .deferred = true,
         .description = "Produce a structural outline of source code: functions, types, classes, " ++
             "constants with line numbers and signatures. Operates on SOURCE CODE only (not " ++
             "plain-text, config, JSON, or docs). Pass a file path for one file, or a glob (e.g. " ++
@@ -233,7 +287,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "FindSymbol",
         .category = .read,
-        .deferred = true,
         .description = "Find where a symbol is DEFINED across the codebase (SOURCE CODE only). " ++
             "Returns definitions with " ++
             "file:line and signature. Use this to jump to a function/type/class definition by " ++
@@ -266,7 +319,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "BashOutput",
         .category = .read,
-        .deferred = true,
         .description = "A backgrounded job's exit is announced to you automatically; you do not need to call this in a loop. Read stdout/stderr and status of a backgrounded Bash job by job_id. Returns stdout/stderr chunks plus status (running|exited|killed). On a running job the call waits (default 30 seconds, maximum 600 seconds) until the job exits, or returns at once when unread output already fills the result (returned_on \"backlog\": page on with the cursors). until=\"output\" returns on the first unread byte instead (to stream a Monitor), until=\"quiet\" once output pauses for quiet_ms, until=\"pattern\" once output past the cursor contains pattern (pattern_match gives the channel and byte offset; pass it as *_since_byte to read from there; if the search could not reach the end in time, pattern_searched_to says where to resume it). Set wait_ms to 0 for a snapshot. returned_on names what ended the call. Back-to-back waiting polls that keep returning only a few bytes of a still-running job (a progress ticker) engage poll_guard: later waits ignore progress output and may run up to poll_guard.min_wait_ms even when wait_ms is shorter, and a page smaller than 256 bytes (a tiny max_bytes) no longer counts as full; page through a backlog with wait_ms 0. A pattern match ends any wait, guarded or not, and clears the guard's count. Omit stdout_since_byte/stderr_since_byte to continue from the last read, or pass an explicit offset to override it. Do not re-poll in a loop or sleep between polls: one BashOutput call waits for it. max_bytes caps a single read; omit it to get as much as the context budget allows (maximum 262144, and a large explicit value may still be reduced to fit that budget). To follow a long job, pass the previous stdout_next_offset/stderr_next_offset as the next stdout_since_byte/stderr_since_byte — those are the resume cursors. stdout_total_bytes/stderr_total_bytes report the file's current size, NOT a cursor: using them as one skips everything between what was shown and the end of the file. NOTE: if the command used shell redirection (>/>>/2>), the redirected output went to the file you named and BashOutput will not show it — Read that file directly.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "job_id", .type = "string", .description = "The id of the backgrounded Bash job to read" },
@@ -298,7 +350,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "KillShell",
         .category = .read,
-        .deferred = true,
         .description = "Terminate a running backgrounded Bash job by job_id",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "job_id", .type = "string", .description = "The id of the backgrounded Bash job to terminate" },
@@ -308,7 +359,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "Monitor",
         .category = .execute,
-        .deferred = true,
         .description = "Start a background monitor that runs a command and streams stdout line-by-line. Its exit is announced to you automatically. Use to watch logs, poll status, or react to file changes mid-conversation. Each stdout line is collected into a ring buffer readable via BashOutput(job_id, until=\"output\") as lines arrive; a plain BashOutput waits up to wait_ms for the monitor to exit. Stop with KillShell(job_id). Args: command (required), description (required, e.g. 'errors in /var/log/app.log'). Optional: persistent (default false; if true, no timeout).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "command", .type = "string", .description = "Shell command to run; each stdout line becomes an event" },
@@ -398,7 +448,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "CronCreate",
         .category = .read,
-        .deferred = true,
         .description = "Schedule a prompt to fire at a future time. Recurring (cron) or one-shot (delaySeconds). Args: cron (5-field 'M H DoM Mon DoW') OR delaySeconds; prompt (required); recurring (default true). Session-scoped, fires when you return to the prompt. Returns job id.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "prompt", .type = "string", .description = "The prompt to enqueue at each fire time" },
@@ -411,7 +460,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "CronDelete",
         .category = .read,
-        .deferred = true,
         .description = "Cancel a scheduled cron job by id.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "id", .type = "string", .description = "The id of the cron job to cancel" },
@@ -421,7 +469,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "CronList",
         .category = .read,
-        .deferred = true,
         .description = "List all scheduled cron jobs in this session.",
         .input_schema = .{ .type = "object", .prop_specs = &.{}, .required = &.{} },
         .execute = .{ .legacy_inline = cron_tool.listExecute },
@@ -536,13 +583,11 @@ pub const registry: []const ToolEntry = &.{
             .{ .name = "root_task_id", .type = "integer", .description = "TinyKG root task id whose bounded task subgraph will be audited" },
         }, .required = &.{"root_task_id"} },
         .execute = .{ .legacy_inline = formal_task_audit.execute },
-        .deferred = true,
         .tinykg_gated = true,
     },
     .{
         .name = "TaskCreate",
         .category = .read,
-        .deferred = true,
         .description = "Create a task in the in-session task list. Returns the new task id. Use for multi-step work you want to track across turns.",
         .describe_fn = descriptions.describeTaskCreate,
         .input_schema = .{ .type = "object", .prop_specs = &.{
@@ -555,7 +600,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskGet",
         .category = .read,
-        .deferred = true,
         .description = "Fetch a task by id. For persistent kg-* tasks this also returns a bounded TinyKG task_packet with parent objective, dependencies, evidence, truncation diagnostics and continuations. Call it after restart/compaction or whenever claim could not return a packet; do not work from the title alone.",
         .describe_fn = descriptions.describeTaskGet,
         .input_schema = .{ .type = "object", .prop_specs = &.{
@@ -566,7 +610,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskList",
         .category = .read,
-        .deferred = true,
         .description = "List the live task frontier. For kg-* tasks select only an open, ready, unclaimed leaf; then claim it with TaskUpdate status=in_progress before work. This is a summary/projection, so use TaskGet/task_packet for full recovery context.",
         .describe_fn = descriptions.describeTaskList,
         .input_schema = .{ .type = "object", .prop_specs = &.{}, .required = &.{} },
@@ -575,7 +618,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskUpdate",
         .category = .read,
-        .deferred = true,
         .description = "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Close every claimed task with a verified conclusion and actual acts_on/uses/produces when known, then inspect the returned frontier.",
         .describe_fn = descriptions.describeTaskUpdate,
         .input_schema = .{ .type = "object", .prop_specs = &.{
@@ -597,7 +639,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskStop",
         .category = .read,
-        .deferred = true,
         .description = "Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "taskId", .type = "string", .description = "The task id (todo id or agent_* job id) to stop" },
@@ -608,7 +649,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskOutput",
         .category = .read,
-        .deferred = true,
         .description = "Read a backgrounded Task subagent by agent_job_id. Omit since_byte to start at offset 0 and wait up to 30 seconds for the first output or terminal status; pass since_byte = previous output_next_offset to wait for incremental output. output_total_bytes is retained as the next cursor for compatibility; output_size_bytes reports the current total. When done, returns final_text + stop_reason. Args: agent_job_id (required), since_byte, max_bytes (optional).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "agent_job_id", .type = "string", .description = "The backgrounded agent job id to read" },
@@ -663,17 +703,25 @@ pub const registry: []const ToolEntry = &.{
         }, .required = &.{"prompt"} },
         .execute = .{ .legacy_inline = agent_tool.execute },
     },
-    // ToolSearch:静态 registry 常驻，但 toToolDefinitionsFull 仅在确有 deferred 工具时
-    // 广告。模型按 query 检索完整 schema 并激活，下一轮该 deferred 工具才进入 tools。
     .{
         .name = "ToolSearch",
         .category = .read,
-        .description = "Fetches schemas only for deferred tools whose names appear under # Deferred tools. NEVER call ToolSearch for a tool whose full schema is already present in the current tools list (including KgRecall); call that tool directly. Pass keywords to find a deferred tool, or `select:<deferred_tool_name>` to fetch a listed deferred tool by exact name. Returns matched deferred schemas; once returned, each is callable like a core tool.",
+        .description = "Fetches schemas only for deferred tools whose names appear under # Deferred tools. NEVER call ToolSearch for a tool whose full schema is already present in the current tools list (including KgRecall); call that tool directly. Pass keywords to find a deferred tool, or `select:<deferred_tool_name>` to fetch a listed deferred tool by exact name. Returns matched deferred schemas; call a returned tool through CallTool.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "query", .type = "string", .description = "Keywords to find deferred tools, or `select:<deferred_tool_name>` for an exact name listed under # Deferred tools. Do not select an already-visible core tool." },
             .{ .name = "max_results", .type = "integer", .description = "Maximum number of results to return (default 5)" },
         }, .required = &.{"query"} },
         .execute = .{ .legacy_inline = tool_search_tool.execute },
+    },
+    .{
+        .name = call_tool.NAME,
+        .category = .read,
+        .description = "Calls a deferred tool whose schema ToolSearch returned: pass its exact name and its arguments as a JSON object that follows that schema. Tools already in your tools list are called directly, not through CallTool.",
+        .input_schema = .{ .type = "object", .prop_specs = &.{
+            .{ .name = "name", .type = "string", .description = "Exact name of the deferred tool, as ToolSearch returned it." },
+            .{ .name = "arguments", .type = "object", .description = "The deferred tool's own arguments, following the schema ToolSearch returned." },
+        }, .required = &.{ "name", "arguments" } },
+        .execute = .{ .legacy_inline = call_tool.execute },
     },
     // WebSearch:普通函数工具(对齐 mecode)。execute 在隔离子请求里用 server tool 真搜,
     // 主请求只暴露此规整 schema——避免 server-tool 异形毒化后端。deferred(按需激活)。
@@ -776,7 +824,7 @@ pub fn builtinCategory(name: []const u8) ?permission_category.ToolCategory {
 
 pub fn getTool(name: []const u8) ?*const ToolEntry {
     for (registry) |*tool| {
-        if (std.mem.eql(u8, tool.name, name)) return tool;
+        if (std.mem.eql(u8, tool.name, name)) return if (tool.registered()) tool else null;
     }
     return null;
 }
@@ -843,35 +891,11 @@ pub fn toToolDefinitionsFull(
     const teams_on = if (prompt_ctx) |pc| pc.agent_teams else false;
     const preview: @import("metacodes-ai").preview.Features = if (prompt_ctx) |pc| pc.preview else .none;
     const tinykg_on = if (prompt_ctx) |pc| pc.tinykg_enabled else true;
-    // ToolSearch 是 deferred 工具的发现/激活入口。没有任何 deferred 工具时仍广告它，
-    // 会诱导模型对已经带完整 schema 的常驻工具做 select:Write/KgRecall，徒增一轮。
-    var has_deferred = false;
-    for (registry) |tool| {
-        if (tool.swarm_gated and !teams_on) continue;
-        if (tool.tinykg_gated and !tinykg_on) continue;
-        if (!tool.previewAllowed(preview)) continue;
-        if (tool.deferred) {
-            has_deferred = true;
-            break;
-        }
-    }
-    if (!has_deferred) {
-        if (dyn) |d| {
-            var index: usize = 0;
-            while (d.entryAt(index)) |entry| : (index += 1) {
-                if (entry.deferred and entry.isLive()) {
-                    has_deferred = true;
-                    break;
-                }
-            }
-        }
-    }
-
     for (registry) |*tool| {
+        if (!tool.registered()) continue;
         if (tool.swarm_gated and !teams_on) continue;
         if (tool.tinykg_gated and !tinykg_on) continue;
         if (!tool.previewAllowed(preview)) continue;
-        if (std.mem.eql(u8, tool.name, "ToolSearch") and !has_deferred) continue;
         const monitor_events = preview.monitor_events and std.mem.eql(u8, tool.name, "Monitor");
         const desc: []const u8 = blk: {
             // env override(slot "TOOL_DESC_<UPPER_NAME>")优先于 describe_fn / 静态描述。
@@ -902,7 +926,6 @@ pub fn toToolDefinitionsFull(
                 .required = tool.input_schema.required,
                 .additional_properties = tool.input_schema.additional_properties,
             },
-            .deferred = tool.deferred,
         });
     }
 
@@ -1024,6 +1047,14 @@ fn fieldSpecs(name: []const u8) []const FieldSpec {
         .{ .name = "command", .ty = .string },
         .{ .name = "timeout", .ty = .integer },
         .{ .name = "run_in_background", .ty = .boolean },
+    };
+    if (std.mem.eql(u8, name, "Grep")) return &.{
+        .{ .name = "pattern", .ty = .string },
+        .{ .name = "path", .ty = .string },
+    };
+    if (std.mem.eql(u8, name, "Glob")) return &.{
+        .{ .name = "pattern", .ty = .string },
+        .{ .name = "path", .ty = .string },
     };
     return &.{};
 }
@@ -1277,7 +1308,7 @@ const ToolNameIter = struct {
             return null;
         }
         while (self.static_idx < registry.len) {
-            if (!registry[self.static_idx].previewAllowed(self.ctx.preview)) {
+            if (!registry[self.static_idx].previewAllowed(self.ctx.preview) or !registry[self.static_idx].registered()) {
                 self.static_idx += 1;
                 continue;
             }
@@ -1338,13 +1369,13 @@ fn similarity(a: []const u8, b: []const u8) f32 {
 
 /// 工具是否可与同批工具并发执行(对齐 cc isConcurrencySafe)。
 /// 安全 = 只读 + 不写任何共享态(或写的共享态已线程安全)。
-///   Read(read_state 已加锁)/ReadArtifact/WebFetch/BashOutput → safe。
+///   Read(read_state 已加锁)/ReadArtifact/Glob/Grep/WebFetch/BashOutput → safe。
 ///   WebSearch 的静态分类仍保守为 unsafe；tool_exec 只有在 ToolContext 提供 per-call
 ///   provider factory 时才动态升级为 safe，并由专用 admission gate 限制并发为 2。
 ///   Write/Edit/Bash/Task*/NotebookEdit/MCP/Skill 等有副作用或写共享态 → unsafe。
 /// 一期按工具名判定(cc 是 per-input;cc-zig 工具名足够,Bash 即便 readonly 也保守串行)。
 pub fn isConcurrencySafe(name: []const u8) bool {
-    const safe = [_][]const u8{ "Read", "ReadArtifact", "WebFetch", "BashOutput" };
+    const safe = [_][]const u8{ "Read", "ReadArtifact", "Glob", "Grep", "WebFetch", "BashOutput" };
     for (safe) |s| if (std.mem.eql(u8, name, s)) return true;
     return false;
 }
@@ -1374,11 +1405,12 @@ test "isConcurrencySafeInput: Bash readonly per-input" {
     try std.testing.expect(isConcurrencySafe("Read"));
     try std.testing.expect(!isConcurrencySafe("Write"));
     try std.testing.expect(!isConcurrencySafe("Edit"));
-    // 单命令只读 → safe(Windows 跑 PowerShell/cmd,POSIX 只读判定不适用 → 串行)
+    // 单命令只读 → safe(cmd 下一律串行;PowerShell 只认它自己的只读命令)
     const posix = bash_readonly.hostDialect() == .posix_sh;
+    const not_cmd = bash_readonly.hostDialect() != .cmd;
     try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"ls -la /tmp\"}"));
-    try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"cat /etc/hosts\"}"));
-    try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"git status\"}"));
+    try std.testing.expectEqual(not_cmd, isConcurrencySafeInput("Bash", "{\"command\":\"cat /etc/hosts\"}"));
+    try std.testing.expectEqual(not_cmd, isConcurrencySafeInput("Bash", "{\"command\":\"git status\"}"));
     try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"find . -name x\"}"));
     // 写/破坏类 → unsafe
     try std.testing.expect(!isConcurrencySafeInput("Bash", "{\"command\":\"rm -rf /\"}"));
@@ -1390,9 +1422,9 @@ test "isConcurrencySafeInput: Bash readonly per-input" {
 }
 
 test "isConcurrencySafeInput: Bash compound 按最危险段" {
-    const posix = bash_readonly.hostDialect() == .posix_sh;
+    const not_cmd = bash_readonly.hostDialect() != .cmd;
     try std.testing.expect(!isConcurrencySafeInput("Bash", "{\"command\":\"ls && rm -rf x\"}"));
-    try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"ls && cat f && git log\"}"));
+    try std.testing.expectEqual(not_cmd, isConcurrencySafeInput("Bash", "{\"command\":\"ls && cat f && git log\"}"));
     // JSON 转义的换行也是分隔符:判定看 unescape 后 shell 真正收到的字节。
     try std.testing.expect(!isConcurrencySafeInput("Bash", "{\"command\":\"ls\\nrm -rf x\"}"));
 }
@@ -1420,6 +1452,8 @@ test "builtin permission categories cover the registry and preserve legacy behav
         .{ "Read", .read },
         .{ "Write", .write },
         .{ "Edit", .write },
+        .{ "Glob", .read },
+        .{ "Grep", .read },
         .{ "ApplyPatch", .write },
         .{ "CodeMap", .read },
         .{ "FindSymbol", .read },
@@ -1454,6 +1488,7 @@ test "builtin permission categories cover the registry and preserve legacy behav
         .{ "TaskBatch", .read },
         .{ "Agent", .read },
         .{ "ToolSearch", .read },
+        .{ "CallTool", .read },
         .{ "WebSearch", .read },
         .{ "TeamCreate", .read },
         .{ "TeamDelete", .read },
@@ -1461,12 +1496,12 @@ test "builtin permission categories cover the registry and preserve legacy behav
         .{ "SpawnTeammate", .read },
         .{ "ExecuteCode", .read },
     });
-    try std.testing.expectEqual(@as(usize, 43), registry.len);
+    try std.testing.expectEqual(@as(usize, 46), registry.len);
     try std.testing.expectEqual(expected.keys().len, registry.len);
     for (registry) |entry| {
         const category = expected.get(entry.name) orelse return error.UnexpectedBuiltin;
         try std.testing.expectEqual(category, entry.category);
-        try std.testing.expectEqual(category, builtinCategory(entry.name).?);
+        if (entry.registered()) try std.testing.expectEqual(category, builtinCategory(entry.name).?);
         try std.testing.expectEqual(permission_category.getToolCategory(entry.name), entry.category);
     }
     try std.testing.expectEqual(@as(?permission_category.ToolCategory, null), builtinCategory("UnknownTool"));
@@ -1500,22 +1535,18 @@ test "getTool by name" {
     try std.testing.expect(getTool("web_search") == null);
 }
 
-test "toToolDefinitions includes ToolSearch when native formal audit is deferred" {
+test "toToolDefinitions keeps every builtin resident and always offers ToolSearch and CallTool" {
     const defs = try toToolDefinitions(std.testing.allocator);
     defer std.testing.allocator.free(defs);
-    // 不再追加 server-tool 形态的 web_search(异形毒化后端,已删)。FormalAuditTask
-    // 是 deferred 静态工具，因此 ToolSearch 必须出现；只排除 swarm-gated 工具。
     var non_gated: usize = 0;
     for (registry) |t| {
-        if (!t.swarm_gated and t.preview_feature == null) non_gated += 1;
+        if (t.registered() and !t.swarm_gated and t.preview_feature == null) non_gated += 1;
     }
     try std.testing.expect(defs.len == non_gated);
     // WebSearch 作为普通函数工具在 registry 里,带 input_schema、无 server_type。
-    // 内置工具全常驻(对齐 cc:只 defer MCP),故 WebSearch 不 deferred。
-    const ws = getTool("WebSearch").?;
-    try std.testing.expect(!ws.deferred);
     var found_ws = false;
     var found_tool_search = false;
+    var found_call_tool = false;
     for (defs) |d| {
         if (std.mem.eql(u8, d.name, "WebSearch")) {
             found_ws = true;
@@ -1524,9 +1555,11 @@ test "toToolDefinitions includes ToolSearch when native formal audit is deferred
         // 绝不应再出现 server-tool 形态的 web_search。
         try std.testing.expect(!std.mem.eql(u8, d.name, "web_search"));
         if (std.mem.eql(u8, d.name, "ToolSearch")) found_tool_search = true;
+        if (std.mem.eql(u8, d.name, "CallTool")) found_call_tool = true;
     }
     try std.testing.expect(found_ws);
     try std.testing.expect(found_tool_search);
+    try std.testing.expect(found_call_tool);
 }
 
 fn monitorDefinition(defs: []const json.ToolDefinition) !json.ToolDefinition {
@@ -1585,11 +1618,9 @@ test "toToolDefinitionsWithDyn appends dynamic tools after static (no server-too
     const defs = try toToolDefinitionsWithDyn(std.testing.allocator, &dyn);
     defer std.testing.allocator.free(defs);
 
-    // 非 swarm-gated 静态(含 FormalAuditTask 激活的 ToolSearch) + 1 dyn；
-    // prompt_ctx=null 门控 swarm。
     var non_gated: usize = 0;
     for (registry) |t| {
-        if (!t.swarm_gated and t.preview_feature == null) non_gated += 1;
+        if (t.registered() and !t.swarm_gated and t.preview_feature == null) non_gated += 1;
     }
     try std.testing.expect(defs.len == non_gated + 1);
     // 动态工具在末尾。
@@ -1671,6 +1702,8 @@ test "ToolExecutor result_body preserves a native byte-zero artifact receipt" {
 
 test "native byte-zero roster is declared and wired through typed executors" {
     const expected = [_][]const u8{
+        "Glob",
+        "Grep",
         "CodeMap",
         "FindSymbol",
         "Bash",
@@ -1698,13 +1731,38 @@ test "dispatch returns UnknownTool when missing everywhere" {
     try std.testing.expectError(error.UnknownTool, dispatch(&ctx, "NoSuchTool", "{}"));
 }
 
-test "removed workspace builtins have no executor or normalized alias" {
+test "Glob and Grep are registered only when the Bash tool runs PowerShell or cmd and ripgrep resolves" {
+    const toolchain = @import("metacodes-base").util.toolchain;
+    defer shell.test_bash_tool_override = null;
+    toolchain.test_ripgrep_override = true;
+    defer toolchain.test_ripgrep_override = null;
     var ctx = ToolContext.simple(std.testing.allocator);
-    for ([_][]const u8{ "Glob", "Grep", "glob_tool", "grep" }) |name| {
-        try std.testing.expect(getTool(name) == null);
-        try std.testing.expect(resolveToolNameExact(&ctx, name) == null);
-        try std.testing.expectError(error.UnknownTool, dispatch(&ctx, name, "{}"));
+    ctx.cwd_abs = ".";
+    const cases = [_]struct { kind: shell.ShellType, registered: bool }{
+        .{ .kind = .sh, .registered = false },
+        .{ .kind = .bash, .registered = false },
+        .{ .kind = .powershell, .registered = true },
+        .{ .kind = .cmd, .registered = true },
+    };
+    for (cases) |case| {
+        shell.test_bash_tool_override = .{ .kind = case.kind, .path = "shell" };
+        try std.testing.expectEqual(case.registered, searchToolsRegistered());
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const defs = try toToolDefinitionsFull(arena.allocator(), null, null);
+        for (SEARCH_TOOLS) |name| {
+            try std.testing.expectEqual(case.registered, getTool(name) != null);
+            try std.testing.expectEqual(case.registered, resolveToolNameExact(&ctx, name) != null);
+            var advertised = false;
+            for (defs) |def| advertised = advertised or std.mem.eql(u8, def.name, name);
+            try std.testing.expectEqual(case.registered, advertised);
+            if (!case.registered) try std.testing.expectError(error.UnknownTool, dispatch(&ctx, name, "{\"pattern\":\"x\"}"));
+        }
     }
+    shell.test_bash_tool_override = .{ .kind = .powershell, .path = "pwsh" };
+    toolchain.test_ripgrep_override = false;
+    try std.testing.expect(!searchToolsRegistered());
+    for (SEARCH_TOOLS) |name| try std.testing.expect(getTool(name) == null);
 }
 
 test "resolveToolNameExact: 大小写/分隔归一化命中真工具" {
@@ -1761,6 +1819,8 @@ test {
     _ = &write_tool;
     _ = &edit_tool;
     _ = &@import("tools/file_target.zig");
+    _ = &glob_tool;
+    _ = &grep_tool;
     _ = &bash_tool;
     _ = &bash_output_tool;
     _ = &kill_shell_tool;

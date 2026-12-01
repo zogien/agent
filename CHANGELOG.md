@@ -12,6 +12,51 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Changed
+
+- On Windows the Bash tool prefers Git Bash. Its description asks the model
+  for bash syntax, and read-only searches such as `rg -n pattern src` use
+  the POSIX permission classifier. With PowerShell, recognized read-only
+  pipelines can also run without an approval prompt.
+- Activating an inline Skill keeps the provider's tool list stable. The
+  Skill result names its tool restrictions, which AgentCore enforces when
+  the model calls a tool.
+
+### Fixed
+
+- No change a Host can see. `JobRegistry.stopWithGrace` now completes its
+  synchronous `TERM` → grace wait → `forceKillAndReap` sequence without
+  publishing `kill_at_ms` to the background deadline sweeper, eliminating a
+  race that could intermittently drop `.time_limit` exit events. ABI
+  revision 29 is unchanged.
+
+- After compaction skips or saves too little, the prepared request is still
+  checked before sampling. At the blocking limit the SDK reports its
+  structured context-window error without sending the request.
+- WebFetch preserves Markdown, plain text, JSON and other recognized text
+  formats, including literal angle brackets. HTML extraction still applies
+  to HTML and to responses with an unrecognized or missing content type.
+- Zig hosts using `SessionHost` can resume a suspended request only under
+  its recorded model and permission mode. A mismatch preserves the request
+  for a matching reopen. On reopening a legacy record missing this metadata,
+  the host cancels the pending request and stops its Run before sampling.
+
+### Migration
+
+- Windows hosts still need to enable and select `Bash` and use
+  `shell="unrestricted"`. Install Git for Windows or point
+  `METACODES_GIT_BASH_PATH` at an existing absolute path to its `bash.exe`.
+  Use bash syntax on that path. Without Git Bash the previous order still
+  applies (PowerShell 7, Windows PowerShell, then cmd).
+- Keep the bundle's `bin` directory on the host process's `PATH` to make
+  the bundled `rg.exe` available. Exit code 1 from ripgrep means no match.
+  A missing executable is shell-dependent (Git Bash reports 127).
+- In default permission mode the recognized read-only Git Bash and
+  PowerShell commands can run without `on_ui_request`. Commands requiring
+  approval, including writes, still need a callback or a matching allow
+  rule. The cmd fallback still asks. The C ABI and both SDKs continue to
+  reject `Glob` and `Grep` in `builtin_tools`.
+
 
 ## 0.17.0-fork.1 — 2026-11-30
 

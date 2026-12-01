@@ -487,8 +487,8 @@ pub const JobRegistry = struct {
 
         // 走可移植 platform/process.spawnToFiles(POSIX fork+dup2 / Windows CreateProcessW NO_WINDOW
         // + _get_osfhandle 把落盘 fd 转 HANDLE)。可移植 shell(复刻 codex):POSIX /bin/sh -c;
-        // Windows 原生 PowerShell/cmd,零 git-bash。wrapCommand:PowerShell 前置 UTF-8 输出编码。
-        const shell = shell_mod.detectDefault();
+        // Windows Git Bash 优先,否则原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
+        const shell = shell_mod.detectBashTool();
         const cmd_z = try shell_mod.wrapCommand(self.allocator, shell, command);
         defer self.allocator.free(cmd_z);
         var argv: [6]?[*:0]const u8 = undefined;
@@ -977,21 +977,6 @@ pub const JobRegistry = struct {
         }
     }
 
-    fn killScheduled(self: *JobRegistry, steps: []ExpiryStep) void {
-        var count: usize = 0;
-        self.lock();
-        for (steps) |step| {
-            const entry = self.getPtrLocked(step.id[0..]) orelse continue;
-            const slot = killAtSlot(entry) orelse continue;
-            if (slot.* == null) continue;
-            slot.* = null;
-            steps[count] = step;
-            count += 1;
-        }
-        self.unlock();
-        self.forceKillAndReap(steps[0..count]);
-    }
-
     fn forceKillAndReap(self: *JobRegistry, steps: []const ExpiryStep) void {
         if (steps.len == 0) return;
         for (steps) |step| process.forceKill(step.proc);
@@ -1001,11 +986,14 @@ pub const JobRegistry = struct {
         for (steps) |step| self.commitStoppedLocked(step.id[0..]);
     }
 
-    fn stopWithGrace(self: *JobRegistry, steps: []ExpiryStep) void {
+    fn stopWithGrace(self: *JobRegistry, steps: []const ExpiryStep) void {
         if (steps.len == 0) return;
-        self.sendTerm(steps, util_time);
+        for (steps) |step| {
+            holdBeforeTermInTests();
+            process.terminate(step.proc);
+        }
         util_time.sleepMs(process.KILL_GRACE_MS);
-        self.killScheduled(steps);
+        self.forceKillAndReap(steps);
     }
 
     fn stopExpired(self: *JobRegistry, owner: SessionId, now_ms: util_time.Millis) void {
@@ -1071,9 +1059,9 @@ pub const JobRegistry = struct {
 /// cleanup error must never turn into a failed Bash result.
 fn unlinkSpool(entry: *JobEntry) void {
     if (entry.spool_released) return;
-    entry.spool_released = true;
-    unlinkPath(entry.stdout_path);
-    unlinkPath(entry.stderr_path);
+    const stdout_removed = removePath(entry.stdout_path);
+    const stderr_removed = removePath(entry.stderr_path);
+    entry.spool_released = stdout_removed and stderr_removed;
 }
 
 fn endedKind(entry: *const JobEntry) JobEventKind {
@@ -1143,11 +1131,16 @@ pub fn looksLikeInteractivePrompt(tail: []const u8) bool {
 }
 
 fn unlinkPath(path: []const u8) void {
+    _ = removePath(path);
+}
+
+fn removePath(path: []const u8) bool {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= buf.len) return;
+    if (path.len >= buf.len) return false;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
-    pfs.unlinkPath(@ptrCast(&buf)) catch {};
+    pfs.unlinkPath(@ptrCast(&buf)) catch |err| return err == error.NotFound;
+    return true;
 }
 
 fn createFile(path: []const u8) ?pfs.Fd {
@@ -1155,7 +1148,7 @@ fn createFile(path: []const u8) ?pfs.Fd {
     if (path.len >= buf.len) return null;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&buf), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    const fd = pfs.createSpoolFile(@ptrCast(&buf));
     if (fd < 0) return null;
     return fd;
 }
@@ -1344,6 +1337,34 @@ test "a completed synchronous job's spool is released" {
     try std.testing.expect(!spoolExists(j.stderr_path));
     // Idempotent: a second release (error path plus defer) must not fail.
     r.releaseSpool(j.idSlice());
+}
+
+test "Windows can release a spool with a live writer and retry a blocked delete" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    const job = try r.spawnSynchronous("echo spooled", null);
+    try waitUntilExited(&r, job.idSlice());
+
+    // A writer like the inherited stdout handle permits deletion. An ordinary
+    // reader holding stderr denies it until that reader closes.
+    const err_path = try a.dupeZ(u8, job.stderr_path);
+    defer a.free(err_path);
+    {
+        const writer = createFile(job.stdout_path) orelse return error.OpenFailed;
+        defer pfs.close(writer);
+        const reader = pfs.open(err_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+        if (reader < 0) return error.OpenFailed;
+        defer pfs.close(reader);
+        r.releaseSpool(job.idSlice());
+        try std.testing.expect(!spoolExists(job.stdout_path));
+        try std.testing.expect(spoolExists(job.stderr_path));
+        try std.testing.expect(!r.get(job.idSlice()).?.spool_released);
+    }
+    r.releaseSpool(job.idSlice());
+    try std.testing.expect(!spoolExists(job.stderr_path));
+    try std.testing.expect(r.get(job.idSlice()).?.spool_released);
 }
 
 test "a running synchronous job keeps its spool" {
@@ -1812,6 +1833,61 @@ test "a claimed expiry cannot be killed or reaped by anyone else before its TERM
     try std.testing.expectEqual(@as(usize, 1), events.len);
     try std.testing.expectEqual(JobEventKind{ .time_limit = 60_000 }, events[0].kind);
     try std.testing.expect(!r.get(j.idSlice()).?.stop_in_progress);
+}
+
+test "synchronous expiry stop owns its grace period without racing the sweeper" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    const owner = @import("metacodes-kernel").session_id.gen();
+    const command = "trap 'echo term' TERM; echo ready; while :; do sleep 0.05; done";
+    const j = try r.spawnBackgroundWatched(command, null, owner, 60_000);
+    try waitForOutput(&r, j.idSlice(), "ready\n".len);
+
+    const Outcome = struct {
+        events_len: usize = 0,
+        status: ?JobStatus = null,
+        kind: ?JobEventKind = null,
+        failed: bool = false,
+    };
+    const Runner = struct {
+        fn run(registry: *JobRegistry, session: SessionId, now_ms: util_time.Millis, out: *Outcome) void {
+            const events = registry.takeUnannouncedExitsAt(session, std.testing.allocator, now_ms) catch {
+                out.failed = true;
+                return;
+            };
+            defer freeJobExitEvents(std.testing.allocator, events);
+            out.events_len = events.len;
+            if (events.len > 0) {
+                out.status = events[0].status;
+                out.kind = events[0].kind;
+            }
+        }
+    };
+
+    var outcome: Outcome = .{};
+    const expired_at = j.started_ms + 60_000;
+    const caller = try std.Thread.spawn(.{}, Runner.run, .{ &r, owner, expired_at, &outcome });
+    var joined = false;
+    defer if (!joined) caller.join();
+
+    try waitForOutput(&r, j.idSlice(), "ready\nterm\n".len);
+    // Once TERM has been sent, stopWithGrace must not publish kill_at_ms to
+    // the background sweeper; otherwise killDue can clear the slot and return
+    // stopWithGrace before commitStoppedLocked finishes.
+    try std.testing.expectEqual(@as(?util_time.Millis, null), r.get(j.idSlice()).?.watchdog.?.kill_at_ms);
+    r.killDue(util_time.nowMs() + 10 * @as(util_time.Millis, @intCast(process.KILL_GRACE_MS)));
+
+    caller.join();
+    joined = true;
+    try std.testing.expect(!outcome.failed);
+    try std.testing.expectEqual(@as(usize, 1), outcome.events_len);
+    try std.testing.expectEqual(@as(?JobStatus, .killed), outcome.status);
+    try std.testing.expectEqual(@as(?JobEventKind, .{ .time_limit = 60_000 }), outcome.kind);
+    const after = r.get(j.idSlice()).?;
+    try std.testing.expectEqual(JobStatus.killed, after.status);
+    try std.testing.expect(!after.stop_in_progress);
 }
 
 fn monitorIndex(r: *JobRegistry, id: []const u8) usize {
