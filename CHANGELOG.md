@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.17.0-fork.2 — 2026-12-01
+
 ### Changed
 
 - AgentCore now carries upstream MetaCodes `main` through `a06459f7`, after
