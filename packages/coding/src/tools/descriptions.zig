@@ -110,14 +110,14 @@ const BASH_BACKGROUND_LIMIT_NOTE =
 
 pub fn describeGlob(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
     return std.mem.concat(allocator, u8, &.{
-        "Find files by name with a glob pattern such as `**/*.zig` or `src/**/*.ts`, using ripgrep. Searches inside the workspace need no approval. Respects .gitignore and lists at most 100 paths; narrow the pattern or path when the result is truncated. An empty `filenames` list means nothing matched; a ripgrep failure is reported as an error.",
+        "Find files by name with a glob pattern such as `**/*.zig` or `src/**/*.ts`, using ripgrep. Respects .gitignore and lists at most 100 paths; narrow the pattern or path when the result is truncated. An empty `filenames` list means nothing matched; a ripgrep failure is reported as an error.",
         if (ctx.hasTool("Grep")) " Use Grep to search file contents." else "",
     });
 }
 
 pub fn describeGrep(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
     return std.mem.concat(allocator, u8, &.{
-        \\Search file contents with ripgrep regular expressions. Searches inside the workspace need no approval.
+        \\Search file contents with ripgrep regular expressions.
         \\- output_mode: "files_with_matches" (default) lists matching files, "content" shows matching lines (with -n for line numbers), "count" counts matches per file.
         \\- Filter files with `glob` (e.g. "*.zig") or `type` (e.g. "zig", "py"). Set -i for a case-insensitive search and multiline to match across lines.
         \\- Patterns use ripgrep syntax: escape literal braces (`interface\{\}`).

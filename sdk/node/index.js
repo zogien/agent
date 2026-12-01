@@ -14,7 +14,7 @@ const BUILTIN_TOOLS = [
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
   'WebSearch', 'WebFetch', 'AskUserQuestion', 'ReadArtifact',
 ];
-const DEFAULT_TOOLS = ['Read'];
+const DEFAULT_TOOLS = ['Read', 'Glob', 'Grep'];
 const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
 // The CLI agent loop's own default (packages/coding/src/core/agent_loop.zig Options.max_turns).
 const DEFAULT_MAX_TURNS = 400;

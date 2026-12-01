@@ -1,0 +1,11 @@
+{
+  "filename": "notes.txt",
+  "text": "中文搜索结果 42\n",
+  "script": [
+    ["tool", "Glob", {"pattern": "**/*.txt"}],
+    ["tool", "Grep", {"pattern": "中文", "output_mode": "content"}],
+    ["tool", "Grep", {"pattern": "absent-needle"}],
+    ["tool", "Glob", {"pattern": "**/*.missing"}],
+    ["text", "done"]
+  ]
+}

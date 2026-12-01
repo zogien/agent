@@ -36,6 +36,8 @@ opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
 `ExecuteCode` with preview disabled is rejected. This requires AgentCore ABI revision 29.
 
+The default tools are `Read`, `Glob` and `Grep`. Pass `tools: ['Read']` for a read-only file viewer without a ripgrep dependency.
+
 ## Session configuration and input
 
 Pass a section edit list as `promptProfile` when creating a Session. Each edit

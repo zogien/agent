@@ -868,6 +868,36 @@ class PythonSdkTest(unittest.TestCase):
         self.assertIn("ExecuteCode", [tool["name"] for tool in provider.requests[0]["tools"]])
         self.assertNotIn("INTERMEDIATE_MUST_STAY_LOCAL", str(provider.requests))
 
+    def test_default_workspace_search(self) -> None:
+        self.check_default_workspace_search()
+
+    def test_default_workspace_search_with_a_relative_library_path(self) -> None:
+        library = Path(_native.load().path).resolve()
+        try:
+            relative = os.path.relpath(library, self.root)
+        except ValueError:
+            self.skipTest("the library and the workspace are on different drives")
+        self.check_default_workspace_search(METACODES_AGENTCORE_LIB=relative)
+
+    def check_default_workspace_search(self, **environment: str) -> None:
+        fixture_path = Path(__file__).resolve().parents[2] / "fixtures/workspace-search.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        (self.root / fixture["filename"]).write_text(fixture["text"], encoding="utf-8")
+        env = dict(os.environ, PATH=str(self.root), PYTHONPATH=str(Path(metacodes.__file__).resolve().parents[1]),
+                   **environment)
+        env.pop("RG_BIN", None)
+        with MockProvider(fixture["script"]) as provider:
+            subprocess.run([sys.executable, str(Path(__file__).with_name("default_search.py")), provider.base_url],
+                           cwd=self.root, env=env, check=True)
+        advertised = {tool["name"] for tool in provider.requests[0]["tools"]}
+        self.assertTrue({"Read", "Glob", "Grep"}.issubset(advertised))
+        self.assertNotIn("Bash", advertised)
+        files, match, miss, empty = map(last_tool_result, provider.requests[1:])
+        self.assertEqual([Path(file).name for file in json.loads(files)["filenames"]], [fixture["filename"]])
+        self.assertIn(fixture["text"].strip(), match)
+        self.assertEqual(miss, "No matches found")
+        self.assertEqual(json.loads(empty)["filenames"], [])
+
     def test_unsupported_workspace_tools_are_rejected(self) -> None:
         for name in ("CodeMap", "FindSymbol"):
             with self.subTest(tool=name), self.assertRaisesRegex(ValueError, "unknown built-in tools"):

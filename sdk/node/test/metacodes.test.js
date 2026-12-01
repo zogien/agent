@@ -4,13 +4,13 @@
 // METACODES_NODE_SDK_REQUIRE_LIB=1, which CI sets so a missing build fails.
 
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { Worker } = require('node:worker_threads');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn, spawnSync } = require('node:child_process');
+const { promisify } = require('node:util');
 const { once } = require('node:events');
 const { createHash } = require('node:crypto');
 
@@ -1012,6 +1012,25 @@ test('Grep and Glob use the ripgrep beside the library before PATH', {
   ], { env, encoding: 'utf8', timeout: 120000 });
   assert.equal(child.status, 0, child.stdout + child.stderr);
   assert.match(child.stdout, /# pass 1\b/);
+});
+
+test('default workspace search', { skip }, async t => {
+  const fixture = require('../../fixtures/workspace-search.json');
+  const root = workspace(t);
+  fs.writeFileSync(path.join(root, fixture.filename), fixture.text);
+  const provider = await withProvider(t, fixture.script);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|rg_bin)$/i.test(key)));
+  await promisify(execFile)(process.execPath, [
+    path.join(__dirname, 'fixtures', 'default-search.js'), provider.baseUrl,
+  ], { cwd: root, env: { ...env, PATH: root } });
+  const advertised = provider.requests[0].tools.map(tool => tool.name);
+  for (const name of ['Read', 'Glob', 'Grep']) assert.ok(advertised.includes(name), name);
+  assert.ok(!advertised.includes('Bash'));
+  const [, files, match, miss, empty] = provider.requests.map(lastToolResult);
+  assert.deepEqual(JSON.parse(files).filenames.map(file => path.basename(file)), [fixture.filename]);
+  assert.ok(match.includes(fixture.text.trim()));
+  assert.equal(miss, 'No matches found');
+  assert.deepEqual(JSON.parse(empty).filenames, []);
 });
 
 test('unsupported workspace builtins are rejected', () => {

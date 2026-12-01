@@ -2762,7 +2762,7 @@ and `ShellPolicy.disabled` keeps them available.
 The CLI and the Zig `AgentRuntime`'s default profiles add `Glob` and `Grep`
 only on Windows when the Bash tool runs PowerShell or cmd and ripgrep
 resolves; an ABI Runtime always names its tools, so it gets them only by
-naming them. The CLI provides `CodeMap` and `FindSymbol` with its language-server integration. The minimal profile uses `Read`. Hosts that need workspace search can select `Bash` and enable shell access.
+naming them. The CLI provides `CodeMap` and `FindSymbol` with its language-server integration. The minimal profile uses `Read`. Node and Python runtimes select `Read`, `Glob` and `Grep` by default, including when the shell is disabled.
 
 ### Resource limits
 

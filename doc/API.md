@@ -25,8 +25,7 @@ when there are at most 30 of them; otherwise, and for servers that connect later
 the model fetches a tool's schema with `ToolSearch` and calls it through
 `CallTool`. Both stay in the list even before an MCP server connects. Read also
 accepts `outline=true` for one file. For captured output, page with ReadArtifact
-using the returned artifact ID and next offset. Embedded hosts can opt in to
-Bash for workspace searches. The minimal profile provides Read.
+using the returned artifact ID and next offset. Node and Python SDK sessions default to Read, Glob and Grep with the shell disabled. The Zig minimal profile provides Read.
 
 The CLI's `/tools` listing uses the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
@@ -37,8 +36,7 @@ filters; name resolution keeps teams and TinyKG names available.
 On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
 installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
-They run the bundled ripgrep, are read tools like Read (no approval inside the
-workspace), return `No matches found` for an empty search and report a ripgrep
+They run the bundled ripgrep, are read tools like Read, return `No matches found` for an empty search and report a ripgrep
 failure as an error. The CLI and the default profiles offer neither anywhere
 else. A Host that names `Glob` or `Grep` in `builtin_tools` gets them on every
 platform; Runtime creation fails with `ToolDependencyUnavailable` when no
