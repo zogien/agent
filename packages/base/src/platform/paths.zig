@@ -281,12 +281,107 @@ pub fn sharedLibraryRealPath(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
         .linux, .macos => blk: {
             var info: DlInfo = undefined;
             if (dladdr(@ptrCast(&sharedLibraryRealPath), &info) == 0) return null;
-            break :blk info.filename orelse return null;
+            const name = info.filename orelse return null;
+            if (std.fs.path.isAbsolute(std.mem.span(name))) break :blk name;
+            // dladdr reports the name the Host passed to dlopen. A relative
+            // name was resolved against the cwd of that moment, which may
+            // have changed since, so ask the kernel which file backs this code.
+            const mapped = mappedFilePath(@intFromPtr(&sharedLibraryRealPath), invoked[0 .. invoked.len - 1]) orelse return null;
+            invoked[mapped.len] = 0;
+            break :blk invoked[0..mapped.len :0].ptr;
         },
         else => return null,
     };
     if (!std.fs.path.isAbsolute(std.mem.span(path))) return null;
     return std.mem.span(@import("fs.zig").finalPath(path, buf) orelse return null);
+}
+
+extern "c" fn proc_regionfilename(pid: c_int, address: u64, buffer: [*]u8, buffersize: u32) c_int;
+
+/// Path of the file mapped at `address` in this process, as the kernel
+/// records it: Linux `/proc/self/maps`, macOS `proc_regionfilename`.
+fn mappedFilePath(address: usize, out: []u8) ?[]const u8 {
+    switch (builtin.os.tag) {
+        .linux => return linuxMappedFilePath(address, out),
+        .macos => {
+            const size: u32 = @intCast(@min(out.len, std.math.maxInt(u32)));
+            const n = proc_regionfilename(std.c.getpid(), address, out.ptr, size);
+            if (n <= 0 or n >= size) return null;
+            return out[0..@intCast(n)];
+        },
+        else => return null,
+    }
+}
+
+fn linuxMappedFilePath(address: usize, out: []u8) ?[]const u8 {
+    const fd = std.c.open("/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var buf: [8192]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+        if (n < 0) return null;
+        len += @intCast(n);
+        var start: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, buf[0..len], start, '\n')) |end| {
+            if (mapsLinePath(buf[start..end], address)) |path| return copyPath(path, out);
+            start = end + 1;
+        }
+        if (n == 0) {
+            const last = mapsLinePath(buf[start..len], address) orelse return null;
+            return copyPath(last, out);
+        }
+        std.mem.copyForwards(u8, buf[0 .. len - start], buf[start..len]);
+        len -= start;
+        if (len == buf.len) return null; // one line longer than the buffer
+    }
+}
+
+/// The pathname of one `/proc/self/maps` line whose range holds `address`.
+/// Null for other ranges, anonymous and pseudo mappings such as `[heap]`, and
+/// a file deleted after it was mapped.
+fn mapsLinePath(line: []const u8, address: usize) ?[]const u8 {
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    const range = fields.next() orelse return null;
+    const dash = std.mem.indexOfScalar(u8, range, '-') orelse return null;
+    const low = std.fmt.parseInt(usize, range[0..dash], 16) catch return null;
+    const high = std.fmt.parseInt(usize, range[dash + 1 ..], 16) catch return null;
+    if (address < low or address >= high) return null;
+    for (0..4) |_| _ = fields.next() orelse return null; // perms, offset, device, inode
+    const path = fields.rest();
+    if (path.len == 0 or path[0] != '/') return null;
+    if (std.mem.endsWith(u8, path, " (deleted)")) return null;
+    return path;
+}
+
+fn copyPath(path: []const u8, out: []u8) ?[]const u8 {
+    if (path.len > out.len) return null;
+    @memcpy(out[0..path.len], path);
+    return out[0..path.len];
+}
+
+test "mapsLinePath names the file whose range holds the address" {
+    const library = "7f1c2a400000-7f1c2a421000 r-xp 00001000 08:01 1234567                    /opt/sdk/lib/libmetask_agentcore.so";
+    try std.testing.expectEqualStrings("/opt/sdk/lib/libmetask_agentcore.so", mapsLinePath(library, 0x7f1c2a400000).?);
+    try std.testing.expectEqualStrings("/opt/sdk/lib/libmetask_agentcore.so", mapsLinePath(library, 0x7f1c2a420fff).?);
+    try std.testing.expect(mapsLinePath(library, 0x7f1c2a421000) == null);
+    try std.testing.expect(mapsLinePath(library, 0x7f1c2a3fffff) == null);
+    try std.testing.expectEqualStrings("/home/me/my sdk/lib/x.so", mapsLinePath("1000-2000 r-xp 00000000 08:01 42 /home/me/my sdk/lib/x.so", 0x1800).?);
+    try std.testing.expect(mapsLinePath("1000-2000 rw-p 00000000 00:00 0                          [heap]", 0x1800) == null);
+    try std.testing.expect(mapsLinePath("1000-2000 rw-p 00000000 00:00 0", 0x1800) == null);
+    try std.testing.expect(mapsLinePath("1000-2000 r-xp 00000000 08:01 42 /tmp/x.so (deleted)", 0x1800) == null);
+    try std.testing.expect(mapsLinePath("not a mapping", 0x1800) == null);
+}
+
+test "mappedFilePath names the file behind this code" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    const mapped = mappedFilePath(@intFromPtr(&mapsLinePath), &out) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.fs.path.isAbsolute(mapped));
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = selfExeRealPath(&exe_buf) orelse return error.SkipZigTest;
+    try std.testing.expectEqualStrings(std.fs.path.basename(exe), std.fs.path.basename(mapped));
 }
 
 /// 当前用户 id。POSIX getuid;Windows 无 uid 概念 → 用 GetCurrentProcessId 做进程私有目录

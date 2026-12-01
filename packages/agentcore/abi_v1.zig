@@ -5974,6 +5974,13 @@ fn runtimeCreateImpl(
         .enable_teams = config.enable_teams != 0,
         .preview = if (config.preview == 1) .all else .none,
     }) catch |err| {
+        // ripgrep is the only runtime dependency a built-in declares, so name
+        // it and say how a Host supplies it.
+        if (err == error.ToolDependencyUnavailable) return fail(
+            wire.STATUS_INVALID_ARGUMENT,
+            "invalid argument: ToolDependencyUnavailable: Glob and Grep need ripgrep (rg), which was not found; keep the bundle's bin directory beside its lib directory, or set RG_BIN to an rg executable",
+            out_error,
+        );
         return failError(runtimeErrorStatus(err), err, out_error);
     };
     if (self.core_runtime.catalog.entries.len > wire.MAX_TOOL_COUNT_V1) {

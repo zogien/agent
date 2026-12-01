@@ -28,6 +28,10 @@ must do about it under `### Migration`.
   Node Runtime or `tools=["Read"]` to the Python Runtime. Explicit search
   tools are a fork extension to revision 29. The upstream ABI still rejects
   `Glob` and `Grep` in `builtin_tools`.
+- A Runtime that selects `Glob` or `Grep`, including the SDK default, needs
+  ripgrep. Keep the bundle's `bin` directory beside its `lib` directory, or
+  set `RG_BIN`. Without ripgrep, Runtime creation fails with
+  `INVALID_ARGUMENT`, and the diagnostic names `rg`.
 
 ## 0.17.0-fork.2 — 2026-12-01
 
