@@ -78,6 +78,34 @@ tests/
 新增 component/integration 测试文件必须登记进 `tests/integration_suite.zig`
 (build graph 会在构建期强制检查,漏登记直接失败)。
 
+### TLS 模式
+
+生产请求 100% 走 HTTPS,而 `MockServer`/`LossyProxy` 只说明文 HTTP。Zig 0.16 的 TLS
+writer 每次只吃一个记录(约 16KB),明文本机 socket 一次吃下整个 body,所以只在 TLS 上出现的
+传输语义(记录切分、close_notify、记录中间断开)在明文测试里看不到:2026-12-01 token 刷新后
+重发的 body 被改写,就只在 TLS 上复现。
+
+传输敏感的用例用 `harness.Endpoint` 同时跑明文和 TLS 两个变体:
+
+```zig
+var srv = try harness.MockServer.startCassette(&.{sse}, 0);
+defer srv.stop();
+const endpoint = try harness.Endpoint.open(transport, srv.port); // .plain 或 .tls
+defer endpoint.close();
+const url = try endpoint.urlOwned(a); // http(s)://127.0.0.1:<port>/v1/messages
+var client = cc.client_mod.Client.initWithBaseUrl(a, io, key, model, url);
+try endpoint.trust(&client.http_client); // 把前端的自签证书钉进这个 std.http.Client
+```
+
+`.tls` 起一个 `tests/_harness/tls_front.py`:python3 + openssl 生成临时 RSA 自签证书,把每个
+TLS 连接转到后端端口,请求照样由 `MockServer` 记录。后端关连接时按 `TlsOptions.ending` 收尾
+(`close_notify`,或断在记录中间的 `cut_record`;std 的 TLS 客户端开着
+`allow_truncation_attacks`,在记录边界断开和 close_notify 对它没有区别);后端 RST 时
+前端对客户端也发 RST。`TlsFront.pinnedToken` 给出 `mcpeer-<hex>.<cert>`,走
+`http_connection.managerClient` 的证书钉扎路径。
+
+在 Linux 和 macOS 上设置 `METACODES_TEST_REQUIRE_TLS=1` 可要求环境提供 Python 和 OpenSSL。Windows 跳过 TLS 前端用例。
+
 ## 已知执行覆盖缺口(登记非沉默)
 
 以下工具无法在纯 L2 自动化里做执行冒烟,只有 schema 覆盖

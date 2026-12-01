@@ -9,7 +9,8 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { Worker } = require('node:worker_threads');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn, spawnSync } = require('node:child_process');
+const { promisify } = require('node:util');
 const { once } = require('node:events');
 const { createHash } = require('node:crypto');
 
@@ -981,8 +982,59 @@ test('the built-in Read tool reads the workspace', { skip }, async (t) => {
   assert.match(result.text, /the secret is 42/);
 });
 
+test('the built-in Grep and Glob tools search the workspace', { skip }, async (t) => {
+  const root = workspace(t);
+  fs.writeFileSync(path.join(root, 'notes.txt'), 'the secret is 42\n');
+  const searches = [
+    ['Grep', { pattern: 'secret', output_mode: 'content' }, /the secret is 42/],
+    ['Glob', { pattern: '*.txt' }, /notes\.txt/],
+  ];
+  for (const [name, args, expected] of searches) {
+    const provider = await withProvider(t, [['tool', name, args], ['echo']]);
+    const { session } = open(t, { tools: [name] }, provider, root);
+    const result = await session.run('find the secret');
+    assert.match(result.text, expected);
+  }
+});
+
+test('Grep and Glob use the ripgrep beside the library before PATH', {
+  skip: skip || (process.platform === 'win32' ? 'the decoy rg is a shell script' : false),
+}, (t) => {
+  const root = workspace(t);
+  const decoy = path.join(root, 'decoy-bin');
+  fs.mkdirSync(decoy);
+  fs.writeFileSync(path.join(decoy, 'rg'), '#!/bin/sh\necho decoy-rg\n', { mode: 0o755 });
+  const env = { ...process.env, PATH: `${decoy}${path.delimiter}${process.env.PATH ?? ''}` };
+  delete env.RG_BIN;
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawnSync(process.execPath, [
+    '--test', '--test-reporter=tap', '--test-name-pattern', '^the built-in Grep and Glob tools search the workspace$', __filename,
+  ], { env, encoding: 'utf8', timeout: 120000 });
+  assert.equal(child.status, 0, child.stdout + child.stderr);
+  assert.match(child.stdout, /# pass 1\b/);
+});
+
+test('default workspace search', { skip }, async t => {
+  const fixture = require('../../fixtures/workspace-search.json');
+  const root = workspace(t);
+  fs.writeFileSync(path.join(root, fixture.filename), fixture.text);
+  const provider = await withProvider(t, fixture.script);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|rg_bin)$/i.test(key)));
+  await promisify(execFile)(process.execPath, [
+    path.join(__dirname, 'fixtures', 'default-search.js'), provider.baseUrl,
+  ], { cwd: root, env: { ...env, PATH: root } });
+  const advertised = provider.requests[0].tools.map(tool => tool.name);
+  for (const name of ['Read', 'Glob', 'Grep']) assert.ok(advertised.includes(name), name);
+  assert.ok(!advertised.includes('Bash'));
+  const [, files, match, miss, empty] = provider.requests.map(lastToolResult);
+  assert.deepEqual(JSON.parse(files).filenames.map(file => path.basename(file)), [fixture.filename]);
+  assert.ok(match.includes(fixture.text.trim()));
+  assert.equal(miss, 'No matches found');
+  assert.deepEqual(JSON.parse(empty).filenames, []);
+});
+
 test('unsupported workspace builtins are rejected', () => {
-  for (const name of ['Glob', 'Grep', 'CodeMap', 'FindSymbol']) {
+  for (const name of ['CodeMap', 'FindSymbol']) {
     assert.throws(() => new metacodes.Runtime({ tools: [name] }), /unknown built-in tools/);
   }
 });

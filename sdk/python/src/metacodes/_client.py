@@ -53,7 +53,7 @@ class SessionDescription(TypedDict, total=False):
     prompt: dict
 
 
-DEFAULT_TOOLS = ("Read",)
+DEFAULT_TOOLS = ("Read", "Glob", "Grep")
 # The CLI agent loop's own default (src/core/agent_loop.zig Options.max_turns).
 DEFAULT_MAX_TURNS = 400
 

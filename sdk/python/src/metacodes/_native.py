@@ -104,6 +104,8 @@ BUILTIN_TOOLS = (
     "Read",
     "Write",
     "Edit",
+    "Glob",
+    "Grep",
     "Bash",
     "BashOutput",
     "KillShell",

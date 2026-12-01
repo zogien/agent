@@ -36,6 +36,8 @@ opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
 `ExecuteCode` with preview disabled is rejected. This requires AgentCore ABI revision 29.
 
+The default tools are `Read`, `Glob` and `Grep`. Pass `tools: ['Read']` for a read-only file viewer without a ripgrep dependency.
+
 ## Session configuration and input
 
 Pass a section edit list as `promptProfile` when creating a Session. Each edit
@@ -309,6 +311,8 @@ Each omitted field uses its default, independently of `durableBudget`.
 Supply byte sizes in bytes. The first five fields accept unsigned bigints or
 safe integers. `chunkBytes` takes an unsigned 32-bit number. AgentCore
 allows up to 1 GiB for `hardBytes` and 1 MiB for `chunkBytes`.
+
+Glob and Grep use the packaged ripgrep before searching `PATH`. Set `RG_BIN` to choose a different executable.
 
 The installed package locates the addon and shared library in the platform
 package. Keep that package's native files unpacked when bundling an Electron

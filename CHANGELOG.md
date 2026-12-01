@@ -12,6 +12,23 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Changed
+
+- C ABI, Zig, Node and Python hosts can explicitly select `Glob` and `Grep` on
+  every platform. Node and Python now select `Read`, `Glob` and `Grep` by
+  default. Workspace search works with the shell disabled.
+- Dynamically loaded SDK and C ABI hosts look for ripgrep in `RG_BIN`, beside
+  the library (`<lib>/rg`, then `<lib>/../bin/rg`), on `PATH`, beside the host
+  executable, then in system locations. If a selected search tool cannot find
+  ripgrep, Runtime creation fails with `INVALID_ARGUMENT` and a ripgrep diagnostic.
+
+### Migration
+
+- To keep the 0.17 SDK tool selection, pass only `Read` explicitly.
+- Selecting `Glob` or `Grep`, including by default, requires ripgrep. Preserve
+  the archive's `bin` directory beside `lib`, or set `RG_BIN` to an executable.
+  Set `RG_BIN` to use a specific system installation in preference to the packaged copy.
+
 ## 0.17.0-fork.2 — 2026-12-01
 
 ### Changed
