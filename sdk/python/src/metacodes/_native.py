@@ -102,6 +102,8 @@ MAX_STREAM_RETRY_BUDGET = 8
 BUILTIN_TOOLS = (
     "ExecuteCode",
     "Read",
+    "Glob",
+    "Grep",
     "Write",
     "Edit",
     "Bash",

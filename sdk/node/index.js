@@ -11,10 +11,10 @@ const path = require('node:path');
 const ABI_REVISION = 29;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
-  'Read', 'Write', 'Edit', 'Bash', 'BashOutput', 'KillShell',
+  'Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'BashOutput', 'KillShell',
   'WebSearch', 'WebFetch', 'AskUserQuestion', 'ReadArtifact',
 ];
-const DEFAULT_TOOLS = ['Read'];
+const DEFAULT_TOOLS = ['Read', 'Glob', 'Grep'];
 const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
 // The CLI agent loop's own default (packages/coding/src/core/agent_loop.zig Options.max_turns).
 const DEFAULT_MAX_TURNS = 400;

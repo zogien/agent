@@ -2,7 +2,7 @@
 
 export const ABI_REVISION: number;
 export const BUILTIN_TOOLS: readonly string[];
-export const DEFAULT_TOOLS: readonly string[];
+export const DEFAULT_TOOLS: readonly ['Read', 'Glob', 'Grep'];
 
 /** One AgentCore observation event: a single key (the tag) and its payload. */
 export type AgentEvent = Record<string, unknown>;

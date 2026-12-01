@@ -9,7 +9,8 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { Worker } = require('node:worker_threads');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
+const { promisify } = require('node:util');
 const { once } = require('node:events');
 const { createHash } = require('node:crypto');
 
@@ -981,8 +982,27 @@ test('the built-in Read tool reads the workspace', { skip }, async (t) => {
   assert.match(result.text, /the secret is 42/);
 });
 
+test('default workspace search', { skip }, async t => {
+  const fixture = require('../../fixtures/workspace-search.json');
+  const root = workspace(t);
+  fs.writeFileSync(path.join(root, fixture.filename), fixture.text);
+  const provider = await withProvider(t, fixture.script);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|rg_bin)$/i.test(key)));
+  await promisify(execFile)(process.execPath, [
+    path.join(__dirname, 'fixtures', 'default-search.js'), provider.baseUrl,
+  ], { cwd: root, env: { ...env, PATH: root } });
+  const advertised = provider.requests[0].tools.map(tool => tool.name);
+  for (const name of ['Read', 'Glob', 'Grep']) assert.ok(advertised.includes(name), name);
+  assert.ok(!advertised.includes('Bash'));
+  const [, files, match, miss, empty] = provider.requests.map(lastToolResult);
+  assert.deepEqual(JSON.parse(files).filenames.map(file => path.basename(file)), [fixture.filename]);
+  assert.ok(match.includes(fixture.text.trim()));
+  assert.equal(miss, 'No matches found');
+  assert.deepEqual(JSON.parse(empty).filenames, []);
+});
+
 test('unsupported workspace builtins are rejected', () => {
-  for (const name of ['Glob', 'Grep', 'CodeMap', 'FindSymbol']) {
+  for (const name of ['CodeMap', 'FindSymbol']) {
     assert.throws(() => new metacodes.Runtime({ tools: [name] }), /unknown built-in tools/);
   }
 });
