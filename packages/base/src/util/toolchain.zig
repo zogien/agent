@@ -2,7 +2,7 @@
 //!
 //! 目前职责：找可用的 ripgrep 二进制（rg / rg.exe）与相邻 Lean kernel。
 //! 开发布局查找顺序：RG_BIN、PATH、可执行文件同目录、固定 fallback。
-//! 发布布局查找顺序：RG_BIN、可执行文件同目录、PATH；不查询固定 fallback。
+//! 发布布局查找顺序：RG_BIN、可执行文件同目录、共享库附带的 rg、PATH。
 //!
 //! "可执行文件同目录"一律从 `platform.paths.selfExeRealPath`(已解 symlink 的物理路径)
 //! 推导,与 KgClient 的 vendored tinykg 定位共用同一入口——经 `~/bin/metacodes` symlink
@@ -73,7 +73,7 @@ var cached_resolution: ?RipgrepResolution = null;
 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
 var init_mutex: sync.Mutex = .{};
 pub const Layout = enum { development, release };
-var current_layout: Layout = .development;
+var current_layout: Layout = if (builtin.output_mode == .Lib and builtin.link_mode == .dynamic) .release else .development;
 
 var formal_kernel_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
 var project_kernel_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -111,11 +111,11 @@ pub var test_ripgrep_path_override: if (builtin.is_test) ?[:0]const u8 else void
     if (builtin.is_test) null else {};
 
 pub const RipgrepSource = enum { env, path, adjacent, fallback };
-const Step = enum { env, path, adjacent, fallbacks };
+const Step = enum { env, path, adjacent, library, fallbacks };
 fn resolutionOrder(layout: Layout) []const Step {
     return switch (layout) {
         .development => &[_]Step{ .env, .path, .adjacent, .fallbacks },
-        .release => &[_]Step{ .env, .adjacent, .path },
+        .release => &[_]Step{ .env, .adjacent, .library, .path },
     };
 }
 pub const RipgrepResolution = struct { path: [:0]const u8, source: RipgrepSource };
@@ -131,7 +131,7 @@ pub fn ripgrepAvailable() bool {
 }
 
 /// 返回可执行 rg。开发顺序为 RG_BIN、PATH、相邻、fallback；发布顺序为
-/// RG_BIN、相邻、PATH。返回值静态生命周期。
+/// RG_BIN、相邻、共享库附带的 rg、PATH。返回值静态生命周期。
 pub fn ripgrepPath() error{RipgrepNotFound}![:0]const u8 {
     if (comptime builtin.is_test) {
         if (test_ripgrep_path_override) |forced| return forced;
@@ -162,6 +162,7 @@ fn resolve() ?RipgrepResolution {
         },
         .path => if (searchPath()) |p| return .{ .path = p, .source = .path },
         .adjacent => if (nextToExecutable()) |p| return .{ .path = p, .source = .adjacent },
+        .library => if (bundledWithLibrary()) |p| return .{ .path = p, .source = .adjacent },
         .fallbacks => for (FALLBACK_PATHS) |p| {
             if (pfs.exists(p.ptr)) return .{ .path = p, .source = .fallback };
         },
@@ -170,11 +171,25 @@ fn resolve() ?RipgrepResolution {
 }
 
 test "resolution order follows layout" {
-    try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .adjacent, .path }, resolutionOrder(.release));
+    try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .adjacent, .library, .path }, resolutionOrder(.release));
     try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .path, .adjacent, .fallbacks }, resolutionOrder(.development));
 }
 
 var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+fn bundledWithLibrary() ?[:0]const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const library = @import("platform").paths.sharedLibraryRealPath(&buf) orelse return null;
+    const dir = std.fs.path.dirname(library) orelse return null;
+    const sep = std.fs.path.sep_str;
+    if (std.fs.path.dirname(dir)) |prefix| {
+        if (std.fmt.bufPrintZ(&exe_dir_buf, "{s}" ++ sep ++ "bin" ++ sep ++ RG_NAME, .{prefix}) catch null) |candidate| {
+            if (pfs.exists(candidate.ptr)) return candidate;
+        }
+    }
+    const flat = std.fmt.bufPrintZ(&exe_dir_buf, "{s}" ++ sep ++ RG_NAME, .{dir}) catch return null;
+    return if (pfs.exists(flat.ptr)) flat else null;
+}
 
 /// <dir-of-self-executable>/rg[.exe]。resolve() 已在 init_mutex 内,静态 buf 安全。
 /// 目录取自物理路径(selfExeRealPath):经 symlink 启动时 rg 在 symlink 目标旁,不在 symlink 旁。

@@ -214,15 +214,7 @@ pub fn selfExePath(buf: []u8) ?[]const u8 {
             if (@as(usize, @intCast(n)) >= buf.len) return null;
             return buf[0..@intCast(n)];
         },
-        .windows => {
-            var wbuf: [4096]u16 = undefined;
-            const n = GetModuleFileNameW(null, &wbuf, wbuf.len);
-            if (n == 0 or n >= wbuf.len) return null;
-            // utf16LeToUtf8 不做输出边界检查(见 platform/dir.zig 同款注释):先保证最坏 3x 放得下。
-            if (buf.len < @as(usize, n) * 3) return null;
-            const len = std.unicode.utf16LeToUtf8(buf, wbuf[0..n]) catch return null;
-            return buf[0..len];
-        },
+        .windows => return windowsModulePath(null, buf),
         else => return null,
     }
 }
@@ -258,6 +250,44 @@ pub fn selfExeRealPath(buf: []u8) ?[]const u8 {
     return buf[0..resolved.len];
 }
 extern "kernel32" fn GetModuleFileNameW(hModule: ?*anyopaque, lpFilename: [*]u16, nSize: u32) callconv(.winapi) u32;
+
+fn windowsModulePath(module: ?*anyopaque, buf: []u8) ?[]const u8 {
+    var wide: [std.os.windows.PATH_MAX_WIDE]u16 = undefined;
+    const n = GetModuleFileNameW(module, &wide, wide.len);
+    if (n == 0 or n >= wide.len) return null;
+    const len = std.unicode.calcWtf8Len(wide[0..n]);
+    if (len > buf.len) return null;
+    return buf[0 .. std.unicode.utf16LeToUtf8(buf, wide[0..n]) catch return null];
+}
+
+extern var __ImageBase: u8;
+const DlInfo = extern struct {
+    filename: ?[*:0]const u8,
+    base: ?*anyopaque,
+    symbol: ?[*:0]const u8,
+    address: ?*anyopaque,
+};
+extern "c" fn dladdr(address: *const anyopaque, info: *DlInfo) c_int;
+
+pub fn sharedLibraryRealPath(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (builtin.output_mode != .Lib or builtin.link_mode != .dynamic) return null;
+    var invoked: [std.fs.max_path_bytes]u8 = undefined;
+    const path: [*:0]const u8 = switch (builtin.os.tag) {
+        .windows => blk: {
+            const name = windowsModulePath(&__ImageBase, invoked[0 .. invoked.len - 1]) orelse return null;
+            invoked[name.len] = 0;
+            break :blk invoked[0..name.len :0].ptr;
+        },
+        .linux, .macos => blk: {
+            var info: DlInfo = undefined;
+            if (dladdr(@ptrCast(&sharedLibraryRealPath), &info) == 0) return null;
+            break :blk info.filename orelse return null;
+        },
+        else => return null,
+    };
+    if (!std.fs.path.isAbsolute(std.mem.span(path))) return null;
+    return std.mem.span(@import("fs.zig").finalPath(path, buf) orelse return null);
+}
 
 /// 当前用户 id。POSIX getuid;Windows 无 uid 概念 → 用 GetCurrentProcessId 做进程私有目录
 /// 区分符(job 落盘目录仅需一个每进程/每用户稳定隔离前缀,非安全边界)。

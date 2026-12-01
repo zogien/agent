@@ -513,7 +513,7 @@ metacodes-core.harnessmm.State.observe: fn observe(self: *State, message: msg.Me
 metacodes-core.agent_session: file
 metacodes-core.agent_session.CronAccessError: const = error{ OutOfMemory, SessionBusy, InvalidSessionState }
 metacodes-core.agent_session.DEFAULT_BUILTIN_TOOLS: const = first_party_plugins.CODING_TOOLS ++ first_party_plugins.ARTIFACT_TOOLS
-metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"}
+metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ search_tools ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"}
 metacodes-core.agent_session.TEAM_BUILTIN_TOOLS: const = [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" }
 metacodes-core.agent_session.CRON_BUILTIN_TOOLS: const = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" }
 metacodes-core.agent_session.isCronBuiltin: fn isCronBuiltin(name: []const u8) bool
@@ -9771,6 +9771,7 @@ metacodes-core.tools.registry: const []const ToolEntry = <46767 bytes, sha256 5a
 metacodes-core.tools.displayName: fn displayName(name: []const u8) []const u8
 metacodes-core.tools.builtinCategory: fn builtinCategory(name: []const u8) ?permission_category.ToolCategory
 metacodes-core.tools.getTool: fn getTool(name: []const u8) ?*const ToolEntry
+metacodes-core.tools.findBuiltin: fn findBuiltin(name: []const u8) ?*const ToolEntry
 metacodes-core.tools.toolSchemaJson: fn toolSchemaJson(allocator: std.mem.Allocator, name: []const u8) ![]u8
 metacodes-core.tools.toToolDefinitions: fn toToolDefinitions(allocator: std.mem.Allocator) ![]json.ToolDefinition
 metacodes-core.tools.toToolDefinitionsWithDyn: fn toToolDefinitionsWithDyn( allocator: std.mem.Allocator, dyn: ?*const @import("dynamic.zig").DynRegistry, ) ![]json.ToolDefinition

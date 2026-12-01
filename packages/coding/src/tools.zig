@@ -823,8 +823,13 @@ pub fn builtinCategory(name: []const u8) ?permission_category.ToolCategory {
 }
 
 pub fn getTool(name: []const u8) ?*const ToolEntry {
+    const tool = findBuiltin(name) orelse return null;
+    return if (tool.registered()) tool else null;
+}
+
+pub fn findBuiltin(name: []const u8) ?*const ToolEntry {
     for (registry) |*tool| {
-        if (std.mem.eql(u8, tool.name, name)) return if (tool.registered()) tool else null;
+        if (std.mem.eql(u8, tool.name, name)) return tool;
     }
     return null;
 }
@@ -960,7 +965,7 @@ pub fn redescribeForContext(
     prompt_ctx: *const PromptContext,
 ) !void {
     for (defs) |*d| {
-        if (getTool(d.name)) |t| {
+        if (findBuiltin(d.name)) |t| {
             if (std.mem.eql(u8, d.name, "TaskUpdate")) {
                 d.input_schema.prop_specs = if (prompt_ctx.tinykg_enabled)
                     t.input_schema.prop_specs
@@ -990,7 +995,7 @@ pub fn executeTool(tool: *const ToolEntry, ctx: *const ToolContext, args: []cons
 /// 自检的工具也兜底。The field must be a top-level member (the same structural
 /// lookup as `extractJsonArg`), not a substring found anywhere in the text.
 pub fn validateRequired(name: []const u8, args: []const u8) anyerror!void {
-    const t = getTool(name) orelse return; // 动态工具(MCP/Skill)走自己的校验
+    const t = findBuiltin(name) orelse return; // 动态工具(MCP/Skill)走自己的校验
     const required = t.input_schema.required orelse return;
     for (required) |field| {
         if (util_json.topLevelField(args, field) == null) return missingRequiredFieldError(field);

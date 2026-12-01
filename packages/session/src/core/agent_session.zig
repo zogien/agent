@@ -72,7 +72,7 @@ pub const DEFAULT_BUILTIN_TOOLS = first_party_plugins.CODING_TOOLS ++ first_part
 /// internal web service/provider. It is an ordinary function tool, not a
 /// provider-specific server-tool descriptor; AgentSession owns its
 /// implementation and the Host does not register an executor callback.
-pub const SESSION_BUILTIN_TOOLS = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"};
+pub const SESSION_BUILTIN_TOOLS = DEFAULT_BUILTIN_TOOLS ++ search_tools ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"};
 
 /// Issue #277: the team tools, admissible only when the Runtime enables teams
 /// (`RuntimeConfig.enable_teams`). Unlike Task they are Session-owned — their
@@ -102,7 +102,6 @@ pub fn isTeamBuiltin(name: []const u8) bool {
 
 pub fn isSessionBuiltin(name: []const u8) bool {
     if (isTeamBuiltin(name)) return true;
-    if (containsToolName(&search_tools, name)) return tools_root.searchToolsRegistered();
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -218,13 +217,22 @@ test "default AgentRuntime preserves the coding tool surface through first-party
     try std.testing.expect(std.mem.indexOf(u8, inventory, "\"contribution_count\":8") != null);
 }
 
-test "standalone navigation and retired search tools are outside the embedded tool catalog" {
+test "explicit workspace search is available with a POSIX shell and standalone navigation is rejected" {
     const shell = @import("metacodes-guard").core.shell;
+    const toolchain = @import("metacodes-base").util.toolchain;
+    toolchain.test_ripgrep_override = true;
+    defer toolchain.test_ripgrep_override = null;
     shell.test_bash_tool_override = .{ .kind = .bash, .path = "bash" };
     defer shell.test_bash_tool_override = null;
     const runtime = try AgentRuntime.create(std.testing.allocator, .{});
     defer runtime.destroy() catch unreachable;
-    for ([_][]const u8{ "Glob", "Grep", "CodeMap", "FindSymbol" }) |name| {
+    const explicit = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &search_tools });
+    defer explicit.destroy() catch unreachable;
+    for (search_tools) |name| {
+        try std.testing.expect(runtime.catalog.find(name) == null);
+        try std.testing.expect(explicit.catalog.find(name) != null);
+    }
+    for ([_][]const u8{ "CodeMap", "FindSymbol" }) |name| {
         try std.testing.expect(runtime.catalog.find(name) == null);
         try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
     }
@@ -251,10 +259,10 @@ test "Glob and Grep join the Bash profiles when the Bash tool runs PowerShell or
     defer explicit.destroy() catch unreachable;
     for (search_tools) |name| {
         try std.testing.expect(explicit.catalog.find(name) == null);
-        try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
     }
 
     toolchain.test_ripgrep_override = false;
+    for (search_tools) |name| try std.testing.expectError(error.ToolDependencyUnavailable, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
     const without_rg = try AgentRuntime.create(std.testing.allocator, .{});
     defer without_rg.destroy() catch unreachable;
     for (search_tools) |name| try std.testing.expect(without_rg.catalog.find(name) == null);
@@ -392,7 +400,6 @@ pub const AgentRuntime = struct {
             for (explicit) |name| {
                 if (isTeamBuiltin(name)) return error.UnsupportedBuiltinTool; // team tools come from enable_teams, not the explicit list
                 if (isCronBuiltin(name)) return error.UnsupportedBuiltinTool; // cron tools come from enable_cron
-                if (containsToolName(&search_tools, name)) return error.UnsupportedBuiltinTool;
                 if (!isSessionBuiltin(name)) return error.UnsupportedBuiltinTool;
             }
         }
@@ -441,7 +448,7 @@ pub const AgentRuntime = struct {
             }
         }
         for (builtin_tools.items) |name| {
-            if (@import("metacodes-coding").tools_root.getTool(name)) |builtin| {
+            if (tools_root.findBuiltin(name)) |builtin| {
                 if (!builtin.previewAllowed(config.preview)) return error.PreviewFeatureDisabled;
             }
             if (config.enable_cron and isCronBuiltin(name)) continue;

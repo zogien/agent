@@ -237,6 +237,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     });
     if (target.result.ofmt == .elf)
         agentcore_shared_lib.setVersionScript(b.path("packages/agentcore/shared_exports.map"));
+    if (target.result.os.tag == .linux)
+        agentcore_shared_lib.root_module.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
     const agentcore_shared_gate_cmd = b.addRunArtifact(agentcore_symbol_gate_tool);
     agentcore_shared_gate_cmd.addArg("--shared");
     agentcore_shared_gate_cmd.addFileArg(agentcore_shared_lib.getEmittedBin());

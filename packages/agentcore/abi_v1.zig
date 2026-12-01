@@ -13263,7 +13263,7 @@ test "ABI Runtime rejects process-only built-ins as invalid input" {
 }
 
 test "ABI Runtime rejects unsupported workspace tools before publishing a handle" {
-    for ([_][]const u8{ "Glob", "Grep", "CodeMap", "FindSymbol" }) |name| {
+    for ([_][]const u8{ "CodeMap", "FindSymbol" }) |name| {
         const names = [_]wire.BytesViewV1{view(name)};
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);
@@ -13277,8 +13277,11 @@ test "ABI Runtime rejects unsupported workspace tools before publishing a handle
     }
 }
 
-test "ABI Runtime accepts Session-owned WebSearch and WebFetch built-ins" {
-    const names = [_]wire.BytesViewV1{ view("WebSearch"), view("WebFetch") };
+test "ABI Runtime accepts explicit Glob, Grep, WebSearch and WebFetch built-ins" {
+    const toolchain = @import("metacodes-base").util.toolchain;
+    toolchain.test_ripgrep_override = true;
+    defer toolchain.test_ripgrep_override = null;
+    const names = [_]wire.BytesViewV1{ view("Glob"), view("Grep"), view("WebSearch"), view("WebFetch") };
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &names;

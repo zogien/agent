@@ -232,7 +232,7 @@ pub const Catalog = struct {
 
         for (builtin_names) |name| {
             if (findEntry(entries.items, name) != null) return error.DuplicateToolName;
-            const builtin = tools.getTool(name) orelse return error.UnknownBuiltinTool;
+            const builtin = tools.findBuiltin(name) orelse return error.UnknownBuiltinTool;
             // 准入 = 可执行性:凡进 catalog 的内置工具都会被广告给 Provider,
             // 其执行期外部依赖必须在此刻可解析。缺失是创建期类型化配置错误,
             // 不是广告之后首调时的 RipgrepNotFound。
@@ -465,7 +465,6 @@ pub const Selection = struct {
         errdefer allocator.free(definitions_owned);
 
         // 缺陷 A 修复:调 redescribeForContext 就地重写描述为平台化动态长描述。
-        // 对 Host 工具(getTool 返 null)和无 describe_fn 的工具自动跳过,恰好"Host 描述不变"。
         // 不调 overrideToolDesc(env A/B)——库不应受宿主进程环境变量摆布。
         // 必须用 arena:definitions[i].description 会混三类指针(comptime 静态 / catalog arena /
         // redescribe 新分配),逐个 free 会崩溃,arena 统一释放。
@@ -485,7 +484,10 @@ pub const Selection = struct {
         for (allowlist, 0..) |n, i| allowlist_dup[i] = n;
         prompt_ctx.enabled_tool_names = allowlist_dup;
 
-        try @import("../tools.zig").redescribeForContext(arena.allocator(), definitions_owned, &prompt_ctx);
+        for (entries_owned, 0..) |entry, i| {
+            if (entry.executor == .builtin)
+                try tools.redescribeForContext(arena.allocator(), definitions_owned[i..][0..1], &prompt_ctx);
+        }
 
         return .{
             .allocator = allocator,
@@ -1263,6 +1265,7 @@ test "Host tool named Read is not classified as the built-in file tool" {
     const dispatcher = selection.dispatcher();
     try std.testing.expect(dispatcher.isHostSync("Read"));
     try std.testing.expect(!dispatcher.isBuiltin("Read"));
+    try std.testing.expectEqualStrings("Host echo", selection.definitions[0].description);
 }
 
 test "Host sync registration rejects non-object tool schemas" {
