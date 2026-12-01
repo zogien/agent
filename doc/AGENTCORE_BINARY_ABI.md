@@ -321,9 +321,10 @@ license, role); the MIT license text ships beside it as
 `bin/ripgrep-LICENSE-MIT`. A target with no vendored ripgrep artifact fails
 bundle assembly instead of shipping tools that cannot execute;
 `aarch64-windows` deliberately maps to the x86_64 executable, which
-Windows-on-ARM runs through its built-in x64 emulation. Hosts deploy the file
-next to their own executable (that location is probed automatically) or point
-`RG_BIN` at it.
+Windows-on-ARM runs through its built-in x64 emulation. The shared library
+looks for rg at `RG_BIN`, beside the host executable, in `../bin/` relative
+to the physical shared library directory, beside the library itself (wheel
+and Node prebuild layouts), and finally on `PATH`, in that order.
 
 `agentcore:bundle` cross-compiles one bundle per explicit target and link-checks
 source-free Zig, C, and C++17 consumers against the installed artifacts. The
@@ -2729,7 +2730,14 @@ including Task, Cron, KG, MCP, worktree, and notification tools. Adding those
 requires a future explicit Host capability contract; they are not silently
 advertised with missing state.
 
-Runtime configuration rejects `Glob` and `Grep` in `builtin_tools`. They exist only as the Windows fallback of the CLI and of the Zig `AgentRuntime`'s default profiles, added when the Bash tool runs PowerShell or cmd and ripgrep resolves; an ABI Runtime always names its tools, so it never receives them. The CLI provides `CodeMap` and `FindSymbol` with its language-server integration. The minimal profile uses `Read`. Hosts that need workspace search can select `Bash` and enable shell access.
+This fork accepts `Glob` and `Grep` in Runtime `builtin_tools` on all
+platforms. A Session can select either tool from its Runtime even when shell
+access is disabled. Runtime creation reports a dependency error if it cannot
+locate ripgrep for a selected tool. The upstream ABI rejects both names.
+The Zig `AgentRuntime` default coding profiles automatically add them when
+Bash runs PowerShell or cmd and ripgrep resolves. The minimal profile uses
+`Read`. The ABI still rejects the CLI language-server tools `CodeMap` and
+`FindSymbol`.
 
 ### Resource limits
 

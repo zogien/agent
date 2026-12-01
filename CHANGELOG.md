@@ -12,6 +12,23 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- Fork ABI hosts on all platforms can select `Glob` and `Grep` for read-only
+  workspace search with the shell disabled. The shared library locates the
+  bundled ripgrep relative to its install directory.
+
+### Changed
+
+- The Node and Python SDKs again default to `Read`, `Glob`, and `Grep`.
+
+### Migration
+
+- To keep the 0.17 read-only tool list, pass `{ tools: ['Read'] }` to the
+  Node Runtime or `tools=["Read"]` to the Python Runtime. Explicit search
+  tools are a fork extension to revision 29. The upstream ABI still rejects
+  `Glob` and `Grep` in `builtin_tools`.
+
 ## 0.17.0-fork.2 — 2026-12-01
 
 ### Changed
