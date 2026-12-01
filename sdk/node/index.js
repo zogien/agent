@@ -11,7 +11,7 @@ const path = require('node:path');
 const ABI_REVISION = 29;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
-  'Read', 'Write', 'Edit', 'Bash', 'BashOutput', 'KillShell',
+  'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
   'WebSearch', 'WebFetch', 'AskUserQuestion', 'ReadArtifact',
 ];
 const DEFAULT_TOOLS = ['Read'];

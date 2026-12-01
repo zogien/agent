@@ -4,6 +4,7 @@ const cc = @import("cc");
 const golden = @import("golden.zig");
 const normalize = @import("normalize.zig");
 const abi = @import("abi.zig");
+const prefix = @import("prefix.zig");
 
 const testing = std.testing;
 const io = testing.io;
@@ -189,24 +190,49 @@ fn renderRequest(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
     const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MalformedRequest;
     var out: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitSequence(u8, raw[0..split], "\r\n");
-    var chunked = false;
     while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
-            try out.print(a, "{s}\n", .{line});
-            continue;
-        };
-        const name = line[0..colon];
-        if (std.ascii.eqlIgnoreCase(name, "host") or std.ascii.eqlIgnoreCase(name, "content-length")) continue;
-        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            chunked = std.mem.indexOf(u8, line, "chunked") != null;
-            continue;
+        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+            const name = line[0..colon];
+            if (std.ascii.eqlIgnoreCase(name, "host") or std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
         }
         try out.print(a, "{s}\n", .{line});
     }
     try out.append(a, '\n');
-    const body = raw[split + 4 ..];
-    try out.appendSlice(a, try normalize.splitJson(a, if (chunked) try dechunk(a, body) else body));
+    try out.appendSlice(a, try normalize.splitJson(a, try requestBody(a, raw)));
     return out.items;
+}
+
+fn requestBody(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MalformedRequest;
+    var lines = std.mem.splitSequence(u8, raw[0..split], "\r\n");
+    const body = raw[split + 4 ..];
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "transfer-encoding") and std.mem.indexOf(u8, line, "chunked") != null) return dechunk(a, body);
+    }
+    return body;
+}
+
+fn checkPromptReuse(checker: *Checker, a: std.mem.Allocator, expected_dir: []const u8, server: *harness.MockServer, continuations: ?[]const prefix.Continuation) !void {
+    var bodies: std.ArrayList([]const u8) = .empty;
+    for (0..server.requestCount()) |index| try bodies.append(a, try requestBody(a, server.requestAt(index).?.raw));
+    const links = continuations orelse try consecutive(a, bodies.items.len);
+    for (links) |link| {
+        if (link.from == 0 or link.from >= link.to or link.to > bodies.items.len) {
+            std.debug.print("{s}: continuation request-{d:0>3} -> request-{d:0>3} names a request the run did not send ({d} sent)\n", .{ expected_dir, link.from, link.to, bodies.items.len });
+            checker.failures += 1;
+            continue;
+        }
+        const found = try prefix.firstBreak(a, bodies.items[link.from - 1], bodies.items[link.to - 1], link.reuse) orelse continue;
+        std.debug.print("{s}: request-{d:0>3} does not keep request-{d:0>3}'s prompt as its prefix ({s}): {s}\n", .{ expected_dir, link.to, link.from, @tagName(link.reuse), try prefix.describe(a, found) });
+        checker.failures += 1;
+    }
+}
+
+fn consecutive(a: std.mem.Allocator, count: usize) ![]const prefix.Continuation {
+    var links: std.ArrayList(prefix.Continuation) = .empty;
+    for (1..@max(count, 1)) |from| try links.append(a, .{ .from = from, .to = from + 1 });
+    return links.items;
 }
 
 fn dechunk(a: std.mem.Allocator, body: []const u8) ![]const u8 {
@@ -486,5 +512,6 @@ test "AgentCore ABI: CoreEvents and requests of a Run, and restoring a checkpoin
         const name = try std.fmt.allocPrint(a, "request-{d:0>3}.txt", .{index + 1});
         try checker.expect(a, try std.fs.path.join(a, &.{ expected_dir, name }), try normalize.apply(a, text, rules));
     }
+    try checkPromptReuse(&checker, a, expected_dir, server, &.{.{ .from = 1, .to = 2 }});
     try checker.finish();
 }

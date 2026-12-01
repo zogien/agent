@@ -28,13 +28,24 @@ accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
 
+The CLI's `/tools` listing uses the session's teams, TinyKG and preview
+switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
+to apply these built-in offer gates, including platform registration.
+ToolSearch additionally applies the request, policy and provider capability
+filters; name resolution keeps teams and TinyKG names available.
+
 On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
 installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read (no approval inside the
 workspace), return `No matches found` for an empty search and report a ripgrep
-failure as an error. Everywhere else the tool list has neither. A Host cannot
-select them explicitly: `builtin_tools` naming `Glob` or `Grep` is rejected.
+failure as an error. The CLI and the default profiles offer neither anywhere
+else. A Host that names `Glob` or `Grep` in `builtin_tools` gets them on every
+platform; Runtime creation fails with `ToolDependencyUnavailable` when no
+ripgrep resolves. After `RG_BIN`, the resolver looks beside the loaded
+AgentCore library before `PATH`, so the ripgrep that the Python wheel, the
+Node prebuild and the AgentCore bundle (`bin/rg`) carry is used even when the
+user has another on `PATH`; `RG_BIN` selects a different one.
 
 ## Compatibility matrix
 
@@ -189,6 +200,14 @@ rules are in [PROGRAMMATIC_TOOL_CALLING.md](PROGRAMMATIC_TOOL_CALLING.md).
 
 ### Metask device OAuth and gateway
 
+The Zig `Client` and `OpenAIClient` embed a `token_refresh` component that
+owns refreshed tokens and retains previous tokens until client deinitialization.
+Use `token_refresh.setRenewal(hook)` instead of assigning `pre_send_renewal`;
+`token_refresh.disarm()` removes the 401 refresh callback and context while
+leaving the renewal hook installed. Remove that hook with `setRenewal(null)`.
+`setRefreshCallback`, `PreSendRenewal` and callback signatures are unchanged.
+This Zig field migration changes no HTTP protocol or AgentCore/SDK ABI.
+
 `metacodes login --provider metask` performs the Metask JSON device flow:
 
 * `POST $METASK_SITE_URL/api/oauth/device/code` (default site
@@ -212,8 +231,12 @@ token. Metask rotates refresh tokens; persistence happens before the new access
 token is used, and an `invalid_grant` is actionable as “log in again”. The
 gateway origin comes from `gateway_url` or `METASK_GATEWAY_URL` (an origin, not
 `/v1/messages`) and exposes both `/v1/messages` (Anthropic SSE) and
-`/v1/chat/completions` (OpenAI SSE). On a pre-stream `401` whose JSON error code
-is `token_expired`, the identical serialized request is replayed once. Invalid
+`/v1/chat/completions` (OpenAI SSE). Before each request of the session's own
+agent, an access token within two minutes of its expiry is refreshed first; a
+fresh one costs no request, and a failed refresh sends the current token.
+Subagents and teammates carry the token they started with. On a pre-stream `401`
+whose JSON error code is `token_expired`, the identical serialized request is
+replayed once. Invalid
 tokens, invalid API keys, balance errors, and model-not-found responses are not
 refresh-retried.
 

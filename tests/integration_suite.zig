@@ -96,6 +96,8 @@ test {
     _ = @import("component/read_state_test.zig");
     _ = @import("component/recovery_allowance_test.zig");
     _ = @import("component/redirect_credential_test.zig");
+    _ = @import("component/request_attempt_span_test.zig");
+    _ = @import("component/request_body_transport_test.zig");
     _ = @import("component/requirement_ledger_test.zig");
     _ = @import("component/rule_author_test.zig");
     _ = @import("component/rule_impact_governance_test.zig");
@@ -135,6 +137,9 @@ test {
     _ = @import("component/test_integrity_test.zig");
     _ = @import("component/time_context_test.zig");
     _ = @import("component/tinykgd_resolution_test.zig");
+    _ = @import("component/tls_body_resend_test.zig");
+    _ = @import("component/tls_front_test.zig");
+    _ = @import("component/token_renewal_test.zig");
     _ = @import("component/tool_args_admission_test.zig");
     _ = @import("component/tool_concurrency_test.zig");
     _ = @import("component/tool_loop_breaker_test.zig");

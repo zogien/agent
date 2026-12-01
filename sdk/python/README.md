@@ -264,7 +264,9 @@ member Session returns `None`.
 
 ## Where the native library comes from
 
-Platform wheels carry `libmetask_agentcore` and ripgrep inside the package.
+Platform wheels carry `libmetask_agentcore` and ripgrep inside the package;
+the `Grep` and `Glob` tools use that ripgrep, even when another is on `PATH`,
+unless `RG_BIN` names a different one.
 Otherwise the package looks, in order, at `Runtime(library=...)`,
 `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`, and the SDK from an
 existing upstream CLI install under `~/.local/opt/metacodes` or

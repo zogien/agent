@@ -310,6 +310,8 @@ Supply byte sizes in bytes. The first five fields accept unsigned bigints or
 safe integers. `chunkBytes` takes an unsigned 32-bit number. AgentCore
 allows up to 1 GiB for `hardBytes` and 1 MiB for `chunkBytes`.
 
+Glob and Grep use the packaged ripgrep before searching `PATH`. Set `RG_BIN` to choose a different executable.
+
 The installed package locates the addon and shared library in the platform
 package. Keep that package's native files unpacked when bundling an Electron
 application; its library, helpers and manifest must remain accessible as files.
