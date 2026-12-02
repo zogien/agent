@@ -12,10 +12,10 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 const fixture = @import("../agent_session_fixture.zig");
 
-const AllowAlways = fixture.AllowAlways(core, core.protocol.ui_request);
+const AllowAlways = fixture.AllowAlways(core, core.ui_request);
 const subdir = fixture.subdir;
 const existsUnder = fixture.existsUnder;
 
@@ -37,7 +37,7 @@ fn writeToolSse(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 const Sink = struct {
-    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.protocol.ui_event.CoreEvent) bool {
+    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.ui_event.CoreEvent) bool {
         return true;
     }
 };

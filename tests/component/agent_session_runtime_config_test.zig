@@ -15,7 +15,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 
 const FINAL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_final\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -42,9 +42,9 @@ const DenyAll = struct {
         raw: *anyopaque,
         _: core.session_id.SessionId,
         _: std.mem.Allocator,
-        req: *const core.protocol.ui_request.UiRequest,
-        out: *core.protocol.ui_request.UiResponse,
-    ) anyerror!core.protocol.ui_request.RequestOutcome {
+        req: *const core.ui_request.UiRequest,
+        out: *core.ui_request.UiResponse,
+    ) anyerror!core.ui_request.RequestOutcome {
         const self: *DenyAll = @ptrCast(@alignCast(raw));
         switch (req.*) {
             .permission => {
@@ -62,7 +62,7 @@ const DenyAll = struct {
 };
 
 const Sink = struct {
-    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.protocol.ui_event.CoreEvent) bool {
+    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.ui_event.CoreEvent) bool {
         return true;
     }
 };

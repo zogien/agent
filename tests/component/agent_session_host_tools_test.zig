@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 
 const FINAL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -360,7 +360,7 @@ const ServiceGraphProbe = struct {
 };
 
 const Sink = struct {
-    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.protocol.ui_event.CoreEvent) bool {
+    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.ui_event.CoreEvent) bool {
         return true;
     }
 };

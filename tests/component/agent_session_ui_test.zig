@@ -5,7 +5,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 
 const FINAL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -41,9 +41,9 @@ const UiProbe = struct {
         raw: *anyopaque,
         session_id: core.session_id.SessionId,
         allocator: std.mem.Allocator,
-        req: *const core.protocol.ui_request.UiRequest,
-        out: *core.protocol.ui_request.UiResponse,
-    ) anyerror!core.protocol.ui_request.RequestOutcome {
+        req: *const core.ui_request.UiRequest,
+        out: *core.ui_request.UiResponse,
+    ) anyerror!core.ui_request.RequestOutcome {
         const self: *UiProbe = @ptrCast(@alignCast(raw));
         self.session_id = session_id;
         switch (req.*) {
@@ -72,7 +72,7 @@ const UiProbe = struct {
 };
 
 const Sink = struct {
-    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.protocol.ui_event.CoreEvent) bool {
+    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.ui_event.CoreEvent) bool {
         return true;
     }
 };

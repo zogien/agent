@@ -11,7 +11,7 @@
 //! rather than in a degraded session.
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 const platform = @import("platform");
 const pfs = platform.fs;
 const tinykg_binary = @import("tinykg_binary.zig");
@@ -470,7 +470,7 @@ test "Kgd: a planted symlink cannot capture a markdown import" {
         owned.deinit(a);
     } else |_| {}
 
-    const after = @import("cc").swarm_team.readFileAlloc(a, std.mem.span(victim.ptr)).?;
+    const after = @import("test_core").swarm_team.readFileAlloc(a, std.mem.span(victim.ptr)).?;
     defer a.free(after);
     try std.testing.expectEqualStrings("untouched", after);
 }

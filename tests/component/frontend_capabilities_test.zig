@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 
 const EventJournal = core.event_journal.EventJournal;

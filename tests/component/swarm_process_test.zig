@@ -5,7 +5,7 @@
 //! 在带 live MockServer 线程的组件测试里 fork() 多线程进程不安全,须用干净的进程 harness。
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 const pfs = @import("platform").fs; // 可移植文件 IO(std.c.open 的 O 在 Windows 是 void)
 
 const tp = cc.swarm_teammate_process;

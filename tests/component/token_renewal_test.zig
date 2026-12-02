@@ -1,6 +1,6 @@
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const ACCESS_1 = "fake-renewal-access-0001";
 const ACCESS_2 = "fake-renewal-access-0002";

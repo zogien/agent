@@ -9,8 +9,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const core = @import("metacodes-core");
-const cc = @import("cc");
+const core = @import("test_core");
 
 const MINIMAL_END_TURN_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -20,7 +19,7 @@ const MINIMAL_END_TURN_SSE =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
-fn drainStream(resp: *core.client.StreamResponse) !void {
+fn drainStream(resp: *core.client_mod.StreamResponse) !void {
     while (true) {
         const maybe = try resp.next();
         const ev = maybe orelse break;
@@ -88,11 +87,11 @@ test "L2 Stage6: HTTP 401 → error.Unauthorized 且 body 进日志" {
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = core.client.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
     defer client.deinit();
 
     // 3) 发请求 → 期望 error.Unauthorized
-    const empty_messages: []const core.types.ApiMessage = &.{};
+    const empty_messages: []const core.types_mod.ApiMessage = &.{};
     const result = client.sendMessageStream(empty_messages, null, null);
     try std.testing.expectError(error.Unauthorized, result);
 
@@ -119,7 +118,7 @@ test "L2 Provider unnamed HTTP 529 is ServiceUnavailable without killing the pro
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = core.client.Client.initWithBaseUrl(
+    var client = core.client_mod.Client.initWithBaseUrl(
         a,
         io,
         "test-key",
@@ -128,7 +127,7 @@ test "L2 Provider unnamed HTTP 529 is ServiceUnavailable without killing the pro
     );
     defer client.deinit();
 
-    const empty_messages: []const core.types.ApiMessage = &.{};
+    const empty_messages: []const core.types_mod.ApiMessage = &.{};
     try std.testing.expectError(
         error.ServiceUnavailable,
         client.sendMessageStream(empty_messages, null, null),
@@ -156,10 +155,10 @@ test "L2 Stage6: SSE error 帧 → error.ApiError(非 RequestFailed)" {
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = core.client.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
     defer client.deinit();
 
-    const empty_messages: []const core.types.ApiMessage = &.{};
+    const empty_messages: []const core.types_mod.ApiMessage = &.{};
     var resp = client.sendMessageStream(empty_messages, null, null) catch |e| {
         std.debug.print("sendMessageStream failed: {s}\n", .{@errorName(e)});
         return error.SkipZigTest;
@@ -187,10 +186,10 @@ test "L2 SSE overloaded_error frame is ServiceUnavailable, the same error as HTT
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
     defer client.deinit();
 
-    const empty_messages: []const cc.types_mod.ApiMessage = &.{};
+    const empty_messages: []const core.types_mod.ApiMessage = &.{};
     var resp = try client.sendMessageStream(empty_messages, null, null);
     defer resp.deinit();
     try std.testing.expectError(error.ServiceUnavailable, drainStream(&resp));
@@ -211,10 +210,10 @@ test "L2 AutoCompact: HTTP context-window-exceeded body → error.ContextWindowE
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = core.client.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
     defer client.deinit();
 
-    const empty_messages: []const core.types.ApiMessage = &.{};
+    const empty_messages: []const core.types_mod.ApiMessage = &.{};
     try std.testing.expectError(error.ContextWindowExceeded, client.sendMessageStream(empty_messages, null, null));
 }
 
@@ -233,10 +232,10 @@ test "L2 AutoCompact: SSE context-window-exceeded error 帧 → error.ContextWin
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = core.client.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
     defer client.deinit();
 
-    const empty_messages: []const core.types.ApiMessage = &.{};
+    const empty_messages: []const core.types_mod.ApiMessage = &.{};
     var resp = client.sendMessageStream(empty_messages, null, null) catch |e| {
         std.debug.print("sendMessageStream failed: {s}\n", .{@errorName(e)});
         return error.SkipZigTest;
@@ -261,10 +260,10 @@ test "L2 AutoCompact: request_too_large without context wording stays HttpError"
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = core.client.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-3-5-haiku-20241022", url);
     defer client.deinit();
 
-    const empty_messages: []const core.types.ApiMessage = &.{};
+    const empty_messages: []const core.types_mod.ApiMessage = &.{};
     try std.testing.expectError(error.HttpError, client.sendMessageStream(empty_messages, null, null));
 }
 
@@ -303,8 +302,8 @@ const Delivery = union(enum) {
     paused_after: usize,
 };
 
-const HI = [_]cc.types_mod.ApiMessage{
-    .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+const HI = [_]core.types_mod.ApiMessage{
+    .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
 };
 
 /// A stream that opened means the non-2xx answer was taken for a success.
@@ -323,22 +322,22 @@ fn sendRefused(wire: Wire, io: std.Io, url: []const u8) !void {
     const origin = url[0 .. url.len - "/v1/messages".len];
     switch (wire) {
         .messages => {
-            var client = cc.client_mod.Client.initWithBaseUrl(a, io, ERROR_BODY_KEY, "claude-sonnet-4-20250514", url);
+            var client = core.client_mod.Client.initWithBaseUrl(a, io, ERROR_BODY_KEY, "claude-sonnet-4-20250514", url);
             defer client.deinit();
             try expectHttpError(client.provider().sendStream(&HI, null, null, null, null, null, ""));
         },
         .openai => {
-            var client = cc.api_openai.OpenAIClient.init(a, io, ERROR_BODY_KEY, "gpt-4o", url);
+            var client = core.api_openai.OpenAIClient.init(a, io, ERROR_BODY_KEY, "gpt-4o", url);
             defer client.deinit();
             try expectHttpError(client.provider().sendStream(&HI, null, null, null, null, null, ""));
         },
         .gemini => {
-            var client = cc.api_gemini.GeminiClient.init(a, io, ERROR_BODY_KEY, "gemini-2.5-flash", origin);
+            var client = core.api_gemini.GeminiClient.init(a, io, ERROR_BODY_KEY, "gemini-2.5-flash", origin);
             defer client.deinit();
             try expectHttpError(client.provider().sendStream(&HI, null, null, null, null, null, ""));
         },
         .bedrock => {
-            var owned = try cc.api_provider_factory.makeProviderWithOptions(a, .bedrock, .{ .fixed = ERROR_BODY_KEY }, "us.anthropic.claude-sonnet-4-6", origin, .chat_completions, .builtin(), .{});
+            var owned = try core.api_provider_factory.makeProviderWithOptions(a, .bedrock, .{ .fixed = ERROR_BODY_KEY }, "us.anthropic.claude-sonnet-4-6", origin, .chat_completions, .builtin(), .{});
             defer owned.deinit();
             try expectHttpError(owned.provider().sendStream(&HI, null, null, null, null, null, ""));
         },
@@ -350,9 +349,9 @@ fn sendRefused(wire: Wire, io: std.Io, url: []const u8) !void {
 const Recorded = struct {
     log_buf: [16 * 1024]u8 = undefined,
     log_len: usize = 0,
-    summary_buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined,
+    summary_buf: [core.api_last_error.SUMMARY_BUF_LEN]u8 = undefined,
     summary_len: usize = 0,
-    detail: cc.api_model_error.Detail = .{},
+    detail: core.api_model_error.Detail = .{},
 
     fn logged(self: *const Recorded) []const u8 {
         return self.log_buf[0..self.log_len];
@@ -382,13 +381,13 @@ const Recorded = struct {
         // Private to this process and capture: the shards share a temp directory (#472).
         var log_file = try harness.LogFile.create("http-error-test");
         defer log_file.deinit();
-        const previous_log_state = cc.util_log.setLogFileFdForTest(log_file.fd);
-        defer cc.util_log.restoreForTest(previous_log_state);
-        cc.util_log.setStderrEnabled(false);
-        cc.util_log.setLevel(.warn);
+        const previous_log_state = core.util_log.setLogFileFdForTest(log_file.fd);
+        defer core.util_log.restoreForTest(previous_log_state);
+        core.util_log.setStderrEnabled(false);
+        core.util_log.setLevel(.warn);
 
-        var capture: cc.api_model_error.Capture = .{};
-        const scope = cc.api_model_error.Scope.enter(&capture);
+        var capture: core.api_model_error.Capture = .{};
+        const scope = core.api_model_error.Scope.enter(&capture);
         defer scope.exit();
 
         const server = switch (delivery) {
@@ -399,11 +398,11 @@ const Recorded = struct {
         defer server.stop();
         const url = try server.urlOwned(arena_state.allocator());
 
-        _ = cc.api_last_error.take(&self.summary_buf);
+        _ = core.api_last_error.take(&self.summary_buf);
         try sendRefused(wire, io_runtime.io(), url);
 
         self.log_len = (try log_file.readAll(&self.log_buf)).len;
-        const summary_text: []const u8 = cc.api_last_error.take(&self.summary_buf) orelse "";
+        const summary_text: []const u8 = core.api_last_error.take(&self.summary_buf) orelse "";
         self.summary_len = summary_text.len;
         capture.finish(&self.detail);
     }

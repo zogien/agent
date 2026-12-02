@@ -15,10 +15,9 @@ comptime {
 }
 
 // highlight-zig 轻量高亮库(Y2:已取代 tree-sitter 做 diff 高亮)。纯 Zig + 嵌入 rules_blob.zlib,
-// 零 C 依赖,200+ 语言。作为 git submodule 位于 lib/highlight-zig(独立 repo
-// github.com/shuzuan-org/highlight-zig),纯 Zig 模块方式消费其源(每个 root 各按自身
-// optimize 编译;未用的 import 零成本)。tree-sitter 已于 2026-07-13 整体移除。
-var g_hl_mod: ?*std.Build.Module = null;
+// 零 C 依赖,200+ 语言。位于 lib/highlight-zig(独立 repo github.com/shuzuan-org/highlight-zig),
+// 是 packages/base 包声明的依赖;主构建经 base 包取 metacodes-base、platform 和同一个 hl 模块
+// (doc/BASE_PACKAGE.md)。tree-sitter 已于 2026-07-13 整体移除。
 var g_code_mod: ?*std.Build.Module = null;
 var g_formal_kernel_sha256: ?[]const u8 = null;
 var g_project_kernel_sha256: ?[]const u8 = null;
@@ -29,10 +28,17 @@ fn addHl(b: *std.Build, mod: *std.Build.Module) void {
 }
 
 fn hlModule(b: *std.Build) *std.Build.Module {
-    if (g_hl_mod == null) {
-        g_hl_mod = b.createModule(.{ .root_source_file = b.path("lib/highlight-zig/src/lib.zig") });
-    }
-    return g_hl_mod.?;
+    return baseModule(b).import_table.get("hl").?;
+}
+
+var g_base_package: ?*std.Build.Dependency = null;
+fn basePackage(b: *std.Build) *std.Build.Dependency {
+    if (g_base_package == null) g_base_package = b.dependency("metacodes_base", .{});
+    return g_base_package.?;
+}
+
+fn baseModule(b: *std.Build) *std.Build.Module {
+    return basePackage(b).module("metacodes-base");
 }
 
 fn codeModule(b: *std.Build) *std.Build.Module {
@@ -89,12 +95,8 @@ fn addHlWithProjectHarnessActuation(
 
 // platform —— 可移植系统抽象层(sync/process/fs/signal/rng/paths)。作为命名模块暴露,
 // 让 test:lsp 隔离模块(根在 packages/coding/src/lsp/,无法相对 import 上层 ../platform/)也能用。
-var g_platform_mod: ?*std.Build.Module = null;
 pub fn addPlatform(b: *std.Build, mod: *std.Build.Module) void {
-    if (g_platform_mod == null) {
-        g_platform_mod = b.createModule(.{ .root_source_file = b.path("packages/base/src/platform/platform.zig") });
-    }
-    mod.addImport("platform", g_platform_mod.?);
+    mod.addImport("platform", basePackage(b).module("platform"));
 }
 
 const lower_packages = [_][]const u8{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork" };
@@ -129,6 +131,10 @@ pub fn packageModules(b: *std.Build, evaluation_shadow: bool) PackageModules {
     if (slot.*) |modules| return modules;
     var modules: PackageModules = undefined;
     for (&modules, 0..) |*module, index| {
+        if (index == packageIndex("base")) {
+            module.* = baseModule(b);
+            continue;
+        }
         module.* = b.createModule(.{ .root_source_file = packageRoot(b, index) });
         wirePackageFile(b, module.*, index, modules[0..index], evaluation_shadow);
     }
@@ -224,6 +230,18 @@ pub fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build
 /// A nested `zig build` is part of the caller's build graph, so it must honor
 /// the caller-selected local and global caches instead of creating an implicit
 /// second cache under the consumer fixture.
+fn addBasePackageConsumer(b: *std.Build) *std.Build.Step {
+    const tree = b.addWriteFiles();
+    _ = tree.addCopyDirectory(b.path("packages/base"), "packages/base", .{});
+    _ = tree.addCopyDirectory(b.path("lib/highlight-zig"), "lib/highlight-zig", .{});
+    _ = tree.addCopyDirectory(b.path("tests/base_package_consumer"), "consumer", .{});
+    const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "run" });
+    addNestedBuildCacheArgs(b, run);
+    run.addArg("--build-file");
+    run.addFileArg(tree.getDirectory().path(b, "consumer/build.zig"));
+    return &run.step;
+}
+
 pub fn addNestedBuildCacheArgs(b: *std.Build, run: *std.Build.Step.Run) void {
     run.addArgs(&.{
         "--cache-dir",
@@ -870,7 +888,7 @@ fn createIntegrationModule(
     options.addOptionPath("mock_mcp_auth_script", b.path("tests/_harness/mock_mcp_auth_server.py"));
     mod.addOptions("integration_options", options);
     mod.addImport("harness", harness);
-    mod.addImport("cc", support);
+    mod.addImport("test_core", support);
     mod.addImport("metacodes-core", implementation);
     addPlatform(b, mod);
     return mod;
@@ -1189,14 +1207,13 @@ pub fn build(b: *std.Build) void {
 
     const ripgrep_bundle = ripgrepBundleInfo(b, target.result);
     const release_docs_step = release.add(b);
-    const test_support_mod = b.createModule(.{
-        .root_source_file = b.path("tests/_harness/core_support.zig"),
+    const test_core_mod = b.createModule(.{
+        .root_source_file = b.path("tests/helpers/test_core.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    addPlatform(b, addInternal(b, test_support_mod, false));
-    addPlatform(b, test_support_mod);
+    addPlatform(b, addInternal(b, test_core_mod, false));
     const test_harness_mod = b.createModule(.{
         .root_source_file = b.path("tests/_harness/mock_sse_server.zig"),
         .target = target,
@@ -1321,7 +1338,7 @@ pub fn build(b: *std.Build) void {
         .agentcore_strip = agentcore_strip,
         .core_mod = core_mod,
         .test_harness_mod = test_harness_mod,
-        .test_support_mod = test_support_mod,
+        .test_core_mod = test_core_mod,
         .tinykg_stage_step = tinykg_stage_step,
         .sandbox_helper_exe = sandbox_helper_exe,
         .http_status_gate_step = http_status_gate_step,
@@ -1557,7 +1574,7 @@ pub fn build(b: *std.Build) void {
     const facade_test_step = b.step("test:facade", "Run the facade package's tests: src/lib.zig and src/internal.zig (part of `test:units`)");
     units_test_step.dependOn(facade_test_step);
     const package_test_steps = [lower_packages.len]*std.Build.Step{
-        b.step("test:base", "Run the base package's inline tests and the platform and release-contract roots (part of `test:units`)"),
+        b.step("test:base", "Run the base package's inline tests, the platform and release-contract roots and the out-of-repo package consumer (part of `test:units`)"),
         b.step("test:lsp", "Run the lsp package's inline tests (part of `test:units`)"),
         b.step("test:ai", "Run the ai package's inline tests and the provider root (part of `test:units`)"),
         b.step("test:kernel", "Run the kernel package's tests, fake provider and fake tools only (part of `test:units`)"),
@@ -1575,6 +1592,7 @@ pub fn build(b: *std.Build) void {
     units_test_step.dependOn(provider_test_step);
     units_test_step.dependOn(mcp_test_step);
     units_test_step.dependOn(platform_test_step);
+    package_test_steps[packageIndex("base")].dependOn(addBasePackageConsumer(b));
     const tinykg_contract_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -1716,7 +1734,7 @@ pub fn build(b: *std.Build) void {
         .strip = true,
     });
     contract_mod.addImport("harness", test_harness_mod);
-    contract_mod.addImport("cc", test_support_mod);
+    contract_mod.addImport("test_core", test_core_mod);
     contract_mod.addImport("agentcore_h", agentcore_h.createModule());
     contract_mod.addImport("agentcore_binary", b.createModule(.{ .root_source_file = b.path("scripts/agentcore_binary.zig") }));
     contract_mod.addImport("agentcore-sdk", agentcore_sdk_mod);
@@ -1785,7 +1803,7 @@ pub fn build(b: *std.Build) void {
     // This is the runtime actuator for the daemon transport control plane.
     const internal_test = addRecordedTest(b, .{
         .name = "internal-test",
-        .root_module = test_support_mod.import_table.get("metacodes-internal").?,
+        .root_module = test_core_mod.import_table.get("metacodes-internal").?,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     facade_test_step.dependOn(&core_suites[lower_packages.len].compile.step);
@@ -1810,7 +1828,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     kg_transport_probe_mod.addImport("metacodes-core", core_mod);
-    kg_transport_probe_mod.addImport("cc", test_support_mod);
+    kg_transport_probe_mod.addImport("test_core", test_core_mod);
     addPlatform(b, kg_transport_probe_mod);
     const kg_transport_probe = b.addExecutable(.{
         .name = "kg-daemon-transport-probe",
@@ -1854,7 +1872,7 @@ pub fn build(b: *std.Build) void {
         const run_t = addTestRunArtifact(b, t);
         spike_step.dependOn(&run_t.step);
     }
-    const integration_suite_mod = createIntegrationModule(b, target, optimize, test_harness_mod, test_support_mod, core_mod, mock_mcp_exe.getEmittedBin());
+    const integration_suite_mod = createIntegrationModule(b, target, optimize, test_harness_mod, test_core_mod, core_mod, mock_mcp_exe.getEmittedBin());
     const integration_suite_test = b.addTest(.{
         .name = "integration-suite",
         .root_module = integration_suite_mod,
@@ -1932,7 +1950,7 @@ pub fn build(b: *std.Build) void {
     });
     dispatcher_metadata_mod.addImport("harness", test_harness_mod);
     dispatcher_metadata_mod.addImport("metacodes-core", core_mod);
-    dispatcher_metadata_mod.addImport("cc", test_support_mod);
+    dispatcher_metadata_mod.addImport("test_core", test_core_mod);
     dispatcher_metadata_mod.addImport("agentcore-abi", agentcore_abi_test_mod);
     addPlatform(b, dispatcher_metadata_mod);
     const dispatcher_metadata_test = addRecordedTest(b, .{
@@ -1966,7 +1984,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("metacodes-core", core_mod);
-        m.addImport("cc", test_support_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "skill-runtime",
@@ -2061,7 +2079,7 @@ pub fn build(b: *std.Build) void {
         });
         module.addImport("harness", test_harness_mod);
         module.addImport("metacodes-core", core_mod);
-        module.addImport("cc", test_support_mod);
+        module.addImport("test_core", test_core_mod);
         addPlatform(b, module);
         const focused_test = b.addTest(.{
             .name = "core-l2",
@@ -2082,7 +2100,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("metacodes-core", core_mod);
-        m.addImport("cc", test_support_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "agentdef-fields",
@@ -2109,7 +2127,7 @@ pub fn build(b: *std.Build) void {
             });
             m.addImport("harness", test_harness_mod); // 共享模块(见 integ 循环前注释:perf)
             m.addImport("metacodes-core", core_mod);
-            m.addImport("cc", test_support_mod);
+            m.addImport("test_core", test_core_mod);
             addPlatform(b, m); // 测试文件用 platform 的可移植 env/net 封装
             const t = addRecordedTest(b, .{
                 .name = "mem-l2",
@@ -2132,7 +2150,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("metacodes-core", core_mod);
-        m.addImport("cc", test_support_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "kg-governance-l2",
@@ -2158,7 +2176,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("metacodes-core", core_mod);
-        m.addImport("cc", test_support_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "kg-ontology-feedback-l2",
@@ -2184,7 +2202,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("metacodes-core", core_mod);
-        m.addImport("cc", test_support_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "kg-experience-feedback-l2",
@@ -2290,8 +2308,17 @@ fn addModuleWiring(
 
 fn sourcePath(b: *std.Build, module: *std.Build.Module) ?[]const u8 {
     const file = module.root_source_file orelse return null;
-    return switch (file) {
-        .src_path => |source| if (source.owner == b) std.mem.replaceOwned(u8, b.allocator, source.sub_path, "\\", "/") catch @panic("OOM") else null,
-        else => null,
+    const repo_path = switch (file) {
+        .src_path => |source| if (source.owner == b) source.sub_path else dependencyRepoPath(b, source.owner, source.sub_path) orelse return null,
+        .dependency => |source| dependencyRepoPath(b, source.dependency.builder, source.sub_path) orelse return null,
+        else => return null,
     };
+    return std.mem.replaceOwned(u8, b.allocator, repo_path, "\\", "/") catch @panic("OOM");
+}
+
+fn dependencyRepoPath(b: *std.Build, owner: *std.Build, sub_path: []const u8) ?[]const u8 {
+    const absolute = owner.build_root.join(b.allocator, &.{sub_path}) catch @panic("OOM");
+    const repo_path = std.fs.path.relative(b.allocator, ".", &b.graph.environ_map, b.build_root.path orelse ".", absolute) catch @panic("OOM");
+    if (std.fs.path.isAbsolute(repo_path) or std.mem.startsWith(u8, repo_path, "..")) return null;
+    return repo_path;
 }

@@ -13,10 +13,9 @@
 //! event_journal + protocol.wire + transcript + Write tool / Host tools.
 
 const std = @import("std");
-const cc = @import("cc");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 
 const SessionHost = core.session_host.SessionHost;
 const HostedSession = core.session_host.HostedSession;
@@ -424,7 +423,7 @@ test "L2 SessionHost permissions and working directories follow each Session" {
     try std.testing.expect(try exists(ws_b, "b2.txt"));
     var snapshot_b = try session_b.snapshot(a);
     defer snapshot_b.deinit(a);
-    try std.testing.expectEqual(core.types.PermissionMode.accept_edits, snapshot_b.permission_mode);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, snapshot_b.permission_mode);
 }
 
 test "L2 SessionHost interrupt releases a pending prompt and stops the Run" {
@@ -1169,7 +1168,7 @@ test "L2 #445 SessionHost InheritLead: the member runs with its lead's current m
     var snap = try member.snapshot(a);
     defer snap.deinit(a);
     try std.testing.expectEqualStrings("lead-live-model", snap.model);
-    try std.testing.expectEqual(core.types.PermissionMode.bypass_permissions, snap.permission_mode);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.bypass_permissions, snap.permission_mode);
 
     // The member's reply reached the lead under the inherited configuration.
     try std.testing.expect(std.mem.indexOf(u8, lead_srv.requestAt(3).?.body(), "done: 42") != null);
@@ -1242,7 +1241,7 @@ test "L2 #445 SessionHost InheritLead: a rule or directory the lead gains after 
     try waitFor(&member.journal, "\"type\":\"run_done\"", 1);
     var snap = try member.snapshot(a);
     defer snap.deinit(a);
-    try std.testing.expectEqual(core.types.PermissionMode.accept_edits, snap.permission_mode);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, snap.permission_mode);
 
     // The lead gains a directory after the member opened: the member's next
     // Write there is inside its working directories, so accept_edits takes it.
@@ -1545,7 +1544,7 @@ test "L2 #445 SessionHost: a submission's own model and permission mode apply be
     var snapshot = try hosted.snapshot(a);
     defer snapshot.deinit(a);
     try std.testing.expectEqualStrings("message-model", snapshot.model);
-    try std.testing.expectEqual(core.types.PermissionMode.accept_edits, snapshot.permission_mode);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, snapshot.permission_mode);
     try std.testing.expectEqual(core.session_host.Phase.idle, snapshot.phase);
 }
 
@@ -1602,7 +1601,7 @@ test "L2 #445 SessionHost: a submission whose mode or model is refused is messag
     var rejected = try hosted.snapshot(a);
     defer rejected.deinit(a);
     try std.testing.expectEqualStrings("test-model", rejected.model);
-    try std.testing.expectEqual(core.types.PermissionMode.default, rejected.permission_mode);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.default, rejected.permission_mode);
     try std.testing.expectEqual(core.session_host.Phase.idle, rejected.phase);
     try std.testing.expectEqual(@as(usize, 0), rejected.messages);
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
@@ -1845,7 +1844,7 @@ test "L2 #445 SessionHost config sink: each accepted configuration command journ
     try std.testing.expectEqual(@as(usize, 2), try countLines(&hosted.journal, "\"type\":\"config_changed\",\"data\":{\"dirs\":"));
     try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "extra\"}}"));
     try std.testing.expectEqual(@as(usize, 1), hosted.session.workspace.additional_dirs.len);
-    const in_force = try core.protocol.wire.writeEvent(a, .{ .config_changed = .{ .dirs = hosted.session.workspace.additional_dirs[0] } });
+    const in_force = try core.wire.writeEvent(a, .{ .config_changed = .{ .dirs = hosted.session.workspace.additional_dirs[0] } });
     defer a.free(in_force);
     try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, in_force));
 
@@ -1858,7 +1857,7 @@ test "L2 #445 SessionHost config sink: each accepted configuration command journ
     var snapshot = try hosted.snapshot(a);
     defer snapshot.deinit(a);
     try std.testing.expectEqualStrings("cmd-model", snapshot.model);
-    try std.testing.expectEqual(core.types.PermissionMode.accept_edits, snapshot.permission_mode);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, snapshot.permission_mode);
     try std.testing.expect(snapshot.reasoning_effort == null);
 }
 
@@ -1876,7 +1875,7 @@ test "L2 #445 SessionHost config sink: config_changed{dirs} carries the resolved
     const given = try std.fmt.allocPrint(a, "{s}/../extra2", .{extra});
     defer a.free(given);
 
-    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
     defer runtime.destroy() catch unreachable;
     var host = SessionHost.init(a, runtime, .{ .transcripts = false });
     defer host.deinit();
@@ -1897,9 +1896,9 @@ test "L2 #445 SessionHost config sink: config_changed{dirs} carries the resolved
     const resolved = hosted.session.workspace.additional_dirs[0];
     try std.testing.expect(!std.mem.eql(u8, given, resolved));
     try std.testing.expect(std.mem.endsWith(u8, resolved, "extra2"));
-    const resolved_line = try cc.wire.writeEvent(a, .{ .config_changed = .{ .dirs = resolved } });
+    const resolved_line = try core.wire.writeEvent(a, .{ .config_changed = .{ .dirs = resolved } });
     defer a.free(resolved_line);
-    const given_line = try cc.wire.writeEvent(a, .{ .config_changed = .{ .dirs = given } });
+    const given_line = try core.wire.writeEvent(a, .{ .config_changed = .{ .dirs = given } });
     defer a.free(given_line);
     try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, resolved_line));
     try std.testing.expectEqual(@as(usize, 0), try countLines(&hosted.journal, given_line));

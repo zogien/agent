@@ -104,6 +104,8 @@ TLS 连接转到后端端口,请求照样由 `MockServer` 记录。后端关连�
 前端对客户端也发 RST。`TlsFront.pinnedToken` 给出 `mcpeer-<hex>.<cert>`,走
 `http_connection.managerClient` 的证书钉扎路径。
 
+内核组件、集成、契约测试及其辅助程序通过 `@import("test_core")` 访问实现。根模块 `tests/helpers/test_core.zig` 从 `metacodes-internal` 导出测试需要的声明。
+
 在 Linux 和 macOS 上设置 `METACODES_TEST_REQUIRE_TLS=1` 可要求环境提供 Python 和 OpenSSL。Windows 跳过 TLS 前端用例。
 
 ## 已知执行覆盖缺口(登记非沉默)

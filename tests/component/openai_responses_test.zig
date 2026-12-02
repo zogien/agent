@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 const failure_fixture = @import("../openai_responses_failure.zig");
 
 const agent_loop = core.agent_loop;
@@ -238,7 +238,7 @@ test "Responses(a): agent_loop e2e 文本流 → end_turn;请求是 input/instru
     defer conv.deinit();
     try conv.appendText(.user, "hi");
     const perm = core.permission.createContext(.bypass_permissions, a);
-    const empty_defs: []const core.json.ToolDefinition = &.{};
+    const empty_defs: []const core.json_mod.ToolDefinition = &.{};
     var render = writer_backend.WriterBackend.initNull();
     const be = render.backend();
 
@@ -350,8 +350,8 @@ test "Responses(c): usage 归一(input 减 cached)+ 补发 .done + stopReason=en
     defer client.deinit();
 
     const p = client.provider();
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = p.sendStream(&msgs, null, null, null, null, null, "") catch |e| {
         std.debug.print("responses sendStream failed: {s}\n", .{@errorName(e)});
@@ -400,7 +400,7 @@ const UsageCapture = struct {
     text: std.ArrayList(u8) = .empty,
     usages: std.ArrayList(core.api_stream.UsageDelta) = .empty,
 
-    fn emit(ctx: *anyopaque, _: core.session_id.SessionId, ev: core.protocol.ui_backend.CoreEvent) void {
+    fn emit(ctx: *anyopaque, _: core.session_id.SessionId, ev: core.ui_backend.CoreEvent) void {
         const self: *UsageCapture = @ptrCast(@alignCast(ctx));
         switch (ev) {
             .text_chunk => |t| self.text.appendSlice(self.allocator, t) catch @panic("capture OOM"),
@@ -408,7 +408,7 @@ const UsageCapture = struct {
             else => {},
         }
     }
-    fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.protocol.ui_event.UiEvent {
+    fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.ui_event.UiEvent {
         return null;
     }
 };
@@ -439,11 +439,11 @@ test "issue #258 Responses L2: response.usage null → Host 无 usage 事件;有
         defer conv.deinit();
         try conv.appendText(.user, "hi");
         const perm = core.permission.createContext(.bypass_permissions, a);
-        const empty_defs: []const core.json.ToolDefinition = &.{};
+        const empty_defs: []const core.json_mod.ToolDefinition = &.{};
         var cap = UsageCapture{ .allocator = a };
         defer cap.text.deinit(a);
         defer cap.usages.deinit(a);
-        const be = core.protocol.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = UsageCapture.emit, .poll = UsageCapture.poll };
+        const be = core.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = UsageCapture.emit, .poll = UsageCapture.poll };
 
         const result = try agent_loop.run(&conv, client.provider(), empty_defs, &perm, .{ .max_turns = 2 }, &be, a);
         try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
@@ -472,8 +472,8 @@ test "Responses(d): response.incomplete reason=max_output_tokens → stopReason=
     defer client.deinit();
 
     const p = client.provider();
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = p.sendStream(&msgs, null, null, null, null, null, "") catch |e| {
         std.debug.print("responses incomplete sendStream failed: {s}\n", .{@errorName(e)});
@@ -499,7 +499,7 @@ test "Responses(e): response.failed 与流级 error 事件都上抛 ApiError,并
         var capture: core.api_model_error.Capture = .{};
         const scope = core.api_model_error.Scope.enter(&capture);
         defer scope.exit();
-        try failure_fixture.expectApiError(core.api_openai.OpenAIClient, core.types.ApiMessage, failure.sse);
+        try failure_fixture.expectApiError(core.api_openai.OpenAIClient, core.types_mod.ApiMessage, failure.sse);
 
         var detail: core.api_model_error.Detail = undefined;
         capture.finish(&detail);
@@ -522,8 +522,8 @@ test "Responses(f): output_text.delta 解除 JSON 转义(真实换行进 .text)"
     defer client.deinit();
 
     const p = client.provider();
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = p.sendStream(&msgs, null, null, null, null, null, "") catch |e| {
         std.debug.print("responses escaped sendStream failed: {s}\n", .{@errorName(e)});
@@ -542,8 +542,8 @@ test "Responses(f): output_text.delta 解除 JSON 转义(真实换行进 .text)"
 
 test "Responses(g): 序列化字节断言(reasoning effort=high / xhigh、max 原样 / 无多余字段)" {
     const a = std.testing.allocator;
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     const dialect = core.api_dialect.dialectFor(.openai, "gpt-5.2");
 
@@ -576,16 +576,16 @@ test "Responses(g): 序列化字节断言(reasoning effort=high / xhigh、max �
 
 test "Responses(g2): tool_use/tool_result → function_call/function_call_output items" {
     const a = std.testing.allocator;
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "go" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "go" }} },
         .{
             .role = .assistant,
-            .content = &[_]core.types.ApiContent{
+            .content = &[_]core.types_mod.ApiContent{
                 .{ .thinking = "hidden" }, // thinking block 跳过,不回传
                 .{ .tool_use = .{ .id = "call_x", .name = "get_time", .input = "{\"q\":\"now\"}" } },
             },
         },
-        .{ .role = .user, .content = &[_]core.types.ApiContent{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{
             .{ .tool_result = .{ .tool_use_id = "call_x", .content = "{\"t\":42}" } },
         } },
     };
@@ -601,8 +601,8 @@ test "Responses(g2): tool_use/tool_result → function_call/function_call_output
 
 test "Responses(g3): response_format/prompt_cache_key/parallel_tool_calls 接线(此前静默 no-op)" {
     const a = std.testing.allocator;
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     const dialect = core.api_dialect.dialectFor(.openai, "gpt-5.2");
 
@@ -674,8 +674,8 @@ test "Responses(h): >8KB SSE 行走 line_overflow 慢路径,完整吐文本且�
     defer client.deinit();
 
     const p = client.provider();
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = p.sendStream(&msgs, null, null, null, null, null, "") catch |e| {
         std.debug.print("responses big-line sendStream failed: {s}\n", .{@errorName(e)});
@@ -710,8 +710,8 @@ test "Responses(i): \\ud83c/\\udf89 拆进两个 arguments delta → 终值是�
     defer client.deinit();
 
     const p = client.provider();
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = p.sendStream(&msgs, null, null, null, null, null, "") catch |e| {
         std.debug.print("responses split-surrogate sendStream failed: {s}\n", .{@errorName(e)});
@@ -748,8 +748,8 @@ test "Responses(j): item 序列化在 type 前的 output_item.added 仍注册 fu
     defer client.deinit();
 
     const p = client.provider();
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = p.sendStream(&msgs, null, null, null, null, null, "") catch |e| {
         std.debug.print("responses item-first sendStream failed: {s}\n", .{@errorName(e)});
@@ -784,8 +784,8 @@ test "Responses(k): 文本与两个 function_call 交错流,分槽 call_id/argum
     defer client.deinit();
 
     const p = client.provider();
-    const msgs = [_]core.types.ApiMessage{
-        .{ .role = .user, .content = &[_]core.types.ApiContent{.{ .text = "hi" }} },
+    const msgs = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = p.sendStream(&msgs, null, null, null, null, null, "") catch |e| {
         std.debug.print("responses parallel sendStream failed: {s}\n", .{@errorName(e)});
@@ -985,7 +985,7 @@ test "Responses(i4): 只有 reasoning 的一轮不落进会话(估算与 wire �
     defer conv.deinit();
     try conv.appendText(.user, "think but say nothing");
     const perm = core.permission.createContext(.bypass_permissions, a);
-    const empty_defs: []const core.json.ToolDefinition = &.{};
+    const empty_defs: []const core.json_mod.ToolDefinition = &.{};
     var render = writer_backend.WriterBackend.initNull();
     const be = render.backend();
 

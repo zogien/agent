@@ -18,10 +18,10 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 const fixture = @import("../agent_session_fixture.zig");
 
-const CredentialRun = fixture.CredentialRun(core, core.protocol.ui_event);
+const CredentialRun = fixture.CredentialRun(core, core.ui_event);
 const FINAL_SSE = fixture.final_sse;
 const subdir = fixture.subdir;
 const expectBearer = fixture.expectBearer;
@@ -163,7 +163,7 @@ const RefusingSink = struct {
     tried: bool = false,
     outcomes: [4]?anyerror = .{null} ** 4,
 
-    fn emit(raw: *anyopaque, _: core.session_id.SessionId, _: u64, event: core.protocol.ui_event.CoreEvent) bool {
+    fn emit(raw: *anyopaque, _: core.session_id.SessionId, _: u64, event: core.ui_event.CoreEvent) bool {
         const self: *RefusingSink = @ptrCast(@alignCast(raw));
         if (event != .tool_start or self.tried) return true;
         self.tried = true;
@@ -266,7 +266,7 @@ test "L2 AgentSession creation refuses a credential a request header cannot carr
 }
 
 fn sendOnce(provider: core.api_provider.Provider) !void {
-    const types = core.types;
+    const types = core.types_mod;
     const messages = [_]types.ApiMessage{.{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} }};
     const handle = try provider.sendStream(&messages, null, null, null, null, null, "hi");
     handle.deinit();
@@ -279,7 +279,7 @@ test "L2 a fixed credential a header cannot carry fails its request before anyth
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
-    const kinds = [_]core.types.ProviderKind{ .anthropic, .openai, .gemini };
+    const kinds = [_]core.types_mod.ProviderKind{ .anthropic, .openai, .gemini };
 
     // The CLI's credentials are fixed bytes from a flag, the environment, a
     // key file or a token response. One with CR LF used to reach the HTTP

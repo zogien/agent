@@ -395,7 +395,7 @@ pub const Config = struct {
     /// Exact offer id (`--offer`), which pins one reproducible route.
     provider_offer: ?[]const u8 = null,
     /// A preset of config.json by name (`--preset`, #489). The host applies
-    /// it at start (`apps/cli/src/app/presets.zig`); nothing below the host reads it.
+    /// it at start; nothing below the host reads it.
     preset: ?[]const u8 = null,
     /// Offer id of the resolved startup route, rendered for display/logs.
     selected_offer_id: ?[]const u8 = null,
@@ -417,8 +417,7 @@ pub const Config = struct {
     metask_oauth_selected: bool = false,
     metask_session_gateway: ?[]const u8 = null,
     /// The host's layer below the process environment for the variables
-    /// credentials are read from (#486): the CLI's `<state root>/.env`, as
-    /// `apps/cli/src/app/state_env.zig` accepted it at startup. A name the process
+    /// credentials are read from (#486): the host's startup defaults. A name the process
     /// environment sets is never read here, nor a provider's alias while the
     /// environment sets another alias of that provider
     /// (`credential.ResolveInput.env_fallback`). Null for every host that

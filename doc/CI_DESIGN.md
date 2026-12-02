@@ -91,6 +91,19 @@ imports to it, except for what `layer_baseline.zon` still lists. A change to
 a product package affects that package and every package that depends on it,
 directly or not. The scope job writes that set as `packages=`.
 
+`apps/cli/src` reaches the lower packages through `metacodes-internal`, and
+the repository split counts those uses as its progress
+([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1). `layer:check` counts the
+occurrences of `metacodes-internal` in the `.zig` files under
+`apps/cli/src`, prints the count and, given `-Dlayer-summary=<file>`, appends
+it to that Markdown file; CI passes the job summary. Given a base, the count
+may not exceed the base's: a PR that adds a use fails and the gate prints the
+added lines. The count is computed from both trees, so a PR that removes uses
+edits no baseline file and does not conflict with others doing the same. An
+urgent fix that needs a new use carries the `cli-internal-growth` label: CI
+then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
+prints the added lines. Labelling a PR reruns CI with the new labels.
+
 The set is narrower than everything only if the declared dependencies are the
 real ones, so a package is **trusted** when no baseline entry involves it: no
 upward or deep import from or into one of its files, no package cycle it is
@@ -113,7 +126,7 @@ package (`apps/cli/tests/` is listed there, so they may use the harness),
 but a test inside a product package's directory counts as a change to that
 package. With `layer_baseline.zon` empty and `test:base`, `test:ai`,
 `test:kernel`, `test:guard`, `test:coding`, `test:session`, `test:teamwork`,
-`test:facade`, `test:agentcore` and `test:cli` declared in `build.zig`, every
+`test:facade`, `test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
 product package above `base` narrows to its affected closure under the
 `packages` scope; a change touching `base` affects every product package and
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
@@ -172,7 +185,7 @@ Within a `tests` or `packages` scope the component and integration suites
 change can reach. `scripts/zig_closure.py` follows every test file's
 `@import` and `@embedFile` closure from the candidate tree. A use of a named
 module goes to the file the module root re-exports under that name
-(`@import("cc").agent_loop`), not the whole module. Only a struct that holds
+(`@import("test_core").agent_loop`), not the whole module. Only a struct that holds
 nothing but re-exports is followed this way. A struct with fields or
 functions brings in its whole file. A test file that runs a
 built binary (`METACODES_TEST_CLI_BIN`, `zig-out/bin/<name>`) depends on that
@@ -361,7 +374,11 @@ Run full primary-platform CI on `pull_request`, then merge the exact reviewed
 head. A label change runs it again (the `labeled` and `unlabeled` events),
 because the test ID comparison and the version state gate judge the
 labels the PR has when they run. Ordinary pushes to `main` do not repeat that run. The four required
-check names and their GitHub Actions source stay unchanged.
+check names and their GitHub Actions source stay unchanged. The one workflow a
+push to `main` (or to a `release/X.Y` maintenance branch) starts is
+`agentcore-dev.yml`: it runs no suite, only builds, publishes and links that
+commit's AgentCore development bundle on the three PR platforms
+([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b).
 
 Confirm the required checks and independent review cover the same commit.
 Set `REVIEWED_SHA` to the full commit ID recorded in the review and merge:
