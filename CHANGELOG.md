@@ -12,6 +12,20 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Changed
+
+- AgentCore now carries upstream MetaCodes 0.15.0 (AgentCore 0.18.0,
+  `e125b836`). ABI revision 29 is unchanged.
+- Zig hosts can supply OAuth renewal callbacks through
+  `AgentJobRegistry.token_renewal` for subagents and
+  `SwarmContext.token_renewal` for in-process teammates using Anthropic or
+  OpenAI providers.
+
+### Migration
+
+- Zig hosts implementing `Client.RefreshFn` must accept the new allocator
+  argument and use it to allocate the returned access token.
+
 ## 0.17.0-fork.3 — 2026-12-01
 
 ### Changed

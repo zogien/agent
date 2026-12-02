@@ -221,10 +221,14 @@ token, billed to the account. The access and rotating refresh tokens, with the
 gateway and model URLs, are stored as the Metask session in
 `<state root>/oauth/metask.json`; the model and reasoning level in
 `<state root>/auth.json`. The session switches to Metask at once, and later
-starts use it. Signing in again (to change the account, the model or the
-level, or after the sign-in expired) revokes the session it replaces at
-Metask once the new one is stored, so no earlier sign-in from this machine
-stays valid there; if Metask cannot be reached, the sign-in still goes
+starts use it. While the TUI runs on the sign-in, it fetches the gateway's
+model list again in the background once the list is 10 minutes old, so a model
+Metask adds shows up in `/model` without a restart; the last list the gateway
+answered is kept in `<state root>/cache/models/` (without the token), and a
+start whose fetch fails uses it. Signing in again (to change the account, the
+model or the level, or after the sign-in expired) revokes the session it
+replaces at Metask once the new one is stored, so no earlier sign-in from this
+machine stays valid there; if Metask cannot be reached, the sign-in still goes
 through and says the previous one stays valid until it expires. `/logout` (or
 `metacodes logout`) revokes the session at Metask, removes both files, and
 switches the session to the provider `.env` configures, if any.
@@ -254,10 +258,13 @@ Set `METASK_SITE_URL` for a local control plane (`http://localhost:3000`);
 
 Gateway requests use both Anthropic Messages and OpenAI Chat routes. A sign-in
 token within two minutes of its expiry is refreshed before the session's next
-request, however long the turn has run (subagents and teammates keep the token
-they started with). A request
-that receives `401` with `code=token_expired` is refreshed once and replayed;
-`invalid_token`, `invalid_api_key`, and balance errors are never refresh-looped.
+request, however long the turn has run, and before each subagent's and
+teammate's request too. A request
+that receives `401` with `code=token_expired`, `invalid_api_key` or
+`invalid_token` is refreshed once and replayed: a sign-in another metacodes
+process stored meanwhile (a `/login` there revokes the one it replaces) is
+picked up from disk without a token request. Balance errors are never
+refresh-looped.
 Each request is recorded after completion in
 `$HOME/.metacodes/ledger/metask.ndjson` (override the directory with
 `METACODES_LEDGER_DIR`), and `metacodes ledger metask` prints those JSON lines.
