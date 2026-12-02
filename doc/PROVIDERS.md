@@ -164,9 +164,7 @@ printf '%s\n' "$QWEN_KEY" | metacodes login --provider qwen --api-key-stdin
 `--no-check` stores the key without the check, for a network that cannot
 reach the vendor's model list.
 
-**Or put it in `.env`.** One `NAME=value` per line in `<state root>/.env`; see
-[LOCAL_CONFIG.md](LOCAL_CONFIG.md) for the format, the names it accepts and
-how a start chooses among several providers.
+**Or put it in `.env`.** One `NAME=value` per line in `<state root>/.env`.
 
 **Where it is stored.** A pasted key goes to `<state root>/keys/<id>.json`
 (0600), one file per provider: only that provider ever reads it, so a key you
@@ -457,6 +455,4 @@ you stored in `/model` (press Tab there for "from now on"); a Metask
 sign-in; what `<state root>/.env` chooses; otherwise none, and the terminal
 UI opens without a model. A provider you defined is chosen the same ways
 (`metacodes --provider my-relay`, a preset that names one of its models, or
-in `/model`). The full order is in
-[LOCAL_CONFIG.md](LOCAL_CONFIG.md#which-provider-and-model-are-used), and
-`metacodes login status` shows it for your install.
+in `/model`). `metacodes login status` shows the order for your install.

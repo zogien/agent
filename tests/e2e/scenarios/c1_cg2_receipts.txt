@@ -1,1 +1,0 @@
-Implement the change described in `ISSUE.md`.

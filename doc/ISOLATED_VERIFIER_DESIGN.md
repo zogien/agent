@@ -33,7 +33,7 @@ startup and runs itself. There are two places it runs:
 The pinned check is deterministic and the model cannot rewrite it. Both
 properties are what make it trustworthy. They also limit it: the check can
 only see what it tests. The check-gate cohorts measured that limit
-([check-gate-v3.md](../evals/experiments/check-gate-v3.md)):
+([check-gate-v3.md](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/check-gate-v3.md)):
 
 - Across v1–v3, the baseline arm finished with the pinned check red in
   **0 of 23** rollouts.

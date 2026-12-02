@@ -485,8 +485,7 @@ runtime descriptor → profile-declared environment aliases → persisted store
 the last two steps *within one provider*; it never widens scope.
 
 A host may keep a layer below the process environment
-(`ResolveInput.env_fallback`): the CLI's `<state root>/.env`
-([LOCAL_CONFIG.md](LOCAL_CONFIG.md)). It is read for a provider's aliases only
+(`ResolveInput.env_fallback`): the CLI's `<state root>/.env`. It is read for a provider's aliases only
 when the process environment sets none of them, so an alias in the
 environment and another in the file is never an ambiguity; two aliases with
 different values inside the file still are. The pool's credential variables
@@ -943,7 +942,7 @@ metacodes --provider zai-coding-plan --channel cn-anthropic --model glm-5.3
 - `--preset <name>` (or `METACODES_PRESET`) applies a named selection from
   `config.json` `presets`; `--model`, `--channel` and `--reasoning-effort`
   replace one of its fields for that run, `--provider` and `--offer` set it
-  aside ([LOCAL_CONFIG.md](LOCAL_CONFIG.md#presets)).
+  aside.
 - `--base-url <url>` is validated against the profile and route policy first.
   Without `--channel` it belongs to one channel: the default channel when all
   its routes accept the URL, otherwise the first channel whose routes do. A URL

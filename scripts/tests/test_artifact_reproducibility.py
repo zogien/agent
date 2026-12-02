@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import unittest
 
-from scripts.eval.experiment import formal_kernel_identity
 from scripts.stage_tinykg_binary import TinyKgContract, stage
 
 
@@ -84,7 +83,7 @@ class FormalKernelArtifactIdentityReproducibilityTest(unittest.TestCase):
     ) -> None:
         bash = shutil.which("bash")
         self.assertIsNotNone(bash, "bash is required for formal artifact evidence")
-        lake = os.environ.get("LAKE") or str(Path.home() / ".elan/bin/lake")
+        lake = os.environ.get("LAKE") or shutil.which("lake") or str(Path.home() / ".elan/bin/lake")
         self.assertTrue(
             Path(lake).is_file() and os.access(lake, os.X_OK),
             f"lake is required for formal artifact evidence: {lake}",
@@ -101,6 +100,7 @@ class FormalKernelArtifactIdentityReproducibilityTest(unittest.TestCase):
             for root in roots:
                 (root / "scripts").mkdir()
                 shutil.copy2(build_script, root / "scripts/build-formal-kernel.sh")
+                shutil.copy2(PROJECT_ROOT / "scripts/check_kernel_self_contained.py", root / "scripts")
                 shutil.copytree(
                     PROJECT_ROOT / "control-plane/lean",
                     root / "control-plane/lean",
@@ -132,37 +132,31 @@ class FormalKernelArtifactIdentityReproducibilityTest(unittest.TestCase):
                 Path(f"{artifact}.provenance.json").read_bytes()
                 for artifact in artifacts
             ]
-            identities = [formal_kernel_identity(artifact) for artifact in artifacts]
             self.assertEqual(payloads[0], payloads[1])
             self.assertEqual(
                 hashlib.sha256(payloads[0]).hexdigest(),
                 hashlib.sha256(payloads[1]).hexdigest(),
             )
             self.assertEqual(manifests[0], manifests[1])
-            self.assertEqual(
-                identities[0]["artifact_fingerprint"],
-                identities[1]["artifact_fingerprint"],
-            )
 
-            for artifact, identity in zip(artifacts, identities):
-                manifest = json.loads(
-                    Path(identity["provenance_path"]).read_text(encoding="utf-8")
-                )
+            for artifact, manifest_bytes in zip(artifacts, manifests):
+                manifest = json.loads(manifest_bytes)
+                binary_sha256 = hashlib.sha256(artifact.read_bytes()).hexdigest()
                 receipt = json.loads(
-                    Path(identity["build_receipt_path"]).read_text(encoding="utf-8")
+                    Path(f"{artifact}.build-receipt.json").read_text(encoding="utf-8")
                 )
+                self.assertEqual("metacodes-formal-artifact-v4", manifest["schema_version"])
+                self.assertEqual(binary_sha256, manifest["binary_sha256"])
+                self.assertRegex(receipt["built_at_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
                 self.assertNotIn("built_at_utc", manifest)
                 self.assertEqual(
                     "metacodes-formal-build-receipt-v1", receipt["schema_version"]
                 )
                 self.assertEqual(
-                    identity["provenance_sha256"],
+                    hashlib.sha256(manifest_bytes).hexdigest(),
                     receipt["artifact_manifest_sha256"],
                 )
-                self.assertEqual(
-                    hashlib.sha256(artifact.read_bytes()).hexdigest(),
-                    receipt["binary_sha256"],
-                )
+                self.assertEqual(binary_sha256, receipt["binary_sha256"])
 
 
 if __name__ == "__main__":

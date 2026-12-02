@@ -55,8 +55,7 @@ Resolution policy (host layer only, `packages/base/src/util/state_root.zig`, pur
 3. `<prefix>/etc/metacodes/install.json` beside the physical executable:
    `{"schema_version":"metacodes-install-v1","version":"…","state_root":"state"}`,
    a relative root being relative to `<prefix>` so the whole install can move
-   (an optional `update_source` member says where `metacodes update` looks:
-   [UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
+   (an optional `update_source` member says where `metacodes update` looks);
 4. `$HOME/.metacodes` (development builds; installs predating this design).
 
 A present but invalid `install.json`, or a relative override, stops the CLI
@@ -175,8 +174,7 @@ unit, each file replaced atomically, so rebuilding, switching branches or
 removing a worktree never disturbs a running install. An upgrade lets a
 session that is still running the old executable keep running, but not keep
 working fully: the Lean kernels are re-hashed against the old executable's
-pins on every use, so its next formal check fails closed until it restarts
-([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh` records where it
+pins on every use, so its next formal check fails closed until it restarts. `install.sh` records where it
 got the unit — `--release-base <the base it downloaded from>`, or with `--dev`
 `--checkout <checkout>` — for a unit whose installer knows the options, and
 `metacodes update` then brings the install up to date from there.

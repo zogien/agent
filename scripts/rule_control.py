@@ -1292,7 +1292,7 @@ def observe_build_test_throughput(repo: Path) -> Observation:
         "tinykg_bundle": "vendor/tinykg/manifest.json",
         "tinykg_stage": "scripts/stage_tinykg_binary.py",
         "formal_build": "scripts/build-formal-kernel.sh",
-        "experiment": "scripts/eval/experiment.py",
+        "formal_provenance": "packages/guard/src/formal/provenance.zig",
     }
     paths = {name: repo / relative for name, relative in relative_sources.items()}
     missing_files = [relative_sources[name] for name, path in paths.items() if not path.is_file()]
@@ -1558,36 +1558,6 @@ def observe_build_test_throughput(repo: Path) -> Observation:
         ),
     }
 
-    fingerprint_payload_keys: set[str] = set()
-    try:
-        experiment_tree = ast.parse(
-            read_text(paths["experiment"]), filename=str(paths["experiment"])
-        )
-        identity_function = next(
-            node
-            for node in ast.walk(experiment_tree)
-            if isinstance(node, ast.FunctionDef)
-            and node.name == "formal_kernel_identity"
-        )
-        payload_assignment = next(
-            node
-            for node in ast.walk(identity_function)
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name)
-                and target.id == "fingerprint_payload"
-                for target in node.targets
-            )
-            and isinstance(node.value, ast.Dict)
-        )
-        fingerprint_payload_keys = {
-            key.value
-            for key in payload_assignment.value.keys
-            if isinstance(key, ast.Constant) and isinstance(key.value, str)
-        }
-    except (SyntaxError, StopIteration):
-        pass
-
     formal_artifact_repro_checks = {
         "builder separates stable manifest from time-bearing receipt": all(
             marker in sources["formal_build"]
@@ -1598,27 +1568,15 @@ def observe_build_test_throughput(repo: Path) -> Observation:
                 "built_at_utc",
             )
         ),
-        "runtime requires and rehashes the complete build receipt": all(
-            marker in sources["experiment"]
+        "runtime binds the timed receipt to the stable manifest and binary": all(
+            marker in sources["formal_provenance"]
             for marker in (
-                "FORMAL_BUILD_RECEIPT_KEYS",
-                "build_receipt_path.lstat()",
-                "artifact_manifest_sha256",
-                "build receipt changed during its readiness probe",
+                "const manifest_sha256 = sha256Hex(raw);",
+                "try readBounded(a, build_receipt_path)",
+                "std.mem.eql(u8, &receipt_manifest_sha256, &manifest_sha256)",
+                "std.mem.eql(u8, &receipt_binary_sha256, &binary_sha256)",
+                "validUtcTimestamp(build_receipt.built_at_utc)",
             )
-        ),
-        "stable fingerprint excludes the per-build receipt": (
-            {
-                "binary_sha256",
-                "provenance_sha256",
-                "checker_version",
-                "request_schema",
-                "memory_request_schema",
-                "artifact_request_schema",
-                "verdict_schema",
-            }
-            == fingerprint_payload_keys
-            and "build_receipt_sha256" not in fingerprint_payload_keys
         ),
         "feedback invokes two complete formal builds": all(
             marker in sources["artifact_repro"]
@@ -1629,13 +1587,14 @@ def observe_build_test_throughput(repo: Path) -> Observation:
                 "for artifact in artifacts",
             )
         ),
-        "feedback compares binary manifest and stable fingerprint": all(
+        "feedback checks stable bytes and receipt digests": all(
             marker in sources["artifact_repro"]
             for marker in (
                 "self.assertEqual(payloads[0], payloads[1])",
                 "self.assertEqual(manifests[0], manifests[1])",
-                'identities[0]["artifact_fingerprint"]',
-                'identities[1]["artifact_fingerprint"]',
+                'self.assertNotIn("built_at_utc", manifest)',
+                'receipt["artifact_manifest_sha256"]',
+                'receipt["binary_sha256"]',
             )
         ),
     }

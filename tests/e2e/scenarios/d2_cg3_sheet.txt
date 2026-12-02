@@ -1,1 +1,0 @@
-Implement the `Sheet` class in `sheet.py` so that it follows the specification in `README.md`.

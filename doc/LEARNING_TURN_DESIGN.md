@@ -8,7 +8,7 @@ Status: all eight steps of §11 implemented 2026-10-17. The in-run path
 in `apps/cli/src/main.zig` (`resolveLearningTurn`), `apps/cli/src/repl/loop.zig` and
 `apps/cli/src/repl/headless.zig`; the proofs in
 `control-plane/lean/MetaCodesControl/LearningTurn.lean`; the protocol in
-[learning-turn-v1.md](../evals/experiments/learning-turn-v1.md), not yet run.
+[learning-turn-v1.md](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/learning-turn-v1.md), not yet run.
 Tests: `tests/component/learning_turn_test.zig` and
 `apps/cli/tests/component/learning_end_of_run_test.zig`; record validation in
 `scripts/eval/workbuddy/trace.py`. §12 lists where the implementation
@@ -220,7 +220,7 @@ and injects nothing.
   show the dominant failure as "quietly wrong": across v1–v3 the pinned check
   finished red in 0 of 23 rollouts while every full-validator failure came
   with a green pinned check
-  ([check-gate-v3.md](../evals/experiments/check-gate-v3.md)). A pass lesson
+  ([check-gate-v3.md](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/check-gate-v3.md)). A pass lesson
   with `uncertain` filled in is the only place that doubt can be written
   down. A pass lesson is bounded to the same 4 lessons.
 - **Tainted verdicts do not teach.** The model edited the check or weakened
