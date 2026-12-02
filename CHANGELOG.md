@@ -3,7 +3,7 @@
 AgentCore's version is declared in `build.zig.zon`. The
 [upstream release ledger](agentcore-releases.json) records historical ABI
 revisions and the MetaCodes releases that carried them. The
-[MetaCodes changelog](doc/history/METACODES_CHANGELOG.md) records the former
+[MetaCodes changelog](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/CHANGELOG.md) records the former
 application releases.
 
 Note a change a Host can see under `## Unreleased`, in `### Added`, `### Changed`,

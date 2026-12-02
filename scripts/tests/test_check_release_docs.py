@@ -98,18 +98,3 @@ class ReleaseDocumentsTest(unittest.TestCase):
         proc = subprocess.run(argv, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("differs from README.md", proc.stderr)
-
-    def test_protocol_validation_alone_detects_a_removed_document_reference(self):
-        protocol = json.loads((ROOT / "evals/plugin-v1/protocol.json").read_text(encoding="utf-8"))
-        protocol_path = self.root / "protocol.json"
-        protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
-        argv = [sys.executable, str(ROOT / "scripts/eval/plugin_release_gate.py"),
-                "--protocol", str(protocol_path), "--validate-only"]
-        valid = subprocess.run(argv, capture_output=True, text=True)
-        self.assertEqual(valid.returncode, 0, valid.stderr)
-        self.assertEqual(json.loads(valid.stdout)["provider_requests"], 0)
-        protocol["implementation_paths"].append("doc/ci-scope-missing-document-reference.md")
-        protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
-        broken = subprocess.run(argv, capture_output=True, text=True)
-        self.assertNotEqual(broken.returncode, 0)
-        self.assertIn("ci-scope-missing-document-reference.md", broken.stderr)

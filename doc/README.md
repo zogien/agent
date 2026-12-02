@@ -4,13 +4,9 @@ Start here rather than reading design ledgers chronologically.
 
 ## Start here
 
-- **Upstream Metacodes CLI:** [Getting started](GETTING_STARTED.md) — install,
-  providers, Metask OAuth, build from source; [Providers](PROVIDERS.md) — where
-  models come from: a Metask account, a vendor's key, a model API of your own
-  (`metacodes providers`); [Local configuration](LOCAL_CONFIG.md)
-  — your own provider key in the install's `.env`; [Terminal setup](TERMINAL_SETUP.md)
-  — Shift+Enter for a newline in Apple Terminal and VS Code, selecting text
-  with the mouse, and tmux, GNU screen, Zellij, mosh and SSH.
+- **Upstream Metacodes CLI:** [Providers](PROVIDERS.md) — where models come
+  from: a Metask account, a vendor's key, a model API of your own
+  (`metacodes providers`).
 - **Embedding it in your program:** [API overview](API.md), then
   [LIB_API](LIB_API.md) for Zig hosts or the
   [AgentCore binary ABI](AGENTCORE_BINARY_ABI.md) and [SDK](../sdk/README.md)
@@ -18,8 +14,7 @@ Start here rather than reading design ledgers chronologically.
 - **Contributing:** [CONTRIBUTING](../CONTRIBUTING.md) for where to start,
   [AGENTS](../AGENTS.md) for the engineering contract, and
   [tests/README](../tests/README.md) for the test layers.
-- **Evaluating it:** [Benchmarks](BENCHMARKS.md) and the evaluation framework
-  in [evals/README.md](../evals/README.md).
+- **Evaluating it:** [Benchmarks](BENCHMARKS.md).
 
 Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 
@@ -76,9 +71,6 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
   adopts, defers or rejects point by point; not the current behaviour.
 - [Performance and memory principles](PERF_MEMORY_PRINCIPLES.md)
 - [UI/backend boundary](UI_DECOUPLE_BACKEND_FRAMEWORK.md)
-- [TUI state architecture](TUI_STATE_ARCHITECTURE.md) — historical upstream design.
-- [TUI viewport ownership](TUI_VIEWPORT_OWNERSHIP.md) — historical upstream ADR
-  on rendering and scrollback ownership.
 - [Swarm design](SWARM_DESIGN.md)
 - [Teamwork design](TEAMWORK_DESIGN.md) — harness-agnostic multi-agent runs:
   runtime vs seat, the worker contract, configuration, run directory and
@@ -88,30 +80,19 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 
 ## Benchmarks and evaluation
 
-- [Benchmarks](BENCHMARKS.md) — performance gates, internal paired evidence,
-  and the external WorkBuddy-Bench mainline with current ladder status.
+- [Benchmarks](BENCHMARKS.md) — performance gates.
 - [Plugin evaluation](PLUGIN_EVALUATION.md) — plugin kernel v1 evidence record.
-- Framework details: [evals/README.md](../evals/README.md),
-  [evals/ATTRIBUTION_EVAL.md](../evals/ATTRIBUTION_EVAL.md),
-  [scripts/eval/workbuddy/README.md](../scripts/eval/workbuddy/README.md).
 
 ## Build, CI and release
 
 - [CI design](CI_DESIGN.md) — required checks, the change scope that skips
   suites a change cannot affect, and the merge queue that tests a batch of
   PRs once.
-- [Package split proposal](PACKAGE_SPLIT_DESIGN.md) — the cuts the import
-  graph allows in `coding/core` and `cli/repl`, and what a replay of the
-  last 100 merges says they would save in test selection.
 - [AgentCore release version and workflow](../sdk/README.md#release-version).
 - [Upstream release automation](RELEASE_AUTOMATION_DESIGN.md) — historical
   MetaCodes cut, tag and publish process.
-- [`metacodes update`](UPDATE_DESIGN.md) — historical upstream design for
-  CLI self-updates.
 
 ## History
-
-- [MetaCodes application changelog](history/METACODES_CHANGELOG.md).
 
 - `doc/history/AGENTCORE_V1_REVISION14_PLUGIN_ABI_PLAN.md` — revision 14 plugin ABI plan.
 - `doc/history/AGENTCORE_V1_MCP_TRANSPORT_HARDCUT_DESIGN.md` — MCP transport hard-cut design.

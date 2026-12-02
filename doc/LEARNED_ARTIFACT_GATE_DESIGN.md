@@ -46,7 +46,7 @@ against the next attempt without it:
   it was met with no reward gain afterwards. The block-storm breaker
   (`RETRACT_BLOCK_STORM_THRESHOLD = 8`) acts on one run.
 - **The measurement that would decide any of this has not been made.**
-  [learning-turn-v1](../evals/experiments/learning-turn-v1.md) is
+  [learning-turn-v1](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/learning-turn-v1.md) is
   pre-registered and not run. The dev16 memory-accumulation arm measured a
   zero-recall null, and cross-roll baseline noise there (about ±0.13 mean
   reward) was as large as the treatment effects
@@ -735,12 +735,12 @@ Nominal cost at the repository guardrail rates (US$3 / US$15 per Mtok):
 
 | cohort | model | per rollout |
 |---|---|---|
-| check-gate v1 ([check-gate-v1.md](../evals/experiments/check-gate-v1.md)) | glm-5.3-flash | US$3.01 / 12 ≈ US$0.25 |
-| check-gate v2 ([check-gate-v2.md](../evals/experiments/check-gate-v2.md)) | glm-5.3-flash | mean US$0.35–0.37 |
-| check-gate v3 ([check-gate-v3.md](../evals/experiments/check-gate-v3.md)), four hard specifications | glm-5.3-flash | US$15.75 / 24 ≈ US$0.66; maximum US$1.14 |
-| delivery cadence v1 ([delivery-cadence-v1.md](../evals/experiments/delivery-cadence-v1.md)) | glm-5.3-flash | US$6.47 / 22 ≈ US$0.29 |
-| test integrity v1 ([test-integrity-v1.md](../evals/experiments/test-integrity-v1.md)) | glm-5.3-flash | maximum US$0.41 |
-| WorkBuddy dev16 memory study ([protocol](../evals/experiments/workbuddy-dev16-gatev2-memory-v1.json)) | as run | about US$45 expected for 4 arms × 16 tasks ≈ US$0.70 |
+| check-gate v1 ([check-gate-v1.md](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/check-gate-v1.md)) | glm-5.3-flash | US$3.01 / 12 ≈ US$0.25 |
+| check-gate v2 ([check-gate-v2.md](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/check-gate-v2.md)) | glm-5.3-flash | mean US$0.35–0.37 |
+| check-gate v3 ([check-gate-v3.md](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/check-gate-v3.md)), four hard specifications | glm-5.3-flash | US$15.75 / 24 ≈ US$0.66; maximum US$1.14 |
+| delivery cadence v1 ([delivery-cadence-v1.md](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/delivery-cadence-v1.md)) | glm-5.3-flash | US$6.47 / 22 ≈ US$0.29 |
+| test integrity v1 ([test-integrity-v1.md](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/test-integrity-v1.md)) | glm-5.3-flash | maximum US$0.41 |
+| WorkBuddy dev16 memory study ([protocol](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/experiments/workbuddy-dev16-gatev2-memory-v1.json)) | as run | about US$45 expected for 4 arms × 16 tasks ≈ US$0.70 |
 
 Every paid runner reserves the whole per-rollout cap before each rollout
 (check-gate v3 run note), so a cumulative cap must equal expected spend plus

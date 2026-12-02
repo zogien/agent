@@ -32,14 +32,6 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     doc_check_step.dependOn(&doc_check_cmd.step);
     doc_check_step.dependOn(&doc_facts_cmd.step);
     doc_check_step.dependOn(&version_state_cmd.step);
-    const doc_references_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/eval/plugin_release_gate.py",
-        "--validate-only",
-    });
-    const doc_references_step = b.step("doc:references", "Validate protocol paths and pins without running the product or providers");
-    doc_references_step.dependOn(&doc_references_cmd.step);
-    doc_check_step.dependOn(doc_references_step);
     const release_docs_sources_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "scripts/check_release_docs.py",

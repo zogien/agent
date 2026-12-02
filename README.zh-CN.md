@@ -63,7 +63,7 @@ Agent 正在离开终端。它们正在进入编辑器和桌面应用、CI 流�
 
 按官方口径的 3 次运行正在 [#316](https://github.com/metask-ai/metacodes/pull/316) 中准备。
 
-完整审计见 [evals/benchmarks/2026-09-12-metacodes-takeover-audit](evals/benchmarks/2026-09-12-metacodes-takeover-audit/report.md)。[Security 轨迹复核](evals/benchmarks/2026-09-12-security-trajectory-research/report.md)追查了差距来源，发现的评分器缺陷已提交上游（[Tencent/workbuddy-bench#20](https://github.com/Tencent/workbuddy-bench/issues/20)）。补上 Security 这块差距，是贡献者最能出力的地方之一。
+完整审计见 [evals/benchmarks/2026-09-12-metacodes-takeover-audit](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/benchmarks/2026-09-12-metacodes-takeover-audit/report.md)。[Security 轨迹复核](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/benchmarks/2026-09-12-security-trajectory-research/report.md)追查了差距来源，发现的评分器缺陷已提交上游（[Tencent/workbuddy-bench#20](https://github.com/Tencent/workbuddy-bench/issues/20)）。补上 Security 这块差距，是贡献者最能出力的地方之一。
 
 ## 里面有什么
 
@@ -227,9 +227,7 @@ metacodes 由 Metask Lab 开发，也就是 [Metask](https://app.metask-ai.com)�
 
 | | |
 |---|---|
-| [doc/GETTING_STARTED.md](doc/GETTING_STARTED.md) | 安装、provider、从源码构建 |
 | [doc/PROVIDERS.md](doc/PROVIDERS.md) | 模型从哪来：Metask 账号、厂商的 key、自己的模型 API |
-| [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md) | 在本安装的 `.env` 里配置自己的 provider key |
 | [doc/API.md](doc/API.md) | 所有受支持的入口及其兼容性 |
 | [doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md) | C ABI 的规范性契约 |
 | [doc/BENCHMARKS.md](doc/BENCHMARKS.md) | metacodes 如何被测量，以及迄今所有结果 |

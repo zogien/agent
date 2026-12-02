@@ -89,8 +89,8 @@ A protocol-aligned three-run evaluation is being prepared in
 [#316](https://github.com/metask-ai/metacodes/pull/316).
 
 The full audit is in
-[evals/benchmarks/2026-09-12-metacodes-takeover-audit](evals/benchmarks/2026-09-12-metacodes-takeover-audit/report.md).
-The [Security trajectory study](evals/benchmarks/2026-09-12-security-trajectory-research/report.md)
+[evals/benchmarks/2026-09-12-metacodes-takeover-audit](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/benchmarks/2026-09-12-metacodes-takeover-audit/report.md).
+The [Security trajectory study](https://github.com/metask-ai/metacodes/blob/e125b836ab9ec6d3d052ccefb175829c8da97a6d/evals/benchmarks/2026-09-12-security-trajectory-research/report.md)
 traces the gap and found scorer defects that we reported upstream
 ([Tencent/workbuddy-bench#20](https://github.com/Tencent/workbuddy-bench/issues/20)).
 Closing the Security gap is one of the most useful things a contributor can do.
@@ -328,9 +328,7 @@ vulnerabilities go through [SECURITY.md](SECURITY.md), never public issues.
 
 | | |
 |---|---|
-| [doc/GETTING_STARTED.md](doc/GETTING_STARTED.md) | Upstream CLI installation, providers, and source builds |
 | [doc/PROVIDERS.md](doc/PROVIDERS.md) | Where models come from: a Metask account, a vendor's key, a model API of your own |
-| [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md) | Provider keys in an upstream CLI install's `.env` |
 | [doc/API.md](doc/API.md) | Every supported entry point and its compatibility |
 | [doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md) | The normative C ABI contract |
 | [doc/BENCHMARKS.md](doc/BENCHMARKS.md) | How metacodes is measured, and every result so far |
