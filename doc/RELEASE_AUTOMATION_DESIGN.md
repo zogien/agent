@@ -213,7 +213,7 @@ A formal version is a release asset and downloads the same way.
   "repository": "metask-ai/metacodes",
   "commit": "<40-hex commit>",
   "target": "x86_64-linux-gnu",
-  "abi_revision": 29,
+  "abi_revision": 30,
   "sha256": "<SHA-256 of the archive>"
 }
 ```

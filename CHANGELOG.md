@@ -12,10 +12,18 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- Hosts can enable model-facing progress reminders with
+  `RuntimeConfigV1.progress_updates = 1`, Node `progressUpdates: true`,
+  or Python `progress_updates=True`. After at least three silent tool rounds
+  and ten seconds, the next model request asks for a progress note. Each Run
+  can receive at most two reminders. The default is off (upstream #1046).
+
 ### Changed
 
-- AgentCore now carries upstream MetaCodes `main` through `cf60c7f6`, after
-  0.15.0 and before the change to ABI revision 30. ABI revision 29 is unchanged.
+- AgentCore now carries upstream MetaCodes `main` through `e6f53d0a`,
+  an early snapshot of ABI revision 30. Upstream has yet to release revision 30.
 - Zig hosts can supply OAuth renewal callbacks through
   `AgentJobRegistry.token_renewal` for subagents and
   `SwarmContext.token_renewal` for in-process teammates using Anthropic or
@@ -27,7 +35,10 @@ must do about it under `### Migration`.
   placeholder text. An unsupported image in the current prompt is reported as
   an invalid request (upstream #1012, fixes #31).
 - Process capture drains output while feeding large input, so an unread stdin
-  no longer defeats cancellation or the timeout (upstream #1011).
+  no longer defeats cancellation or the timeout (upstream #1011). On POSIX,
+  capture retries interrupted waits, reads, and writes within the original
+  timeout. Upstream #1010 adds regression coverage and retries interrupted
+  reads from `/dev/urandom`.
 - On Windows, capture and spawnPipes start console programs without opening
   a console window in GUI hosts (upstream #1025).
 - When AgentCore resolves bundled ripgrep beside the library or executable,
@@ -38,6 +49,9 @@ must do about it under `### Migration`.
 
 ### Migration
 
+- Update the library, header, and SDK together to the same revision 30
+  snapshot. Discovery checks the exact revision. Hosts that construct
+  `RuntimeConfigV1` can leave `progress_updates` zero to keep the default.
 - Zig hosts implementing `Client.RefreshFn` must accept the new allocator
   argument and use it to allocate the returned access token.
 
