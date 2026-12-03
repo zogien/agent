@@ -39,6 +39,7 @@
   "runtime_config_v1.mcp_server_count": "RuntimeOptions.mcpServers",
   "runtime_config_v1.mcp_servers": "RuntimeOptions.mcpServers",
   "runtime_config_v1.preview": "RuntimeOptions.preview",
+  "runtime_config_v1.progress_updates": "RuntimeOptions.progressUpdates",
   "runtime_config_v1.reserved": "Runtime.constructor",
   "runtime_config_v1.reserved0": "Runtime.constructor",
   "runtime_config_v1.struct_size": "Runtime.constructor",

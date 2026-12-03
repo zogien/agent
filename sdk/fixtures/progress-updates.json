@@ -1,0 +1,10 @@
+{
+  "script": [
+    ["tool", "pause", {}],
+    ["tool", "pause", {}],
+    ["tool", "pause", {}],
+    ["text", "finished"]
+  ],
+  "toolDelayMs": 3500,
+  "marker": "[progress update]"
+}

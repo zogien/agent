@@ -303,6 +303,32 @@ test('a team member sees the roster and its lead drains the reply once', { skip 
   assert.equal(lead.pollTeam(), null);
 });
 
+test('progressUpdates requires a boolean', () => {
+  for (const value of [1, 'true', null]) {
+    assert.throws(() => new metacodes.Runtime({ progressUpdates: value }),
+      { name: 'TypeError', message: 'progressUpdates must be a boolean' });
+  }
+});
+
+for (const options of [{}, { progressUpdates: true }]) {
+  test(`silent tool rounds with progressUpdates ${options.progressUpdates ?? 'omitted'}`, { skip }, async t => {
+    const { script, toolDelayMs, marker } = require('../../fixtures/progress-updates.json');
+    const provider = await withProvider(t, script);
+    let calls = 0;
+    const pause = metacodes.tool({ name: 'pause', async handler() {
+      calls++;
+      await new Promise(resolve => setTimeout(resolve, toolDelayMs));
+      return 'ok';
+    } });
+    const { session } = open(t, { tools: [], hostTools: [pause], ...options }, provider, workspace(t),
+      { permissionMode: 'full_access' });
+    assert.equal((await session.run('use pause three times')).text, 'finished');
+    assert.equal(calls, 3);
+    assert.deepEqual(provider.requests.map(req => JSON.stringify(req.messages).includes(marker)),
+      [false, false, false, options.progressUpdates === true]);
+  });
+}
+
 test('preview must be enabled before a preview tool enters the native runtime', { skip }, async (t) => {
   assert.throws(() => new metacodes.Runtime({ tools: ['ExecuteCode'] }), /PreviewFeatureDisabled/);
   const provider = await withProvider(t, [

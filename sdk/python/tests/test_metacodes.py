@@ -71,6 +71,30 @@ class PythonSdkTest(unittest.TestCase):
         options.setdefault("api_key", "test-key")
         return runtime.session("mock-model", base_url=provider.base_url, **options)
 
+    def test_progress_updates_requires_a_boolean(self):
+        for value in (1, "true", None):
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "progress_updates must be a boolean"):
+                metacodes.Runtime(progress_updates=value)
+
+    def test_progress_updates_after_silent_tool_rounds(self):
+        fixture = json.loads((Path(__file__).resolve().parents[2] / "fixtures/progress-updates.json").read_text(encoding="utf-8"))
+        for options in ({}, {"progress_updates": True}):
+            calls = []
+
+            @metacodes.tool()
+            def pause(args):
+                calls.append(args)
+                time.sleep(fixture["toolDelayMs"] / 1000)
+                return "ok"
+
+            with self.subTest(options=options), MockProvider(fixture["script"]) as provider:
+                with metacodes.Runtime(tools=[], host_tools=[pause], **options) as runtime:
+                    session = self.session(runtime, provider, permission_mode="full_access")
+                    self.assertEqual(session.run("use pause three times").text, "finished")
+                self.assertEqual(len(calls), 3)
+                self.assertEqual([fixture["marker"] in json.dumps(req["messages"]) for req in provider.requests],
+                                 [False, False, False, options.get("progress_updates", False)])
+
     def test_run_and_stream_time_context(self):
         with MockProvider([("text", "ok")] * 2) as provider, metacodes.Runtime(tools=()) as runtime:
             session = self.session(runtime, provider)

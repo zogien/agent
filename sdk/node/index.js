@@ -8,7 +8,7 @@ const { exportSnapshot, restoreSnapshot } = require('./checkpoint');
 const { addonPath, candidateLibraryPaths } = require('./location');
 const path = require('node:path');
 
-const ABI_REVISION = 29;
+const ABI_REVISION = 30;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -373,9 +373,10 @@ function copyGrants(policy) {
 class Runtime {
   #catalogs = new Map();
 
-  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false,
+  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, progressUpdates = false,
     enableTeams = false, mcpServers = [], mcpCatalogLimits, processPlugins = [] } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
+    if (typeof progressUpdates !== 'boolean') throw new TypeError('progressUpdates must be a boolean');
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
     if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
@@ -407,7 +408,7 @@ class Runtime {
     });
     this._mcpJobs = 0;
     this._handle = this._native.runtimeCreate(this.tools, specs, preview,
-      { enableTeams, plugins, servers: mcp.servers(mcpServers, this._native), limits });
+      { enableTeams, progressUpdates, plugins, servers: mcp.servers(mcpServers, this._native), limits });
   }
 
   async applyMcpConfiguration({ desiredRevision, servers }) {

@@ -529,6 +529,12 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         napi_value opts = argv[3], catalog = node_field(env, opts, "limits");
         napi_valuetype type;
         bool teams;
+        bool progress_updates;
+        if (napi_get_value_bool(env, node_field(env, opts, "progressUpdates"), &progress_updates) != napi_ok) {
+            napi_throw_type_error(env, NULL, "progressUpdates must be a boolean");
+            goto fail;
+        }
+        config.progress_updates = progress_updates;
         if (!catalog || napi_typeof(env, catalog, &type) != napi_ok ||
             napi_get_value_bool(env, node_field(env, opts, "enableTeams"), &teams) != napi_ok ||
             !read_servers(env, node_field(env, opts, "servers"), &servers) ||

@@ -67,6 +67,7 @@
     "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
   },
   "runtime_config_v1.preview": "Runtime.__init__.preview",
+  "runtime_config_v1.progress_updates": "Runtime.__init__.progress_updates",
   "runtime_config_v1.reserved": "Runtime.__init__",
   "runtime_config_v1.reserved0": "Runtime.__init__",
   "runtime_config_v1.struct_size": "Runtime.__init__",
