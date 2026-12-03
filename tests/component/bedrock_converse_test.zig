@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const es = cc.api_aws_event_stream;
 const ppaths = @import("platform").paths;

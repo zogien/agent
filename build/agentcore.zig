@@ -15,7 +15,7 @@ pub const Inputs = struct {
     tfilter: ?[]const u8,
     agentcore_strip: bool,
     core_mod: *std.Build.Module,
-    test_support_mod: *std.Build.Module,
+    test_core_mod: *std.Build.Module,
     tinykg_stage_step: *std.Build.Step,
     test_harness_mod: *std.Build.Module,
     sandbox_helper_exe: *std.Build.Step.Compile,
@@ -200,7 +200,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     agentcore_contract_mod.addImport("agentcore-abi", agentcore_abi_test_mod);
     agentcore_contract_mod.addImport("agentcore-sdk", agentcore_sdk_mod);
     agentcore_contract_mod.addImport("metacodes-core", core_mod);
-    agentcore_contract_mod.addImport("cc", inputs.test_support_mod);
+    agentcore_contract_mod.addImport("test_core", inputs.test_core_mod);
     addPlatform(b, agentcore_contract_mod);
     const agentcore_contract_test = addRecordedTest(b, .{
         .name = "agentcore-abi-contract",

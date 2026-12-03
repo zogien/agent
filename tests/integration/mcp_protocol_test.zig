@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 
 const mock_mcp_path: [:0]const u8 = @import("integration_options").mock_mcp_server ++ "";
 

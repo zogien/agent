@@ -10,7 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 const tinykg_binary = @import("tinykg_binary.zig");
 
 const learning = cc.learning_turn;

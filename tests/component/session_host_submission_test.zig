@@ -19,7 +19,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 
 const SessionHost = core.session_host.SessionHost;
 const Submission = core.session_host.Submission;

@@ -454,9 +454,9 @@ share a key:
 Named selections are kept beside them (#489): `presets` maps a name to a
 selection in the `global_selection` shape, and `directory_presets` maps an
 absolute directory to a preset name, never to a route. A start applies at most
-one, chosen by `apps/cli/src/app/startup_order.zig` (`--preset`/`METACODES_PRESET`, then
+one, chosen by `packages/runner/src/app/startup_order.zig` (`--preset`/`METACODES_PRESET`, then
 the working directory's), by lowering it into the fields the flags naming the
-same route would set (`apps/cli/src/app/presets.zig`); nothing is persisted by using
+same route would set (`packages/runner/src/app/presets.zig`); nothing is persisted by using
 one. A preset written by hand is written back as it was by every other commit
 (`config_doc.Preset.raw`). `"global_default": false` keeps the global selection,
 a Metask sign-in and `.env`'s choice from deciding for any directory: a start
@@ -622,8 +622,18 @@ logout made while a background child refreshes waits for that exchange too. A
 refcounted session handle would let the replacement proceed, but it would put
 two single-flight domains on one refresh-token lineage for the length of the
 refresh; a credential cell shared by the children would still need someone to
-run the exchange under the guard. The wait is as long as the exchange, which
-has no timeout.
+run the exchange under the guard. The wait is as long as the exchange, and
+every exchange ends at a deadline: `HttpExchange` and `MetaskHttpExchange` race
+their POST against `EXCHANGE_TIMEOUT_MS` (30 s, the limit MCP's OAuth requests
+use) in `packages/ai/src/api/deadline_race.zig`, so a token endpoint that accepts the
+connection and never answers, or never finishes the TLS handshake, fails the
+refresh (`RefreshFailed`) when that time is up. Connect, head and body share
+the one deadline. The renewal then sends the current token, a waiting pick or
+sign-in change goes ahead, and callers waiting on the same session's single
+flight get the same failure. The race covers only the HTTP exchange: the new
+tokens are persisted after it returns, never by the task the deadline
+cancels. A deadline that passes after the endpoint has rotated the refresh
+token loses the rotated one, which is why the limit is generous.
 
 The module performs no I/O. The token exchange is a caller-supplied function, so
 every lifecycle test drives a fake exchange and none needs a network;
@@ -1285,7 +1295,7 @@ protocols, and accounts, so a name-only broadcast announces a change an
 out-of-process client cannot tell apart from another. The credential reference
 travels; the secret never does.
 
-`apps/cli/src/repl/model_picker.zig` holds the state machine, `model_picker_view.zig` the
+`packages/runner/src/model_picker.zig` holds the state machine, `model_picker_view.zig` the
 drawing, and `picker_host.zig` performs the commit against the session.
 `zig build test:picker` compiles the first two from a root that reaches the
 provider kernel and the terminal theme and nothing else — the mirror of
@@ -1383,7 +1393,7 @@ session from then on.
 | `packages/ai/src/provider/registry.zig` | the extension point + offer catalog |
 | `packages/ai/src/provider/selection.zig` | `RuntimeSelection`, `RoutePolicy`, resolution, legacy migration |
 | `packages/ai/src/provider/alias.zig` | pinned/floating alias resolution |
-| `apps/cli/src/app/route_strings.zig` | one-generation retention of the live route's strings |
+| `packages/runner/src/app/route_strings.zig` | one-generation retention of the live route's strings |
 | `packages/ai/src/provider/config_doc.zig` | versioned document model and serialization |
 | `packages/ai/src/provider/config_store.zig` | atomic, revisioned, idempotent writer |
 | `packages/ai/src/provider/control_plane.zig` | UI-independent kernel API and event journal |
@@ -1415,7 +1425,7 @@ session from then on.
 | `packages/ai/src/api/provider_login.zig` | the login entry both the CLI and `/login` call: typed refusals, then grant + durable import (#33), or the checked pasted key |
 | `packages/ai/src/api/login_worker.zig` | a prepared login on a worker thread: `AbortSignal` cancellation, bounded `Notify` transcript, atomic state (#67) |
 | `packages/ai/src/api/catalog_fetch.zig` | catalog GET, bounded and status-classified |
-| `apps/cli/src/repl/model_picker.zig` | picker state machine (pure) |
+| `packages/runner/src/model_picker.zig` | picker state machine (pure) |
 | `apps/cli/src/repl/model_picker_view.zig` | picker rendering |
 | `apps/cli/src/repl/picker_host.zig` | commit + rebind against the session |
 | `packages/ai/src/api/auth_header.zig` | transport-side auth materialization |

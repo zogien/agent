@@ -14,12 +14,27 @@ must do about it under `### Migration`.
 
 ### Changed
 
-- AgentCore now carries upstream MetaCodes 0.15.0 (AgentCore 0.18.0,
-  `e125b836`). ABI revision 29 is unchanged.
+- AgentCore now carries upstream MetaCodes `main` through `cf60c7f6`, after
+  0.15.0 and before the change to ABI revision 30. ABI revision 29 is unchanged.
 - Zig hosts can supply OAuth renewal callbacks through
   `AgentJobRegistry.token_renewal` for subagents and
   `SwarmContext.token_renewal` for in-process teammates using Anthropic or
   OpenAI providers.
+
+### Fixed
+
+- After switching to a text-only model, earlier user images are sent as
+  placeholder text. An unsupported image in the current prompt is reported as
+  an invalid request (upstream #1012, fixes #31).
+- Process capture drains output while feeding large input, so an unread stdin
+  no longer defeats cancellation or the timeout (upstream #1011).
+- On Windows, capture and spawnPipes start console programs without opening
+  a console window in GUI hosts (upstream #1025).
+- When AgentCore resolves bundled ripgrep beside the library or executable,
+  Bash jobs append its directory to PATH, preserving the host's search order
+  (upstream #1031).
+- HTTP OAuth token exchanges now have a 30-second default deadline
+  (upstream #1009).
 
 ### Migration
 

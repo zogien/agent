@@ -4,8 +4,7 @@
 //! 401 as an authentication error.
 
 const std = @import("std");
-const cc = @import("cc");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 const fixture = @import("../mcp_http_fixture.zig");
 
 test "MCP HTTP: Classic session, SSE with a server ping, and DELETE on close" {
@@ -353,7 +352,7 @@ test "MCP HTTP: server requests with string ids are answered with those ids, on 
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var buffer: [128]u8 = undefined;
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "strid"),
         }, .{ .spawn = undefined, .startup_timeout_ms = 10_000, .request_timeout_ms = 10_000 });
@@ -407,7 +406,7 @@ test "MCP HTTP: a 404 for an expired session starts a new one and sends the requ
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var buffer: [128]u8 = undefined;
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "expire"),
         }, .{ .spawn = undefined, .startup_timeout_ms = 10_000, .request_timeout_ms = 10_000 });
@@ -485,7 +484,7 @@ test "MCP HTTP: elicitation is declared exactly when the connection has a handle
     const a = std.testing.allocator;
     var buffer: [128]u8 = undefined;
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "elicit"),
         }, .{ .spawn = undefined, .startup_timeout_ms = 10_000, .request_timeout_ms = 10_000 });
@@ -496,7 +495,7 @@ test "MCP HTTP: elicitation is declared exactly when the connection has a handle
     }
     var seen = false;
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "elicit"),
         }, .{
@@ -512,7 +511,7 @@ test "MCP HTTP: elicitation is declared exactly when the connection has a handle
     }
     try std.testing.expect(seen);
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "modern"),
         }, .{ .spawn = undefined, .startup_timeout_ms = 10_000 });
@@ -545,7 +544,7 @@ test "MCP HTTP: an SSE response that polls with fresh priming events is resumed 
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var buffer: [128]u8 = undefined;
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "poll"),
         }, .{ .spawn = undefined, .startup_timeout_ms = 10_000, .request_timeout_ms = 10_000 });
@@ -574,7 +573,7 @@ test "MCP HTTP: resumed SSE streams that bring no new event id give up after thr
     const a = std.testing.allocator;
     var buffer: [128]u8 = undefined;
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "pollstuck"),
         }, .{ .spawn = undefined, .startup_timeout_ms = 10_000, .request_timeout_ms = 10_000 });
@@ -601,7 +600,7 @@ test "MCP HTTP: a session that could not be renewed is renewed before the next r
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var buffer: [128]u8 = undefined;
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "expire"),
         }, .{ .spawn = undefined, .startup_timeout_ms = 10_000, .request_timeout_ms = 10_000 });
@@ -652,7 +651,7 @@ test "MCP HTTP: a renewed session that selects another revision is adopted, not 
     const a = std.testing.allocator;
     var buffer: [128]u8 = undefined;
     {
-        var client = try cc.mcp_client.McpClient.connectHttp(a, .{
+        var client = try core.mcp_client.McpClient.connectHttp(a, .{
             .io = std.testing.io,
             .url = try mock.url(&buffer, "expire"),
         }, .{ .spawn = undefined, .startup_timeout_ms = 10_000, .request_timeout_ms = 10_000 });

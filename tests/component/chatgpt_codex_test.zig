@@ -40,7 +40,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
 

@@ -1,6 +1,6 @@
 const std = @import("std");
 const harness = @import("harness");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 const MockServer = harness.MockServer;
 
 test "MockServer + std.http.Client + EventIterator: text_delta event" {

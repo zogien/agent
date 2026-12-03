@@ -13,7 +13,7 @@
 //!   token) and retries the call.
 
 const std = @import("std");
-const core = @import("metacodes-core");
+const core = @import("test_core");
 const fixture = @import("../mcp_http_fixture.zig");
 
 test "MCP SSE: the endpoint event names where to POST; answers arrive on the stream" {

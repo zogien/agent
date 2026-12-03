@@ -4,7 +4,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 const psync = @import("platform").sync;
 const ppaths = @import("platform").paths;
 
