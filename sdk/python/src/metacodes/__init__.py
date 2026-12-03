@@ -42,7 +42,7 @@ from ._native import (
     candidate_library_paths,
 )
 
-__version__ = "0.17.0+fork.3"
+__version__ = "0.18.0+fork.1"
 
 __all__ = [
     "ABI_REVISION",

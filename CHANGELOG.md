@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.18.0-fork.1 — 2026-12-03
+
 ### Added
 
 - Hosts can enable model-facing progress reminders with
