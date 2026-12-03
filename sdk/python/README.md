@@ -35,6 +35,11 @@ in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
 with preview disabled is rejected. This requires AgentCore ABI revision 30.
 
+Set `metacodes.Runtime(progress_updates=True)` to ask the model for a progress
+note after at least three consecutive tool rounds and ten seconds without
+visible model text. The next model request carries a `[progress update]`
+reminder, at most twice per Run. The option defaults to `False`.
+
 The default tools are `Read`, `Glob` and `Grep`. Pass `tools=["Read"]` for a read-only file viewer without a ripgrep dependency.
 
 ## Session configuration and input

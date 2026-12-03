@@ -284,6 +284,7 @@ export class Session {
 export interface RuntimeOptions {
   processPlugins?: readonly { root: string; layer: 'builtin' | 'personal' | 'project' | 'session' | 'managed' }[];
   enableTeams?: boolean;
+  progressUpdates?: boolean;
   mcpServers?: readonly McpServer[];
   mcpCatalogLimits?: { maxServers: number; maxNamespaceBytes: number; maxIssues: number };
   tools?: string[];

@@ -435,9 +435,12 @@ class Runtime:
         preview: bool = False,
         enable_teams: bool = False,
         process_plugins: Sequence[dict] = (),
+        progress_updates: bool = False,
     ) -> None:
         if not isinstance(preview, bool):
             raise TypeError("preview must be a boolean")
+        if type(progress_updates) is not bool:
+            raise TypeError("progress_updates must be a boolean")
         tools = tuple(dict.fromkeys((*tools, "ExecuteCode"))) if preview else tools
         unknown = [name for name in tools if name not in n.BUILTIN_TOOLS]
         if unknown:
@@ -468,6 +471,7 @@ class Runtime:
         builtin, builtin_count = self._arena.views(self.tools)
         config = n.RuntimeConfig(struct_size=ctypes.sizeof(n.RuntimeConfig))
         config.preview = int(preview)
+        config.progress_updates = progress_updates
         if type(enable_teams) is not bool:
             raise TypeError("enable_teams must be a boolean")
         config.enable_teams = enable_teams
