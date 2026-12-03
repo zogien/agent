@@ -4072,7 +4072,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 29), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 30), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -4612,6 +4612,15 @@ test "L2 invalid Session configuration publishes no handle and diagnostics never
     try std.testing.expectEqual(
         wire.STATUS_INVALID_ARGUMENT,
         api.runtime().create()(&invalid_preview, null, &runtime, &diagnostic),
+    );
+    try std.testing.expect(runtime == null);
+    api.bufferRelease()(&diagnostic);
+
+    var invalid_progress_updates = runtime_config;
+    invalid_progress_updates.progress_updates = 2;
+    try std.testing.expectEqual(
+        wire.STATUS_INVALID_ARGUMENT,
+        api.runtime().create()(&invalid_progress_updates, null, &runtime, &diagnostic),
     );
     try std.testing.expect(runtime == null);
     api.bufferRelease()(&diagnostic);
@@ -8306,7 +8315,8 @@ test "L2 opaque ABI routes Host callbacks and enforces Run admission identifiers
         .mcp_catalog_limits = null,
         .enable_teams = 0,
         .preview = 0,
-        .reserved = [_]u64{0} ** 2,
+        .progress_updates = 0,
+        .reserved = [_]u64{0} ** 1,
     };
     var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
     defer api.bufferRelease()(&diagnostic);
@@ -12570,8 +12580,6 @@ const RunInputProbe = struct {
     session: ?*wire.SessionHandle = null,
     on_stream: []const RunInputSubmission = &.{},
     on_ui: []const RunInputSubmission = &.{},
-    cancel_permission: bool = false,
-    cancelled_provenance: bool = false,
     hook: ?*const fn (*RunInputProbe, u64) void = null,
     /// Sees every known event, for tests that submit at a specific edge.
     event_hook: ?*const fn (*RunInputProbe, u64, sdk.CoreEvent) void = null,
@@ -12584,6 +12592,9 @@ const RunInputProbe = struct {
     adopted_len: usize = 0,
     ui_calls: u32 = 0,
     host_calls: u32 = 0,
+    progress_updates: u64 = 0,
+    host_delay_ms: u32 = 0,
+    cancel_permission: bool = false,
 
     fn mismatch(self: *RunInputProbe, comptime fmt: []const u8, args: anytype) void {
         std.debug.print("run input probe: " ++ fmt ++ "\n", args);
@@ -12622,8 +12633,6 @@ const RunInputProbe = struct {
             .known => |known| known,
             .unknown => return wire.EVENT_CONTINUE,
         };
-        if (value == .permission_provenance and value.permission_provenance.callback_outcome == .user_cancelled)
-            self.cancelled_provenance = true;
         if (self.event_hook) |hook| hook(self, run.run_id, value);
         switch (value) {
             .output_segment_begin => |segment| if (segment.turn == 1 and !self.streamed) {
@@ -12652,7 +12661,10 @@ const RunInputProbe = struct {
             .permission => |value| value,
             else => return wire.UI_FATAL,
         };
-        if (self.cancel_permission) return wire.UI_CANCELLED;
+        if (self.cancel_permission) {
+            self.ui_calls += 1;
+            return wire.UI_CANCELLED;
+        }
         // Input submitted while the approval waits is queued; it never stands
         // in for the answer, which this callback still gives.
         if (!self.ui_submitted) {
@@ -12686,6 +12698,7 @@ const RunInputProbe = struct {
         const self: *RunInputProbe = @ptrCast(@alignCast(raw orelse return wire.HOST_FATAL));
         const result = "host-ok";
         (out_result orelse return wire.HOST_FATAL).* = .{ .ptr = @constCast(result.ptr), .len = result.len };
+        if (self.host_delay_ms != 0) sync.sleepMs(self.host_delay_ms);
         self.host_calls += 1;
         return wire.HOST_OK;
     }
@@ -12728,6 +12741,7 @@ const RunInputFixture = struct {
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         runtime_config.host_tools = &self.host_tools;
         runtime_config.host_tool_count = self.host_tools.len;
+        runtime_config.progress_updates = probe.progress_updates;
         try std.testing.expectEqual(wire.STATUS_OK, self.api.runtime().create()(&runtime_config, null, &self.runtime, &self.diagnostic));
 
         self.allowed = .{sdk.bytesView("HostEcho")};
@@ -12792,31 +12806,105 @@ fn requestBody(server: *harness.MockServer, index: usize) ![]const u8 {
     return captured.body();
 }
 
-test "L2 cancelled permission denies only that tool call" {
+fn silentHostSse(comptime id: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_" ++ id ++ "\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_" ++ id ++ "\",\"name\":\"HostEcho\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\\\"hello\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn fourthRequestAfterSilentRounds(progress_updates: u64) !bool {
+    const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try rootPath(&tmp, &root_buf);
-    const bodies = [_][]const u8{ HOST_SSE, FINAL_SSE, FINAL_SSE };
-    var server = try harness.MockServer.startCassette(&bodies, 0);
+    var server = try harness.MockServer.startCassette(&.{ silentHostSse("silent_1"), silentHostSse("silent_2"), silentHostSse("silent_3"), FINAL_SSE }, 0);
     defer server.stop();
-    const url = try server.urlOwned(std.testing.allocator);
-    defer std.testing.allocator.free(url);
-    var probe = RunInputProbe{ .api = try runInputApi(), .cancel_permission = true };
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var probe = RunInputProbe{
+        .api = try runInputApi(),
+        .progress_updates = progress_updates,
+        .host_delay_ms = 3_500,
+    };
     var fixture: RunInputFixture = undefined;
     try fixture.init(root, url, &probe, null);
     defer fixture.deinit();
 
     var result: wire.RunResultV1 = undefined;
-    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(1, "invoke HostEcho", &result));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(1, "Echo hello through the Host three times", &result));
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
-    try std.testing.expect(probe.cancelled_provenance);
+    try std.testing.expectEqual(@as(u32, 3), probe.host_calls);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    for (0..3) |index| {
+        try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, index), "[progress update]") == null);
+    }
+    return std.mem.indexOf(u8, try requestBody(server, 3), "[progress update]") != null;
+}
+
+test "L2 issue #1046: RuntimeConfigV1.progress_updates sends the progress reminder after silent tool rounds" {
+    try std.testing.expect(try fourthRequestAfterSilentRounds(1));
+    try std.testing.expect(!try fourthRequestAfterSilentRounds(0));
+}
+
+const CancelledPermissionObserver = struct {
+    var denied: bool = false;
+    var user_cancelled: bool = false;
+    var provenance_count: u32 = 0;
+
+    fn observe(_: *RunInputProbe, _: u64, event: sdk.CoreEvent) void {
+        switch (event) {
+            .permission_provenance => |value| {
+                denied = value.decision == .deny;
+                user_cancelled = value.callback_outcome == .user_cancelled;
+                provenance_count += 1;
+            },
+            else => {},
+        }
+    }
+};
+
+test "L2 issue #1024: a permission request the Host cancels denies the call and leaves the Session usable" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ HOST_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    CancelledPermissionObserver.provenance_count = 0;
+    var probe = RunInputProbe{
+        .api = try runInputApi(),
+        .cancel_permission = true,
+        .event_hook = CancelledPermissionObserver.observe,
+    };
+    var fixture: RunInputFixture = undefined;
+    try fixture.init(root, url, &probe, null);
+    defer fixture.deinit();
+
+    var result: wire.RunResultV1 = undefined;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(1, "Call HostEcho with hello", &result));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), probe.ui_calls);
     try std.testing.expectEqual(@as(u32, 0), probe.host_calls);
-    const body = try requestBody(server, 1);
-    try std.testing.expect(std.mem.indexOf(u8, body, "'HostEcho' did not run: an interrupt or a close cancelled its permission request before anyone answered. The user did not decline it; you may offer to ask again.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\\\"recoverable\\\":true") != null);
-    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(2, "continue", &result));
+    try std.testing.expectEqual(@as(u32, 1), CancelledPermissionObserver.provenance_count);
+    try std.testing.expect(CancelledPermissionObserver.denied);
+    try std.testing.expect(CancelledPermissionObserver.user_cancelled);
+
+    const second = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, second, "'HostEcho' did not run: an interrupt or a close cancelled its permission request before anyone answered. The user did not decline it; you may offer to ask again.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\\\"recoverable\\\":true") != null);
+
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(2, "Continue", &result));
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }
 
 test "L2 Revision 20 input submitted during the stream and during a Permission wait joins the next request in order (#270)" {

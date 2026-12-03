@@ -51,7 +51,7 @@ user has another on `PATH`; `RG_BIN` selects a different one.
 |---|---|---|---|
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 29 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 30 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('@zogien/agent-sdk')` ([Node SDK](../sdk/node/README.md)) | Node and Electron main, Windows/macOS/GNU Linux x64 and ARM64 | platform package pairs the prebuilt Node-API 8 addon with its exact AgentCore ABI revision |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -145,7 +145,7 @@ Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
 Child agents inherit the features. Each feature's own selection and permission
 rules still apply. HarnessMM and RSI have independent runtime settings.
-AgentCore ABI revision 29 exposes `RuntimeConfigV1.preview` (0 or 1, default
+AgentCore ABI revision 30 exposes `RuntimeConfigV1.preview` (0 or 1, default
 0), where 1 enables every feature; Python uses `Runtime(preview=True)` and
 Node.js uses `new Runtime({ preview: true })`. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
@@ -955,7 +955,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 29 does not carry them.
+AgentCore revision 30 does not carry them.
 
 ### Permission modes the settings disable
 
@@ -1435,7 +1435,7 @@ The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 (C11/C++17), the `sdk/zig` and `sdk/rust` bindings, one target-specific static
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
-`metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 29,
+`metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
 the exact 80-byte root, all seven mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
@@ -1460,7 +1460,8 @@ edit-and-rerun (`session_control->rewind_to_user_message` and its three refusal 
 config, and the `team` table's `describe` and `poll`), the Workspace Skill
 catalog and its source priorities (`SkillSourceV1.priority` and the query's
 `default_user_source_priority` / `default_workspace_source_priority`, which
-pick one winner among same-scope sources defining one Skill name), process plugins, Host streaming tools, journal profiles,
+pick one winner among same-scope sources defining one Skill name), the
+progress-update reminder for silent tool rounds (`RuntimeConfigV1.progress_updates`, #1046), process plugins, Host streaming tools, journal profiles,
 and the Completion boundary are specified once in
 [AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) and not repeated here.
 
