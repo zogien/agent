@@ -40,7 +40,6 @@
   "runtime_config_v1.mcp_servers": "RuntimeOptions.mcpServers",
   "runtime_config_v1.preview": "RuntimeOptions.preview",
   "runtime_config_v1.progress_updates": "RuntimeOptions.progressUpdates",
-  "runtime_config_v1.reserved": "Runtime.constructor",
   "runtime_config_v1.reserved0": "Runtime.constructor",
   "runtime_config_v1.struct_size": "Runtime.constructor",
   "session_host_config_v1.allowed_tool_count": "SessionOptions.tools",
@@ -66,7 +65,6 @@
   "session_create_config_v1.host": "Session.constructor",
   "session_create_config_v1.model": "Session.constructor",
   "session_create_config_v1.prompt_profile": "SessionOptions.promptProfile",
-  "session_create_config_v1.reserved": "Session.constructor",
   "session_create_config_v1.reserved0": "Session.constructor",
   "session_create_config_v1.struct_size": "Session.constructor",
   "model_capability_v1.image_input_code": "SessionOptions.modelCapabilities",
@@ -441,5 +439,239 @@
   "team_config_v1.reserved": "SessionOptions.team",
   "team_config_v1.role_code": "SessionOptions.team",
   "team_config_v1.struct_size": "SessionOptions.team",
-  "team_config_v1.team_name": "SessionOptions.team"
+  "team_config_v1.team_name": "SessionOptions.team",
+  "agents.list": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.begin_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.cancel_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.complete_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.import_token_response": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.logout": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.poll_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.release_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.status": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "auth.submit_login_input": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "jobs.cancel": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "jobs.describe": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "jobs.list": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "jobs.take_due": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "kg.plan_view": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "kg.status": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "kg.sync": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "mcp.begin_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "mcp.cancel_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "mcp.edit_configuration": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "mcp.list_configuration": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "mcp.logout": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "mcp.poll_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "mcp.release_login": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "mcp.submit_login_input": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "model_price_v1.cache_read_per_mtok": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "model_price_v1.cache_write_per_mtok": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "model_price_v1.input_per_mtok": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "model_price_v1.model": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "model_price_v1.output_per_mtok": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "model_price_v1.reserved": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "model_price_v1.reserved0": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "model_price_v1.struct_size": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "models.list_offers": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "models.resolve_selection": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "models.usage_quota": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "models.validate_selection": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "provider.add_custom": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "provider.describe": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "provider.list": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "provider.probe": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "provider.remove_custom": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "provider.set_default": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime.lock_process_spawn": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime.unlock_process_spawn": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_config_v1.settings": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.install_layout_code": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.kg_service_executable": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.log_file": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.log_level_code": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.log_modules": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.log_stderr_code": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.model_price_count": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.model_prices": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.reserved": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.signal_policy_code": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.state_dir": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.struct_size": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "runtime_settings_v1.telemetry_code": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "session.request_background": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "session.request_background.arg2": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "session.run_shell": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "session_control.reload_hooks": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "session_control.set_run_policy": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "session_create_config_v1.persist_transcript": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "session_create_config_v1.reserved1": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "session_create_config_v1.saved_session_id": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "skill.set_overrides": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "team.deliver_message": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "team.read_inbox": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "teamwork.interview": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "teamwork.prepare": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "teamwork.snapshot": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "teamwork.start": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "transcript.import_session": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "transcript.list_sessions": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "transcript.read_messages": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  },
+  "transcript.resolve_session_id": {
+    "deferred": "Upstream revision 30 additions whose bindings follow separately."
+  }
 }

@@ -11,13 +11,9 @@
 //! session_rules) + Write tool.
 
 const std = @import("std");
+const pfs = @import("platform").fs;
 const harness = @import("harness");
 const core = @import("test_core");
-const fixture = @import("../agent_session_fixture.zig");
-
-const AllowAlways = fixture.AllowAlways(core, core.ui_request);
-const subdir = fixture.subdir;
-const existsUnder = fixture.existsUnder;
 
 const FINAL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_final\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -36,11 +32,58 @@ fn writeToolSse(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         "data: {{\"type\":\"message_stop\"}}\n\n", .{path});
 }
 
+/// Answers every permission prompt with "allow always" and counts them.
+const AllowAlways = struct {
+    prompts: usize = 0,
+
+    fn request(
+        raw: *anyopaque,
+        _: core.session_id.SessionId,
+        _: std.mem.Allocator,
+        req: *const core.ui_request.UiRequest,
+        out: *core.ui_request.UiResponse,
+    ) anyerror!core.ui_request.RequestOutcome {
+        const self: *AllowAlways = @ptrCast(@alignCast(raw));
+        switch (req.*) {
+            .permission => |prompt| {
+                try std.testing.expectEqualStrings("Write", prompt.tool);
+                self.prompts += 1;
+                out.* = .{ .permission = .allow_always };
+                return .answered;
+            },
+            else => return error.UnexpectedUiRequest,
+        }
+    }
+
+    fn requester(self: *AllowAlways) core.agent_session.UiRequester {
+        return .{ .ctx = self, .requestFn = request };
+    }
+};
+
 const Sink = struct {
     fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.ui_event.CoreEvent) bool {
         return true;
     }
 };
+
+/// Forward-slash absolute path of a fresh subdirectory of `tmp` (it is spliced
+/// into JSON string literals, where a Windows backslash is an escape).
+fn subdir(tmp: *std.testing.TmpDir, name: []const u8, buffer: []u8) ![]const u8 {
+    try tmp.dir.createDirPath(std.testing.io, name);
+    var sub = try tmp.dir.openDir(std.testing.io, name, .{});
+    defer sub.close(std.testing.io);
+    const len = try sub.realPath(std.testing.io, buffer);
+    for (buffer[0..len]) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    return buffer[0..len];
+}
+
+fn existsUnder(root: []const u8, relative: []const u8) !bool {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&buf, "{s}/{s}", .{ root, relative });
+    return pfs.exists(path.ptr);
+}
 
 test "L2 AgentSession allow_always holds for its Session only and writes no settings file" {
     const a = std.testing.allocator;
@@ -112,3 +155,5 @@ test "L2 AgentSession allow_always holds for its Session only and writes no sett
     try std.testing.expect(!try existsUnder(workspace, ".claude/settings.json"));
     try std.testing.expect(!try existsUnder(home, ".claude/settings.json"));
 }
+
+// ── The App product keeps its settings-file memory ─────────────────────────

@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("test_core");
+const core = @import("test_core");
 
 const MINIMAL_END_TURN_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -19,7 +19,7 @@ const MINIMAL_END_TURN_SSE =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
-fn drainStream(resp: *cc.client_mod.StreamResponse) !void {
+fn drainStream(resp: *core.client_mod.StreamResponse) !void {
     while (true) {
         const maybe = try resp.next();
         const ev = maybe orelse break;
@@ -31,7 +31,7 @@ fn drainStream(resp: *cc.client_mod.StreamResponse) !void {
     }
 }
 
-// (1) parseArgs:--base-url 填进 Config.base_url。
+// (2) 用 Config.base_url 起 Client(= app.zig:152 的构造)→ 请求打到 mock。
 test "L2 Stage7: Config.base_url → Client 请求打到 mock 端点" {
     const a = std.testing.allocator;
 
@@ -45,11 +45,11 @@ test "L2 Stage7: Config.base_url → Client 请求打到 mock 端点" {
     const io = io_runtime.io();
 
     // 模拟 app.zig:152:Client.initWithBaseUrl(..., config.base_url)
-    const config = cc.types_mod.Config{ .base_url = url, .model = "claude-3-5-haiku-20241022" };
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io, "test-key", config.model, config.base_url);
+    const config = core.types_mod.Config{ .base_url = url, .model = "claude-3-5-haiku-20241022" };
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", config.model, config.base_url);
     defer client.deinit();
 
-    const empty_messages: []const cc.types_mod.ApiMessage = &.{};
+    const empty_messages: []const core.types_mod.ApiMessage = &.{};
     var resp = client.sendMessageStream(empty_messages, null, null) catch |e| {
         std.debug.print("sendMessageStream failed: {s}\n", .{@errorName(e)});
         return error.SkipZigTest;

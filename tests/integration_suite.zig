@@ -14,6 +14,7 @@ test {
     _ = @import("component/agent_session_ui_test.zig");
     _ = @import("component/allowed_tools_test.zig");
     _ = @import("component/answer_queue_test.zig");
+    _ = @import("component/ask_question_cancel_test.zig");
     _ = @import("component/auth_test.zig");
     _ = @import("component/auto_compact_request_test.zig");
     _ = @import("component/background_main_test.zig");
@@ -30,6 +31,7 @@ test {
     _ = @import("component/compound_perm_test.zig");
     _ = @import("component/connection_keepalive_test.zig");
     _ = @import("component/context_window_recovery_test.zig");
+    _ = @import("component/credential_route_scope_test.zig");
     _ = @import("component/delivery_cadence_test.zig");
     _ = @import("component/diagnostics_test.zig");
     _ = @import("component/dialect_matrix_test.zig");
@@ -75,10 +77,12 @@ test {
     _ = @import("component/openai_provider_test.zig");
     _ = @import("component/openai_responses_cli_test.zig");
     _ = @import("component/openai_responses_test.zig");
+    _ = @import("component/openrouter_login_flow_test.zig");
     _ = @import("component/openrouter_login_test.zig");
     _ = @import("component/output_semantics_test.zig");
     _ = @import("component/overrides_test.zig");
     _ = @import("component/permission_name_normalization_test.zig");
+    _ = @import("component/permission_settings_file_test.zig");
     _ = @import("component/permission_unanswered_test.zig");
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/plugin_runtime_test.zig");
@@ -90,6 +94,7 @@ test {
     _ = @import("component/provider_connection_gate_test.zig");
     _ = @import("component/provider_key_login_test.zig");
     _ = @import("component/provider_lifecycle_test.zig");
+    _ = @import("component/provider_login_wire_test.zig");
     _ = @import("component/provider_oauth_login_test.zig");
     _ = @import("component/provider_offer_test.zig");
     _ = @import("component/provider_vtable_test.zig");

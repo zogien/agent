@@ -40,6 +40,7 @@ from ._native import (
     UI_CANCELLED,
     AgentCoreError,
     candidate_library_paths,
+    permission_mode_code,
 )
 
 __version__ = "0.18.0+fork.1"
@@ -69,6 +70,7 @@ __all__ = [
     "UiRequest",
     "candidate_library_paths",
     "stream_tool",
+    "permission_mode_code",
     "tool",
     "__version__",
 ]

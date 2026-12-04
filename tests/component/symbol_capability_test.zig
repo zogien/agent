@@ -18,8 +18,6 @@
 const std = @import("std");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
-const ppaths = @import("platform").paths;
-
 const tools = core.tools;
 const ToolContext = core.tool_context.ToolContext;
 const Service = core.lsp.service.Service;
@@ -255,25 +253,3 @@ test "L2 issue #17: 缺失说明点名二进制(用户知道下一步装什么)"
 // 为什么翻默认:`1515b34` 砍 tree-sitter 后,CodeMap / FindSymbol / Read-outline / Edit 写后
 // 诊断四项能力只剩 LSP 一个来源,opt-in 等于默认降级。真正的启用门(注册 server + 二进制已装
 // + git workspace + root marker + 惰性 spawn)本来就都在,`--lsp` 只是多余的第二重门。
-
-const EnvGuard = struct {
-    allocator: std.mem.Allocator,
-    name: [*:0]const u8,
-    previous: ?[:0]u8,
-
-    fn set(allocator: std.mem.Allocator, name: [*:0]const u8, value: [*:0]const u8) !EnvGuard {
-        const previous = if (std.c.getenv(name)) |raw| try allocator.dupeZ(u8, std.mem.span(raw)) else null;
-        ppaths.setEnv(name, value);
-        return .{ .allocator = allocator, .name = name, .previous = previous };
-    }
-
-    fn restore(self: *EnvGuard) void {
-        if (self.previous) |previous| {
-            ppaths.setEnv(self.name, previous.ptr);
-            self.allocator.free(previous);
-        } else {
-            ppaths.unsetEnv(self.name);
-        }
-        self.* = undefined;
-    }
-};

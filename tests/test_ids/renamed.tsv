@@ -75,3 +75,5 @@
 @src.teamwork	@packages.teamwork.src
 @src.telemetry	@packages.coding.src.telemetry
 @src.util	@packages.base.src.util
+zig:standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool	zig:standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool, and a Runtime that names the navigation tools admits them
+zig:L2 task tools: a process-only tool such as Monitor is still refused	zig:L2 task tools: a process-only tool such as PushNotification is still refused

@@ -75,6 +75,7 @@ static const char *status_name(uint32_t status) {
     case METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE: return "MESSAGE_POSITION_OUT_OF_RANGE";
     case METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE: return "NOT_USER_MESSAGE";
     case METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED: return "MESSAGE_POSITION_COMPACTED";
+    case METASK_AGENTCORE_STATUS_CONFIG_CONFLICT: return "CONFIG_CONFLICT";
     default: return "STATUS_ERROR";
     }
 }
@@ -519,7 +520,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.builtin_tool_count = builtin.count;
     config.host_tools = host_tools;
     config.host_tool_count = buffered_count;
-    config.preview = preview ? 1 : 0;
+    config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
     metask_agentcore_mcp_catalog_limits_v1 limits = {.struct_size = sizeof(limits)};
     metask_agentcore_process_plugin_source_v1 sources[METASK_AGENTCORE_MAX_PROCESS_PLUGIN_SOURCES_V1] = {0};
     metask_agentcore_runtime_plugin_config_v1 plugins = {.struct_size = sizeof(plugins)};

@@ -17,6 +17,30 @@ CONSTANT_GROUPS = (
 )
 
 
+REVISION_30_NODE_DEFERRALS = {
+    f"{table}.{field}"
+    for table, fields in {
+        "agents": "list",
+        "auth": "begin_login cancel_login complete_login import_token_response logout poll_login release_login status submit_login_input",
+        "jobs": "cancel describe list take_due",
+        "kg": "plan_view status sync",
+        "mcp": "begin_login cancel_login edit_configuration list_configuration logout poll_login release_login submit_login_input",
+        "models": "list_offers resolve_selection usage_quota validate_selection",
+        "provider": "add_custom describe list probe remove_custom set_default",
+        "runtime": "lock_process_spawn unlock_process_spawn",
+        "runtime_config_v1": "settings",
+        "session": "request_background run_shell",
+        "session_control": "reload_hooks set_run_policy",
+        "session_create_config_v1": "persist_transcript reserved1 saved_session_id",
+        "skill": "set_overrides",
+        "team": "deliver_message read_inbox",
+        "teamwork": "interview prepare snapshot start",
+        "transcript": "import_session list_sessions read_messages resolve_session_id",
+    }.items()
+    for field in fields.split()
+}
+
+
 def scalar_parameters(table, body, signatures, aggregates):
     keys = set()
     for declaration in body.split(";"):
@@ -172,7 +196,7 @@ def check(root=ROOT):
         for key, target in manifest.items():
             if isinstance(target, dict) and set(target) == {"deferred"}:
                 reason = target["deferred"]
-                if (language == "python" or key not in required_node) and isinstance(reason, str) and reason.strip() and reason != "#14":
+                if (language == "python" or key not in required_node or key in REVISION_30_NODE_DEFERRALS) and isinstance(reason, str) and reason.strip() and reason != "#14":
                     continue
             if not isinstance(target, str) or target not in apis:
                 errors.append(f"{language} {key}: unknown API or invalid deferral {target!r}")

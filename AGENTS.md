@@ -176,8 +176,10 @@ add a preview feature:
   and selecting only a different feature leaves it disabled.
 - Document it in the same change: the feature table in
   [doc/API.md](doc/API.md#preview-features) and `CHANGELOG.md`.
-- The AgentCore ABI has no per-feature selection: `RuntimeConfigV1.preview = 1`
-  enables every feature. Adding one there is an ABI revision.
+- The AgentCore ABI selects features one bit each: `RuntimeConfigV1.preview`
+  has a `METASK_AGENTCORE_PREVIEW_<NAME>` bit per `PreviewFeature`, in enum
+  order (`packages/agentcore/abi_v1.zig` fails to compile otherwise). Adding a
+  feature adds its bit to the header and every SDK, which is an ABI revision.
 
 ## Definition of done
 

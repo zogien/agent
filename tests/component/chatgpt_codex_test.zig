@@ -26,39 +26,20 @@
 //!
 //! - a `/model` pick binds the stored sign-in with the Codex request profile,
 //!   and the next start resolves the stored default and its sign-in.
-//!
-//! Through the real CLI (`METACODES_TEST_CLI_BIN`), with `METACODES_BASE_URL`
-//! on the mock backend:
-//! - `-p` on `--provider chatgpt-codex` signs in with the stored sign-in and
-//!   sends the Codex request profile's headers and body;
-//! - a used-up plan is not retried and says when it resets; a plan without
-//!   Codex is not retried and says so;
-//! - without a sign-in, `-p` says how to sign in and offers no key;
-//! - with no state root and no key, `-p` gives the provider's credential
-//!   help, not a sign-in failure.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("test_core");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
 
 const testing = std.testing;
-const codex = cc.provider_registry.chatgpt_codex;
-const oauth_login = cc.api_oauth_login;
-const provider_login = cc.api_provider_login;
+const codex = core.provider_registry.chatgpt_codex;
+const oauth_login = core.api_oauth_login;
+const provider_login = core.api_provider_login;
 
 const ACCOUNT = "acc-workspace-1";
 const CLIENT = "app_EMoamEEZ73f0CkXaXp7hrann";
-
-const RESPONSES_TEXT_SSE =
-    "event: response.created\n" ++
-    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n" ++
-    "event: response.output_text.delta\n" ++
-    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"ok\"}\n\n" ++
-    "event: response.completed\n" ++
-    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
 
 /// A JWT whose payload is `payload`; header and signature are placeholders,
 /// as nothing here verifies them.
@@ -101,7 +82,7 @@ const Instructions = struct {
         var spins: usize = 0;
         while (spins < 500) : (spins += 1) {
             if (self.url_seen.load(.acquire)) return;
-            cc.util_time.sleepMs(10);
+            core.util_time.sleepMs(10);
         }
         return error.FlowNeverPublishedInstructions;
     }
@@ -120,14 +101,14 @@ const Instructions = struct {
 
 /// Aborts after ten seconds unless told it is done first.
 const Watchdog = struct {
-    signal: cc.util_abort.AbortSignal = cc.util_abort.AbortSignal.init(),
+    signal: core.util_abort.AbortSignal = core.util_abort.AbortSignal.init(),
     done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *Watchdog) void {
         var waited_ms: u32 = 0;
         while (waited_ms < 10_000) : (waited_ms += 10) {
             if (self.done.load(.acquire)) return;
-            cc.util_time.sleepMs(10);
+            core.util_time.sleepMs(10);
         }
         self.signal.abort(.user_interrupt);
     }
@@ -227,24 +208,6 @@ fn expectAbsent(haystack: []const u8, needle: []const u8) !void {
         return error.TestUnexpectedResult;
     }
 }
-
-fn requestLine(captured: harness.CapturedRequest) []const u8 {
-    const end = std.mem.indexOf(u8, captured.raw, "\r\n") orelse captured.raw.len;
-    return captured.raw[0..end];
-}
-
-fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 {
-    var lines = std.mem.splitSequence(u8, captured.raw, "\r\n");
-    while (lines.next()) |line| {
-        if (line.len == 0) break;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), name)) continue;
-        return std.mem.trim(u8, line[colon + 1 ..], " ");
-    }
-    return null;
-}
-
-// ── the sign-in ──────────────────────────────────────────────────────────────
 
 test "L2 chatgpt-codex: the browser sign-in asks for the Codex client on a registered port and stores the workspace" {
     const a = testing.allocator;
@@ -439,6 +402,54 @@ test "L2 chatgpt-codex: a refusal with the right state ends the wait and says wh
 
 // ── the stored sign-in ───────────────────────────────────────────────────────
 
+test "L2 chatgpt-codex: only this route's requests carry the Codex body fields" {
+    const a = testing.allocator;
+    const messages = [_]core.types_mod.ApiMessage{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
+    const dialect = core.api_dialect.dialectFor(.openai, "gpt-6.1-sol");
+    var report = core.json_mod.SerializationReport{};
+    defer report.deinit(a);
+    const codex_body = try core.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, .chatgpt_codex, &report);
+    defer a.free(codex_body);
+    try expectContains(codex_body, "\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]");
+    // No system prompt, yet `instructions` is there.
+    try expectContains(codex_body, "\"instructions\":\"\"");
+    try expectAbsent(codex_body, "max_output_tokens");
+
+    // The same model on an ordinary Responses route gets none of it.
+    const plain_body = try core.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, null, &report);
+    defer a.free(plain_body);
+    try expectAbsent(plain_body, "\"include\"");
+    try expectAbsent(plain_body, "\"instructions\"");
+    // And the built-in OpenAI profile's routes name no request profile.
+    for (core.provider_registry.openai.PROFILE.channels) |channel| {
+        for (channel.routes) |route| try testing.expect(route.request_profile == null);
+    }
+}
+
+// ── through the real CLI ─────────────────────────────────────────────────────
+
+const cleared = [_][*:0]const u8{
+    "METASK_API_KEY",      "OPENAI_API_KEY",     "METACODES_PROVIDER",        "METACODES_MODEL",
+    "METACODES_BASE_URL",  "METASK_GATEWAY_URL", "METACODES_CONFIG_FILE",     "METACODES_AUTH_FILE",
+    "METACODES_OAUTH_DIR", "METASK_SITE_URL",    "METACODES_OPENAI_PROTOCOL",
+};
+
+fn requestLine(captured: harness.CapturedRequest) []const u8 {
+    const end = std.mem.indexOf(u8, captured.raw, "\r\n") orelse captured.raw.len;
+    return captured.raw[0..end];
+}
+
+fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, captured.raw, "\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), name)) continue;
+        return std.mem.trim(u8, line[colon + 1 ..], " ");
+    }
+    return null;
+}
+
 fn writeStoredSignIn(root: *Root, a: std.mem.Allocator, access: []const u8, expires_at: i64) !void {
     try root.tmp.dir.createDirPath(testing.io, "oauth");
     const stored = try std.fmt.allocPrint(a, "{{\"schema_version\":1,\"access_token\":\"{s}\",\"refresh_token\":\"rt-old\",\"token_type\":\"Bearer\",\"expires_at\":{d},\"account_id\":\"" ++ ACCOUNT ++ "\",\"client_id\":\"" ++ CLIENT ++ "\"}}", .{ access, expires_at });
@@ -465,17 +476,17 @@ test "L2 chatgpt-codex: a start refreshes an expired sign-in with the recorded c
     var profile = codex.PROFILE;
     profile.oauth_token_url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/token", .{token_server.port});
 
-    var session = try cc.provider_oauth.Session.initHome(a, root.path, profile.id);
+    var session = try core.provider_oauth.Session.initHome(a, root.path, profile.id);
     defer session.deinit();
     try testing.expect(try session.load());
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var exchange = cc.api_oauth_exchange.HttpExchange{
+    var exchange = core.api_oauth_exchange.HttpExchange{
         .allocator = a,
         .io = io_runtime.io(),
         .endpoint = .{ .token_url = profile.oauth_token_url.?, .client_id = session.clientIdFor(profile.oauth_client_id) },
     };
-    const token = try session.accessToken(cc.util_time.nowUnix(), exchange.exchange());
+    const token = try session.accessToken(core.util_time.nowUnix(), exchange.exchange());
     defer {
         std.crypto.secureZero(u8, token);
         a.free(token);
@@ -491,10 +502,10 @@ test "L2 chatgpt-codex: a start refreshes an expired sign-in with the recorded c
     try expectContains(stored, "\"client_id\":\"" ++ CLIENT ++ "\"");
 
     // A live sign-in is used as it is: no second request.
-    var reloaded = try cc.provider_oauth.Session.initHome(a, root.path, profile.id);
+    var reloaded = try core.provider_oauth.Session.initHome(a, root.path, profile.id);
     defer reloaded.deinit();
     try testing.expect(try reloaded.load());
-    const again = try reloaded.accessToken(cc.util_time.nowUnix(), exchange.exchange());
+    const again = try reloaded.accessToken(core.util_time.nowUnix(), exchange.exchange());
     defer {
         std.crypto.secureZero(u8, again);
         a.free(again);
@@ -510,7 +521,7 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
     defer root.deinit();
     const access = try accessToken(a, ACCOUNT);
     defer a.free(access);
-    try writeStoredSignIn(&root, a, access, cc.util_time.nowUnix() + 86_400);
+    try writeStoredSignIn(&root, a, access, core.util_time.nowUnix() + 86_400);
 
     var revoke_server = try harness.MockServer.startCassette(&.{""}, 0);
     defer revoke_server.stop();
@@ -519,7 +530,7 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
         .url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/revoke", .{revoke_server.port}),
         .body = codex.PROFILE.oauth_revocation.?.body,
     };
-    const revoked = try cc.api_oauth_revoke.forgetStoredLogin(a, root.path, &profile, 10_000);
+    const revoked = try core.api_oauth_revoke.forgetStoredLogin(a, root.path, &profile, 10_000);
     try testing.expect(revoked.removed);
     try testing.expect(revoked.revoke == .revoked);
 
@@ -533,32 +544,8 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
     try expectAbsent(revoke.raw, access);
 
     // Nothing stored any more: nothing is sent.
-    const empty = try cc.api_oauth_revoke.forgetStoredLogin(a, root.path, &profile, 10_000);
+    const empty = try core.api_oauth_revoke.forgetStoredLogin(a, root.path, &profile, 10_000);
     try testing.expect(!empty.removed);
     try testing.expect(empty.revoke == .nothing_stored);
     try testing.expectEqual(@as(usize, 1), revoke_server.requestCount());
-}
-
-test "L2 chatgpt-codex: only this route's requests carry the Codex body fields" {
-    const a = testing.allocator;
-    const messages = [_]cc.types_mod.ApiMessage{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
-    const dialect = cc.api_dialect.dialectFor(.openai, "gpt-6.1-sol");
-    var report = cc.json_mod.SerializationReport{};
-    defer report.deinit(a);
-    const codex_body = try cc.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, .chatgpt_codex, &report);
-    defer a.free(codex_body);
-    try expectContains(codex_body, "\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]");
-    // No system prompt, yet `instructions` is there.
-    try expectContains(codex_body, "\"instructions\":\"\"");
-    try expectAbsent(codex_body, "max_output_tokens");
-
-    // The same model on an ordinary Responses route gets none of it.
-    const plain_body = try cc.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, null, &report);
-    defer a.free(plain_body);
-    try expectAbsent(plain_body, "\"include\"");
-    try expectAbsent(plain_body, "\"instructions\"");
-    // And the built-in OpenAI profile's routes name no request profile.
-    for (cc.provider_registry.openai.PROFILE.channels) |channel| {
-        for (channel.routes) |route| try testing.expect(route.request_profile == null);
-    }
 }
