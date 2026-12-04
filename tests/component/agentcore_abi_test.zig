@@ -22128,12 +22128,19 @@ test "L2 run policy: background_job_notifications makes the Run wait for a backg
     defer a.free(url);
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
     const callbacks = eventCallbacks(null, acceptEvent);
+    // Each policy gets its own job registry. A job from the default-policy
+    // run can still exit after that run has returned.
+    {
+        var default_host: SessionHost = undefined;
+        try default_host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+        defer default_host.deinit();
+        _ = try default_host.run("start it");
+        try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    }
+
     var host: SessionHost = undefined;
     try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
-
-    _ = try host.run("start it");
-    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 
     _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"background_job_notifications\":true}"));
     const waited = try host.run("start it and wait");
