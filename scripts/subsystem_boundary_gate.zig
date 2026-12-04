@@ -35,8 +35,7 @@
 //! The last rule is a ratchet for #445: `serve` and `--web` are to become
 //! transports over `packages/session/src/core/session_host.zig`, so no file under `apps/cli/src/daemon/`
 //! or `apps/cli/src/web/` may drive the kernel by importing `packages/coding/src/core/agent_loop.zig`.
-//! `HOST_KERNEL`'s baseline names the files that still do; like the library's,
-//! it may only shrink.
+//! `HOST_KERNEL`'s baseline is empty: both run through `HostedSession` now.
 //!
 //! The application side reaches the lower packages through one named module,
 //! `metacodes-internal`, rooted at `src/internal.zig`. Each use names the file

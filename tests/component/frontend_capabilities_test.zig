@@ -1,6 +1,13 @@
-//! L2: a capability declaration (doc/WIRE_PROTOCOL.md §2) changes what a
-//! frontend is asked. A real AgentSession against a mock provider exercises
-//! AskUserQuestion and Write permission through HostedSession.
+//! L2: a frontend's capability frame (doc/WIRE_PROTOCOL.md §2) changes what
+//! it is asked. Two Hosts, each driven the way its frontend drives it:
+//!
+//! - the bundled HTTP surface (`WebServer` + `WebBackend`) over loopback. The
+//!   test is the browser: it POSTs the frame, reads `/events` and answers
+//!   `/respond`, while a tool asks for custom UIs through
+//!   `ToolContext.requestUiCustom`.
+//! - `SessionHost`, a real AgentSession against a MockServer provider:
+//!   AskUserQuestion and a Write permission prompt, routed by the frame the
+//!   Host handed to `HostedSession.declareCapabilities`.
 //!
 //! Every request is shown both ways: announced and answered while the
 //! frontend renders it (or never declared), and `ui_request_unavailable`
@@ -13,11 +20,9 @@ const std = @import("std");
 const harness = @import("harness");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
+const pnet = @import("platform").net;
 
 const EventJournal = core.event_journal.EventJournal;
-
-// ── journal helpers ──────────────────────────────────────────────────────────
-
 /// Waits until `needle` occurs in at least `count` journal lines.
 fn waitFor(journal: *EventJournal, needle: []const u8, count: usize) !void {
     var waited: u64 = 0;
@@ -41,6 +46,60 @@ fn countLines(journal: *EventJournal, needle: []const u8) !usize {
         if (std.mem.indexOf(u8, line, needle) != null) seen += 1;
     }
     return seen;
+}
+
+fn request(a: std.mem.Allocator, port: u16, method: []const u8, path: []const u8, body: []const u8, until: ?[]const u8) ![]u8 {
+    const raw = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ method, path, body.len, body });
+    defer a.free(raw);
+    const deadline = core.util_time.nowMs() + 10_000;
+    const conn = pnet.connectLoopback(port) catch return error.ConnectFailed;
+    defer pnet.closeSocket(conn);
+    pnet.setRecvTimeoutMs(conn, 500);
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        const n = pnet.send(conn, raw[pos..]);
+        if (n > 0) {
+            pos += @intCast(n);
+        } else if (n == 0 or !pnet.recvRetriable() or core.util_time.nowMs() > deadline) {
+            return error.WriteFailed;
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var chunk: [4096]u8 = undefined;
+    while (core.util_time.nowMs() <= deadline) {
+        const n = pnet.recv(conn, &chunk);
+        if (n == 0) break;
+        if (n < 0) {
+            if (!pnet.recvRetriable()) break;
+            continue;
+        }
+        try out.appendSlice(a, chunk[0..@intCast(n)]);
+        if (until) |u| {
+            if (std.mem.indexOf(u8, out.items, u) != null) break;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// `ToolContext.requestUiCustom` through `requester`; the answer is
+/// testing.allocator's.
+fn ask(requester: core.ui_request.UiRequester, kind: []const u8) ![]u8 {
+    return askReporting(requester, kind, null);
+}
+
+/// `ask`, also handing back (testing.allocator's) the error detail the model
+/// would read when the request fails.
+fn askReporting(requester: core.ui_request.UiRequester, kind: []const u8, detail_out: ?*?[]u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var detail: ?[]const u8 = null;
+    const ctx = core.tool_context.ToolContext{ .allocator = arena.allocator(), .ui_requester = requester, .error_detail = &detail };
+    const answer = ctx.requestUiCustom(arena.allocator(), kind, "{\"clips\":[1,2]}") catch |err| {
+        if (detail_out) |out| out.* = if (detail) |text| try std.testing.allocator.dupe(u8, text) else null;
+        return err;
+    };
+    return std.testing.allocator.dupe(u8, answer);
 }
 
 const ASK_SSE =

@@ -11,7 +11,7 @@
 //! - describeBash 按 ctx.include_git 增删 Git 协议段。
 //! - 只读 agent(ctx.isReadonlyAgent)的 Bash 描述加只读提醒。
 //!
-//! 工具描述原文与 prompt 的耦合守卫见 apps/cli/tests/component/prompt_tool_coupling_test.zig。
+//! 工具描述原文与 prompt 的耦合守卫见 tests/component/prompt_tool_coupling_test.zig。
 
 const std = @import("std");
 const PromptContext = @import("prompt_context.zig").PromptContext;
@@ -137,12 +137,14 @@ pub fn describeCodeMap(allocator: std.mem.Allocator, ctx: *const PromptContext) 
     });
 }
 
-pub const BashHost = enum { posix_sh, git_bash, windows_shell };
+pub const BashHost = enum { posix_sh, git_bash, busybox, windows_shell };
 
 fn hostBash() BashHost {
+    const kind = shell_mod.detectBashTool().kind;
+    if (kind == .busybox) return .busybox;
     if (@import("builtin").os.tag != .windows) return .posix_sh;
-    return switch (shell_mod.detectBashTool().kind) {
-        .sh, .bash => .git_bash,
+    return switch (kind) {
+        .sh, .bash, .busybox => .git_bash,
         .powershell, .cmd => .windows_shell,
     };
 }
@@ -160,6 +162,7 @@ pub fn describeBashFor(allocator: std.mem.Allocator, ctx: *const PromptContext, 
 
     try out.writeAll(switch (host) {
         .posix_sh => "Run a shell command through /bin/sh. Use portable shell syntax, or invoke a specific interpreter when the task requires it.",
+        .busybox => "Run a shell command through the bundled BusyBox sh (ash). Use POSIX sh syntax; bash arrays and process substitution are not available. grep, sed, awk, find and the other common tools are BusyBox applets with fewer options than their GNU versions. On Windows, write paths with forward slashes (`C:/Users/me/project`).",
         .git_bash => "Run a shell command through Git Bash on Windows. Use bash syntax, not PowerShell or cmd. Write Windows paths with forward slashes (`C:/Users/me/project`) or as `/c/Users/me/project`, and discard output with `/dev/null`, not `NUL`.",
         .windows_shell => "Run a Windows shell command. Use PowerShell syntax when PowerShell is installed; the fallback shell is cmd.exe.",
     });
@@ -301,6 +304,18 @@ test "describeBashFor: Git Bash gets bash syntax and the POSIX search fallback" 
     try std.testing.expect(std.mem.indexOf(u8, windows_shell, "PowerShell syntax") != null);
     try std.testing.expect(std.mem.indexOf(u8, windows_shell, "Git Bash") == null);
     try std.testing.expect(std.mem.indexOf(u8, windows_shell, "grep -rnF") == null);
+}
+
+test "describeBashFor: the bundled BusyBox gets POSIX sh syntax and names its limits" {
+    const a = std.testing.allocator;
+    const ctx = PromptContext{};
+    const busybox = try describeBashFor(a, &ctx, .busybox);
+    defer a.free(busybox);
+    try std.testing.expect(std.mem.indexOf(u8, busybox, "BusyBox sh (ash)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, busybox, "process substitution") != null);
+    try std.testing.expect(std.mem.indexOf(u8, busybox, "grep -rnF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, busybox, "Select-String") == null);
+    try std.testing.expect(std.mem.indexOf(u8, busybox, "Git Bash") == null);
 }
 
 test "describeBashFor points searches at Grep and Glob when they are registered" {

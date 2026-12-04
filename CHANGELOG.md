@@ -12,6 +12,37 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Changed
+
+- AgentCore follows upstream MetaCodes main through `08667ccf`. ABI revision
+  30 is still unreleased upstream.
+- C, Zig and Rust hosts can configure process-wide runtime settings and
+  serialize child-process creation. They can manage authentication, providers,
+  model offers, MCP configuration and login, skills and custom agents. New
+  tables expose saved-session transcripts and import, background jobs, project
+  knowledge graphs and Teamwork. Session operations include shell requests,
+  backgrounding, run policy and hook reloads.
+- Node and Python recognize the expanded layout and shared permission-mode
+  names. Their high-level bindings for the new administrative tables,
+  settings and session controls are deferred. Boolean preview options select
+  all preview bits, and the existing progress reminder option is preserved.
+- The Bash tool can use BusyBox beside the host executable if POSIX
+  `/bin/sh` or Windows Git Bash is unavailable. SDK archives and npm packages
+  omit BusyBox. Windows continues to PowerShell or cmd when both are absent.
+
+### Fixed
+
+- MCP `ttlMs` controls when to fetch the tool list again. A zero or negative
+  TTL marks the list stale immediately. Its tools remain selectable and
+  callable until a refresh replaces the catalog (upstream #1091).
+
+### Migration
+
+- Replace the native library, header and SDK together. Both layouts report
+  ABI revision 30. The root grew from 80 bytes in 0.18.0-fork.1 to 144 bytes,
+  and the last reserved runtime configuration word now holds `settings`.
+  The old header's compatibility check rejects the new root at discovery.
+
 ## 0.18.0-fork.1 — 2026-12-03
 
 ### Added

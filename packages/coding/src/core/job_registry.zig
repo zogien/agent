@@ -487,11 +487,11 @@ pub const JobRegistry = struct {
 
         // 走可移植 platform/process.spawnToFiles(POSIX fork+dup2 / Windows CreateProcessW NO_WINDOW
         // + _get_osfhandle 把落盘 fd 转 HANDLE)。可移植 shell(复刻 codex):POSIX /bin/sh -c;
-        // Windows Git Bash 优先,否则原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
+        // Windows Git Bash 优先,其次附带的 busybox,再次原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
         const shell = shell_mod.detectBashTool();
         const cmd_z = try shell_mod.wrapCommand(self.allocator, shell, command);
         defer self.allocator.free(cmd_z);
-        var argv: [6]?[*:0]const u8 = undefined;
+        var argv: shell_mod.ExecArgs = undefined;
         shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
         var env_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer env_arena.deinit();
@@ -576,6 +576,54 @@ pub const JobRegistry = struct {
             if (j.status == .running and std.mem.eql(u8, j.owner.asSlice(), owner.asSlice())) n += 1;
         }
         return n;
+    }
+
+    pub const BackgroundView = struct {
+        id: [12]u8,
+        monitor: bool,
+        status: JobStatus,
+        exit_code: ?i32,
+        started_ms: util_time.Millis,
+        ended_ms: ?util_time.Millis,
+        command_preview: []const u8,
+        stdout_path: ?[]const u8,
+        stderr_path: ?[]const u8,
+    };
+
+    pub fn backgroundJobsForOwner(self: *JobRegistry, allocator: std.mem.Allocator, owner: SessionId) ![]BackgroundView {
+        self.lock();
+        defer self.unlock();
+        self.reapExitedLocked();
+        var views: std.ArrayList(BackgroundView) = .empty;
+        errdefer views.deinit(allocator);
+        for (self.jobs.items) |*entry| {
+            if (entry.retention != .background or !std.mem.eql(u8, &entry.owner.bytes, &owner.bytes)) continue;
+            try views.append(allocator, backgroundView(entry));
+        }
+        return views.toOwnedSlice(allocator);
+    }
+
+    pub fn backgroundJobForOwner(self: *JobRegistry, id: []const u8, owner: SessionId) ?BackgroundView {
+        self.lock();
+        defer self.unlock();
+        self.reapExitedLocked();
+        const entry = self.getPtrLocked(id) orelse return null;
+        if (entry.retention != .background or !std.mem.eql(u8, &entry.owner.bytes, &owner.bytes)) return null;
+        return backgroundView(entry);
+    }
+
+    fn backgroundView(entry: *const JobEntry) BackgroundView {
+        return .{
+            .id = entry.id,
+            .monitor = entry.kind == .monitor,
+            .status = entry.status,
+            .exit_code = entry.exit_code,
+            .started_ms = entry.started_ms,
+            .ended_ms = entry.ended_ms,
+            .command_preview = entry.command_preview,
+            .stdout_path = if (entry.spool_released) null else entry.stdout_path,
+            .stderr_path = if (entry.spool_released) null else entry.stderr_path,
+        };
     }
 
     /// 非阻塞 reap：对所有 running job waitpid(WNOHANG)，把已退出的状态更新。
@@ -1186,6 +1234,20 @@ fn readSpoolFrom(allocator: std.mem.Allocator, path: []const u8, offset: u64, ma
         filled += @intCast(n);
     }
     return allocator.realloc(out, filled);
+}
+
+pub const SpoolTail = struct {
+    bytes: []u8,
+    total: u64,
+};
+
+pub fn readSpoolTailAlloc(allocator: std.mem.Allocator, path: []const u8, max: usize) !SpoolTail {
+    const total = spoolFileSize(path) catch |err| switch (err) {
+        error.OpenFailed => return .{ .bytes = try allocator.alloc(u8, 0), .total = 0 },
+        else => return err,
+    };
+    const start = total -| max;
+    return .{ .bytes = try readSpoolFrom(allocator, path, start, @intCast(total - start)), .total = total };
 }
 
 fn spoolFileSize(path: []const u8) !u64 {

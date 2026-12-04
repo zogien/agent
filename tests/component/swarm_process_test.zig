@@ -1,17 +1,19 @@
 //! L2 组件测试:SW6 进程外 teammate(单元/隔离面)。
 //!  A CLI 解析:--teammate --agent-name/--team-name/--parent-session-id/--teammate-cwd → config。
 //!  B worktree 隔离:createWorktree/removeWorktree 真 git(临时 repo)。
-//! 完整 lead→fork+exec 真 metacodes --teammate→处理消息 e2e 归 SW7 进程 e2e harness——
-//! 在带 live MockServer 线程的组件测试里 fork() 多线程进程不安全,须用干净的进程 harness。
+//! 交 key、--base-url 的用例经 forkExecTeammateAt 起真的 metacodes --teammate:fork 与 execve 之间
+//! 子进程只做 async-signal-safe 调用,live MockServer 的线程不碍事。真 lead 起 teammate 的完整 e2e
+//! 在 tests/tty/cases/test_teammate_process_route.py。
 
 const std = @import("std");
-const cc = @import("test_core");
+const builtin = @import("builtin");
+const core = @import("test_core");
 const pfs = @import("platform").fs; // 可移植文件 IO(std.c.open 的 O 在 Windows 是 void)
 
-const tp = cc.swarm_teammate_process;
-const team = cc.swarm_team;
-const swctx = cc.swarm_context;
-const test_session = cc.session_id.SessionId.fromSlice("0123456789abcdef01234567").?;
+const tp = core.swarm_teammate_process;
+const team = core.swarm_team;
+const swctx = core.swarm_context;
+const test_session = core.session_id.SessionId.fromSlice("0123456789abcdef01234567").?;
 
 // DI mock spawn:不真 fork,记录被传的 params + 返回假 pid。验证 lead-spawn 接线。
 var g_mock_name: [64]u8 = undefined;
@@ -49,10 +51,10 @@ fn mockSawFlag(needle: []const u8) bool {
 test "L2 SW6 D: 无 worktree base 时 lead-spawn 接线(登记 member=process + 追踪,mock fork)" {
     const a = std.testing.allocator;
     var home_buf: [256]u8 = undefined;
-    const home = cc.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-spawn");
-    defer cc.util_fs.testing.rmrfBestEffort(home);
+    const home = core.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-spawn");
+    defer core.util_fs.testing.rmrfBestEffort(home);
     var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
-    try cc.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
+    try core.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
     var tf = team.TeamFile{ .allocator = a, .name = try a.dupe(u8, "proj"), .lead_agent_id = try a.dupe(u8, "team-lead@proj"), .lead_session_id = try a.dupe(u8, test_session.asSlice()) };
     defer tf.deinit();
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -83,10 +85,10 @@ test "L2 SW6 D: 无 worktree base 时 lead-spawn 接线(登记 member=process + 
 test "L2 SW6 D2: 保留名 team-lead 不能 spawn 进程外" {
     const a = std.testing.allocator;
     var home_buf: [256]u8 = undefined;
-    const home = cc.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-res");
-    defer cc.util_fs.testing.rmrfBestEffort(home);
+    const home = core.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-res");
+    defer core.util_fs.testing.rmrfBestEffort(home);
     var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
-    try cc.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
+    try core.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
     var tf = team.TeamFile{ .allocator = a, .name = try a.dupe(u8, "proj"), .lead_agent_id = try a.dupe(u8, "team-lead@proj"), .lead_session_id = try a.dupe(u8, test_session.asSlice()) };
     defer tf.deinit();
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -99,10 +101,10 @@ test "L2 SW6 D2: 保留名 team-lead 不能 spawn 进程外" {
 test "L2 SW6: process teammate rejects a parent session different from swarm routing" {
     const a = std.testing.allocator;
     var home_buf: [256]u8 = undefined;
-    const home = cc.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-session");
-    defer cc.util_fs.testing.rmrfBestEffort(home);
+    const home = core.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-session");
+    defer core.util_fs.testing.rmrfBestEffort(home);
     var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
-    try cc.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
+    try core.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
     var tf = team.TeamFile{ .allocator = a, .name = try a.dupe(u8, "proj"), .lead_agent_id = try a.dupe(u8, "team-lead@proj"), .lead_session_id = try a.dupe(u8, test_session.asSlice()) };
     defer tf.deinit();
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -123,9 +125,9 @@ test "L2 SW6 B: worktree 隔离 create + remove(真 git)" {
     const a = std.testing.allocator;
     // 临时 git repo。
     var root_buf: [256]u8 = undefined;
-    const root = cc.util_fs.testing.uniqueDir(&root_buf, "cc-zig-sw6-wt");
-    defer cc.util_fs.testing.rmrfBestEffort(root);
-    try cc.util_fs.mkdirParents(root);
+    const root = core.util_fs.testing.uniqueDir(&root_buf, "cc-zig-sw6-wt");
+    defer core.util_fs.testing.rmrfBestEffort(root);
+    try core.util_fs.mkdirParents(root);
     // git init + 一个 commit(worktree add 需至少一个 ref)。
     if (!runGit(a, root, &.{ "init", "-q" })) return error.SkipZigTest;
     _ = runGit(a, root, &.{ "config", "user.email", "t@t" });
@@ -144,20 +146,20 @@ test "L2 SW6 B: worktree 隔离 create + remove(真 git)" {
     // createWorktree(在 root 里跑 git;wt 路径在 root 外)。
     var wt_buf: [200]u8 = undefined;
     const wt = try std.fmt.bufPrint(&wt_buf, "{s}-wt", .{root});
-    defer cc.util_fs.testing.rmrfBestEffort(wt);
+    defer core.util_fs.testing.rmrfBestEffort(wt);
     // git worktree 需在 repo 内执行——用 chdir。测试进程 chdir(单线程,安全)。
     var cwd_z: [200:0]u8 = undefined;
     @memcpy(cwd_z[0..root.len], root);
     cwd_z[root.len] = 0;
     const saved = savedCwd();
-    _ = pfs.chdir(&cwd_z);
+    _ = std.c.chdir(&cwd_z);
     defer restoreCwd(saved);
 
     tp.createWorktree(a, wt, "teammate-bob", "HEAD", root, null) catch return error.SkipZigTest;
     // worktree 目录存在(README 被 checkout)。
     var rb: [256:0]u8 = undefined;
     const rp = try std.fmt.bufPrintZ(&rb, "{s}/README", .{wt});
-    try std.testing.expect(cc.platform_fs.exists(rp.ptr));
+    try std.testing.expect(core.platform_fs.exists(rp.ptr));
     // 锁定 worktree 会让单 --force 删除失败。严格 API 必须传播失败且
     // 保留磁盘事实，不能像旧 best-effort wrapper 一样虚报已清理。
     try std.testing.expect(runGit(a, root, &.{ "worktree", "lock", wt }));
@@ -165,15 +167,16 @@ test "L2 SW6 B: worktree 隔离 create + remove(真 git)" {
         error.WorktreeRemoveFailed,
         tp.removeWorktreeStrict(a, wt, root, null),
     );
-    try std.testing.expect(cc.platform_fs.exists(rp.ptr));
+    try std.testing.expect(core.platform_fs.exists(rp.ptr));
     try std.testing.expect(runGit(a, root, &.{ "worktree", "unlock", wt }));
     try tp.removeWorktreeStrict(a, wt, root, null);
-    try std.testing.expect(!cc.platform_fs.exists(rp.ptr));
+    try std.testing.expect(!core.platform_fs.exists(rp.ptr));
 }
 
 var cwd_save_buf: [std.fs.max_path_bytes]u8 = undefined;
 fn savedCwd() []const u8 {
-    return pfs.getCwd(&cwd_save_buf) orelse "";
+    const p = std.c.getcwd(&cwd_save_buf, cwd_save_buf.len) orelse return "";
+    return std.mem.span(@as([*:0]const u8, @ptrCast(p)));
 }
 fn restoreCwd(saved: []const u8) void {
     if (saved.len == 0) return;
@@ -181,7 +184,7 @@ fn restoreCwd(saved: []const u8) void {
     if (saved.len >= z.len) return;
     @memcpy(z[0..saved.len], saved);
     z[saved.len] = 0;
-    _ = pfs.chdir(&z);
+    _ = std.c.chdir(&z);
 }
 
 fn runGit(a: std.mem.Allocator, cwd: []const u8, args: []const []const u8) bool {
@@ -197,7 +200,7 @@ fn runGit(a: std.mem.Allocator, cwd: []const u8, args: []const []const u8) bool 
     argv.append(a, (a.dupeZ(u8, cwd) catch return false).ptr) catch return false;
     for (args) |ar| argv.append(a, (a.dupeZ(u8, ar) catch return false).ptr) catch return false;
     argv.append(a, null) catch return false;
-    const common = cc.tools_common;
+    const common = core.tools_common;
     const out = common.spawnCaptureWithStderrTimed(argv.items, a, null, 15_000, null, common.MAX_SPAWN_CAPTURE_BYTES, null) catch return false;
     defer a.free(out.stdout);
     defer a.free(out.stderr);
@@ -221,7 +224,7 @@ test "L2 SW6 F7: 进程外 teammate 先等死再收尸——已死收掉,存活�
         .worktree_path = try a.dupe(u8, ""),
         .repo = try a.dupe(u8, ""),
     });
-    cc.util_time.sleepMs(100); // 让子进程退净成 zombie
+    core.util_time.sleepMs(100); // 让子进程退净成 zombie
     try std.testing.expectEqual(@as(usize, 0), sw.reapDeadProcessTeammates());
     try std.testing.expectEqual(@as(usize, 0), sw.process_teammates.items.len);
     // 已收尸:再 waitpid 返 -1(ECHILD),无僵尸残留。
@@ -232,7 +235,7 @@ test "L2 SW6 F7: 进程外 teammate 先等死再收尸——已死收掉,存活�
     const live_pid = std.c.fork();
     if (live_pid == 0) {
         // 子进程:睡等信号(默认 SIGTERM 动作=终止)。nanosleep 是 async-signal-safe。
-        while (true) cc.util_time.sleepMs(1000);
+        while (true) core.util_time.sleepMs(1000);
     }
     try std.testing.expect(live_pid > 0);
     try sw.process_teammates.append(a, .{
@@ -253,9 +256,9 @@ test "L2: lead LSP and preview settings reach the teammate process" {
     // 在进程边界上漏掉,而进程外 teammate 恰恰是资源开销最该被尊重的地方。
     const a = std.testing.allocator;
     var home_buf: [256]u8 = undefined;
-    const home = cc.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-nolsp");
-    defer cc.util_fs.testing.rmrfBestEffort(home);
-    const Features = cc.types_mod.PreviewFeatures;
+    const home = core.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-nolsp");
+    defer core.util_fs.testing.rmrfBestEffort(home);
+    const Features = core.types_mod.PreviewFeatures;
     for ([_]struct { lsp: bool, preview: Features, flag: ?[]const u8 }{
         .{ .lsp = true, .preview = .none, .flag = null },
         .{ .lsp = true, .preview = .all, .flag = "--preview=execute_code,teamwork,comment_guard,background_watchdog,monitor_events" },
@@ -264,7 +267,7 @@ test "L2: lead LSP and preview settings reach the teammate process" {
     }) |scenario| {
         // 每轮重建:lead 的 sw.deinit() 会做 orphan 清理删掉整个 team 目录。
         var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
-        try cc.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
+        try core.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
         var tf = team.TeamFile{ .allocator = a, .name = try a.dupe(u8, "proj"), .lead_agent_id = try a.dupe(u8, "team-lead@proj"), .lead_session_id = try a.dupe(u8, test_session.asSlice()) };
         defer tf.deinit();
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -304,11 +307,11 @@ fn expectMockFlags(expected: []const []const u8) !void {
 test "L2: the arguments the host adds for a process teammate follow the lead's own flags, and none come without a host" {
     const a = std.testing.allocator;
     var home_buf: [256]u8 = undefined;
-    const home = cc.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-hostargs");
-    defer cc.util_fs.testing.rmrfBestEffort(home);
+    const home = core.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-hostargs");
+    defer core.util_fs.testing.rmrfBestEffort(home);
     for ([_]bool{ true, false }) |with_host| {
         var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
-        try cc.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
+        try core.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
         var tf = team.TeamFile{ .allocator = a, .name = try a.dupe(u8, "proj"), .lead_agent_id = try a.dupe(u8, "team-lead@proj"), .lead_session_id = try a.dupe(u8, test_session.asSlice()) };
         defer tf.deinit();
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -334,10 +337,10 @@ test "L2: the arguments the host adds for a process teammate follow the lead's o
 test "L2: a process teammate's inbox holds its Task prompt from the lead once it is spawned" {
     const a = std.testing.allocator;
     var home_buf: [256]u8 = undefined;
-    const home = cc.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-prompt");
-    defer cc.util_fs.testing.rmrfBestEffort(home);
+    const home = core.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-prompt");
+    defer core.util_fs.testing.rmrfBestEffort(home);
     var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
-    try cc.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
+    try core.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
     var tf = team.TeamFile{ .allocator = a, .name = try a.dupe(u8, "proj"), .lead_agent_id = try a.dupe(u8, "team-lead@proj"), .lead_session_id = try a.dupe(u8, test_session.asSlice()) };
     defer tf.deinit();
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -348,7 +351,7 @@ test "L2: a process teammate's inbox holds its Task prompt from the lead once it
     _ = try tp.spawnTeammateProcess(&sw, "worker", "Count the files under src/", "", "", "", "0123456789abcdef01234567", null, &mockSpawn, true, .{});
 
     var inbox_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var unread = try cc.swarm_mailbox.readUnread(a, team.inboxPath(home, "proj", "worker", &inbox_buf));
+    var unread = try core.swarm_mailbox.readUnread(a, team.inboxPath(home, "proj", "worker", &inbox_buf));
     defer unread.deinit();
     try std.testing.expectEqual(@as(usize, 1), unread.items.items.len);
     const message = unread.items.items[0];
@@ -356,4 +359,53 @@ test "L2: a process teammate's inbox holds its Task prompt from the lead once it
     try std.testing.expectEqualStrings("Count the files under src/", message.text);
     try std.testing.expectEqualStrings(test_session.asSlice(), message.session_id.?);
     try std.testing.expectEqualStrings(sw.senderLease().asSlice(), message.lease_id.?);
+}
+
+const BareRouteHost = struct {
+    flags: []const []const u8,
+
+    fn append(ctx: *anyopaque, arena: std.mem.Allocator, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+        const self: *BareRouteHost = @ptrCast(@alignCast(ctx));
+        for (self.flags) |flag| try out.append(arena, try arena.dupe(u8, flag));
+    }
+};
+
+test "L2: a Task's model reaches a process teammate only on a route that names its provider or endpoint, and is refused before anything starts otherwise" {
+    const a = std.testing.allocator;
+    var home_buf: [256]u8 = undefined;
+    const home = core.util_fs.testing.uniqueDir(&home_buf, "cc-zig-sw6-task-model-pin");
+    defer core.util_fs.testing.rmrfBestEffort(home);
+    const Case = struct { host: []const []const u8, spawned: bool };
+    for ([_]Case{
+        .{ .host = &.{ "--model", "lead-model", "--reasoning-effort", "high" }, .spawned = false },
+        .{ .host = &.{}, .spawned = false },
+        .{ .host = &.{ "--provider", "metask", "--model", "lead-model" }, .spawned = true },
+        .{ .host = &.{ "--model", "lead-model", "--base-url", "http://127.0.0.1:9" }, .spawned = true },
+    }) |case| {
+        var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+        try core.util_fs.mkdirParents(team.teamDirPath(home, "proj", &dirbuf));
+        var tf = team.TeamFile{ .allocator = a, .name = try a.dupe(u8, "proj"), .lead_agent_id = try a.dupe(u8, "team-lead@proj"), .lead_session_id = try a.dupe(u8, test_session.asSlice()) };
+        defer tf.deinit();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const config_path = team.configPath(home, "proj", &pbuf);
+        try team.save(a, &tf, config_path);
+        var sw = swctx.SwarmContext{ .allocator = a, .session = test_session, .state_root = home, .team_sanitized = try a.dupe(u8, "proj") };
+        defer sw.deinit();
+        var host: BareRouteHost = .{ .flags = case.host };
+        sw.teammate_args = .{ .ctx = &host, .appendFn = BareRouteHost.append };
+
+        g_mock_flags_len = 0;
+        const spawned = tp.spawnTeammateProcess(&sw, "worker", "", "", "", "", test_session.asSlice(), null, &mockSpawn, true, .{ .model = "gpt-4o" });
+        var saved = team.load(a, config_path) orelse return error.TeamConfigMissing;
+        defer saved.deinit();
+        if (case.spawned) {
+            _ = try spawned;
+            try std.testing.expect(mockSawFlag("gpt-4o"));
+            try std.testing.expect(saved.findMember("worker") != null);
+        } else {
+            try std.testing.expectError(error.TaskModelNeedsLeadProvider, spawned);
+            try std.testing.expectEqual(@as(usize, 0), g_mock_flags_len);
+            try std.testing.expect(saved.findMember("worker") == null);
+        }
+    }
 }

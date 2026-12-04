@@ -12,7 +12,6 @@
 const std = @import("std");
 const harness = @import("harness");
 const core = @import("test_core");
-const failure_fixture = @import("../openai_responses_failure.zig");
 
 const agent_loop = core.agent_loop;
 const openai = core.api_openai;
@@ -53,6 +52,14 @@ const RESPONSES_INCOMPLETE_SSE =
     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"partial\"}\n\n" ++
     "event: response.incomplete\n" ++
     "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_4\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":9}}}\n\n";
+
+const RESPONSES_FAILED_SSE =
+    "event: response.failed\n" ++
+    "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_5\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n";
+
+const RESPONSES_ERROR_SSE =
+    "event: error\n" ++
+    "data: {\"type\":\"error\",\"code\":\"rate_limited\",\"message\":\"slow down\",\"param\":null,\"sequence_number\":1}\n\n";
 
 const RESPONSES_ESCAPED_TEXT_SSE =
     "event: response.output_text.delta\n" ++
@@ -494,16 +501,40 @@ test "Responses(d): response.incomplete reason=max_output_tokens → stopReason=
 // 服务端声明的失败是答复,不是断连:RequestFailed 只留给流中途断连(stream.zig
 // midStreamReadError 的名字约定),agent_loop 据此不为它兜底重发。
 
-test "Responses(e): response.failed 与流级 error 事件都上抛 ApiError,并记 API 错误帧现场" {
-    for (failure_fixture.cases) |failure| {
-        var capture: core.api_model_error.Capture = .{};
-        const scope = core.api_model_error.Scope.enter(&capture);
-        defer scope.exit();
-        try failure_fixture.expectApiError(core.api_openai.OpenAIClient, core.types_mod.ApiMessage, failure.sse);
+test "Responses(e): response.failed 与流级 error 事件都上抛 ApiError,并记 API error frame 现场" {
+    const a = std.testing.allocator;
+    const cassettes = [_][]const u8{ RESPONSES_FAILED_SSE, RESPONSES_ERROR_SSE };
+    for (cassettes) |sse| {
+        var srv = try harness.MockServer.startCassette(&[_][]const u8{sse}, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
 
-        var detail: core.api_model_error.Detail = undefined;
-        capture.finish(&detail);
-        try std.testing.expectEqualStrings(failure.message, detail.view().message);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = initResponsesClient(a, io_rt.io(), "gpt-5.2", url);
+        defer client.deinit();
+
+        const p = client.provider();
+        const msgs = [_]core.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
+        };
+        var handle = p.sendStream(&msgs, null, null, null, null, null, "") catch |e| {
+            std.debug.print("responses failed-case sendStream failed: {s}\n", .{@errorName(e)});
+            return error.SkipZigTest;
+        };
+        defer handle.deinit();
+
+        var out = DrainResult{};
+        defer out.deinit(a);
+        var last: [core.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        _ = core.api_last_error.take(&last);
+        try std.testing.expectError(error.ApiError, drainAll(a, &handle, &out));
+        const detail = core.api_last_error.take(&last) orelse return error.TestExpectedLastError;
+        try std.testing.expect(std.mem.startsWith(u8, detail, "API error frame: "));
+        // The server's own words reach the user: the nested error of response.failed,
+        // or the event itself for a stream-level error.
+        try std.testing.expect(std.mem.indexOf(u8, detail, "boom") != null or std.mem.indexOf(u8, detail, "slow down") != null);
     }
 }
 
@@ -811,7 +842,7 @@ test "Responses(k): 文本与两个 function_call 交错流,分槽 call_id/argum
     try std.testing.expectEqual(core.api_stream.StopReason.tool_use, handle.stopReason());
 }
 
-// ── (i) reasoning 续传:store:false 下的推理状态原样回传(issue #23)──────────
+// ── flag/env 面:--openai-protocol 解析(声明=接线)────────────────────────────
 
 /// `needle` 在 `haystack` 中出现的次数(重叠不计)。
 fn countOccurrences(haystack: []const u8, needle: []const u8) usize {

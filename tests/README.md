@@ -31,7 +31,7 @@ zig build test:integration-monolithic # 聚合 L2/L3 单进程对照
 zig build test:eval              # harness 评估框架(Python 合同测试 + 原生零付费 smoke)
 zig build test:platform          # 可移植平台抽象层(fork 子进程的测试另需 METACODES_PROC_TEST=1)
 zig build test:mem               # 记忆系统 L2(隔离)
-zig build test:lsp               # LSP 子系统(隔离)
+zig build test:lsp               # lsp 包的内联测试;属于 test:units
 zig build agentcore:test         # AgentCore 二进制 ABI v1 测试
 zig build dev                    # 编译 Debug SDK 动态库
 zig build dev:full               # 编译 Debug SDK 动态库并安装 TinyKG

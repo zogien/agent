@@ -109,7 +109,7 @@ const lower_package_deps = [lower_packages.len][]const []const u8{
     &.{ "base", "ai", "guard" },
     &.{ "base", "ai", "kernel", "guard" },
     &.{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry" },
-    &.{ "base", "ai", "kernel", "guard", "coding" },
+    &.{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding" },
     &.{ "base", "ai", "kernel", "guard", "coding" },
 };
 const PackageModules = [lower_packages.len]*std.Build.Module;
@@ -178,8 +178,7 @@ fn addPackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) v
 fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module) void {
     const modules = packageModules(b, false);
     for (modules, lower_packages) |dependency, name| {
-        if (std.mem.eql(u8, name, "teamwork") or
-            std.mem.eql(u8, name, "lsp") or
+        if (std.mem.eql(u8, name, "lsp") or
             std.mem.eql(u8, name, "jev") or
             std.mem.eql(u8, name, "telemetry")) continue;
         mod.addImport(b.fmt("metacodes-{s}", .{name}), dependency);
@@ -434,7 +433,7 @@ fn tinyKgBinaryInput(b: *std.Build, target: std.Target) TinyKgBinaryInput {
     return .{ .explicit = .{ .path = resolved_path, .sha256 = resolved_sha256 } };
 }
 
-const StagedTinyKg = struct {
+pub const StagedTinyKg = struct {
     install_step: *std.Build.Step,
     artifact: std.Build.LazyPath,
     installed_path: []const u8,
@@ -450,7 +449,7 @@ const StagedTinyKgd = struct {
     source_sha256: []const u8,
 };
 
-fn wireTinyKgTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKg) void {
+pub fn wireTinyKgTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKg) void {
     const tinykg = staged orelse return;
     run.step.dependOn(tinykg.install_step);
     run.setEnvironmentVariable("METACODES_TEST_TINYKG_BIN", tinykg.installed_path);
@@ -1341,6 +1340,7 @@ pub fn build(b: *std.Build) void {
         .test_core_mod = test_core_mod,
         .tinykg_stage_step = tinykg_stage_step,
         .sandbox_helper_exe = sandbox_helper_exe,
+        .tinykg = staged_tinykg,
         .http_status_gate_step = http_status_gate_step,
     });
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;
@@ -1738,6 +1738,19 @@ pub fn build(b: *std.Build) void {
     contract_mod.addImport("agentcore_h", agentcore_h.createModule());
     contract_mod.addImport("agentcore_binary", b.createModule(.{ .root_source_file = b.path("scripts/agentcore_binary.zig") }));
     contract_mod.addImport("agentcore-sdk", agentcore_sdk_mod);
+    const projection_mod = b.createModule(.{
+        .root_source_file = b.path("tests/contract/agentcore_projection.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    projection_mod.addImport("agentcore_h", agentcore_h.createModule());
+    projection_mod.addImport("agentcore-sdk", agentcore_sdk_mod);
+    const projection_test = addRecordedTest(b, .{
+        .name = "agentcore-projection",
+        .root_module = projection_mod,
+    });
+    b.step("test:agentcore-projection", "Compare the C projection with the normative Zig ABI schema").dependOn(&addTestRunArtifact(b, projection_test).step);
     addPlatform(b, contract_mod);
     const contract_test = addRecordedTest(b, .{
         .name = "contract",

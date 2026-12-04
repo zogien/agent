@@ -1,12 +1,20 @@
-//! Core event backend contracts for mock and plain-text writers.
+//! L2 组件测试:UI 解耦协议 + backend(阶段 A)。
+//!
+//! 两部分:
+//! 1. **Mock backend**(收 CoreEvent 进 ArrayList)+ 事件序列断言——证明"换 UI
+//!    后端"真可行(plan §可测试性:agent_loop 未来能用 mock backend 纯测)。
+//! 2. **TuiBackend 适配**:emit(CoreEvent) → 断言 RenderRegion 状态变化;
+//!    poll(MsgQueue/AbortSignal) → 断言产出对应 UiEvent。
+//!
+//! 全内存级:RenderRegion 用 /dev/null fd 构造,generating=false 故 emit 不触发
+//! 终端 IO(只改 ui 状态)。
 
 const std = @import("std");
 const testing = std.testing;
-const cc = @import("test_core");
-
-const ui_event = cc.ui_event;
-const ui_backend = cc.ui_backend;
-const abort = cc.util_abort;
+const core = @import("test_core");
+const ui_event = core.ui_event;
+const ui_backend = core.ui_backend;
+const abort = core.util_abort;
 
 const CoreEvent = ui_event.CoreEvent;
 const UiEvent = ui_event.UiEvent;
@@ -86,7 +94,11 @@ test "mock backend: poll 按序产出 UiEvent" {
     try testing.expect(be.pollEvent(S) == null); // 耗尽返 null
 }
 
-const writer_backend = cc.writer_backend;
+// ---------------------------------------------------------------------------
+// Part 2:TuiBackend 适配 —— emit → RenderRegion 状态,poll → UiEvent。
+// ---------------------------------------------------------------------------
+
+const writer_backend = core.writer_backend;
 
 const CaptureSink = struct {
     buf: std.ArrayList(u8) = .empty,

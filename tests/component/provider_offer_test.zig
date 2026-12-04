@@ -16,11 +16,11 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("test_core");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 
-const Slug = cc.provider_ids.Slug;
-const ProviderRegistry = cc.provider_registry.ProviderRegistry;
+const Slug = core.provider_ids.Slug;
+const ProviderRegistry = core.provider_registry.ProviderRegistry;
 
 const MINIMAL_END_TURN_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -41,7 +41,7 @@ const MINIMAL_RESPONSES_SSE =
     "event: response.completed\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":1}}}\n\n";
 
-fn drainAnthropic(response: *cc.client_mod.StreamResponse) void {
+fn drainAnthropic(response: *core.client_mod.StreamResponse) void {
     while (true) {
         const maybe = response.next() catch break;
         const event = maybe orelse break;
@@ -74,12 +74,12 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
 /// captured downstream request.
 fn captureAnthropicRequest(
     server: *harness.MockServer,
-    route: *const cc.provider_startup.StartupRoute,
+    route: *const core.provider_startup.StartupRoute,
     secret: []const u8,
 ) !harness.CapturedRequest {
     var io_runtime = @import("platform").signal.threadedIo(std.testing.allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(
+    var client = core.client_mod.Client.initWithBaseUrl(
         std.testing.allocator,
         io_runtime.io(),
         secret,
@@ -89,7 +89,7 @@ fn captureAnthropicRequest(
     client.auth_scheme = route.auth_scheme;
     defer client.deinit();
 
-    const empty: []const cc.types_mod.ApiMessage = &.{};
+    const empty: []const core.types_mod.ApiMessage = &.{};
     var response = client.sendMessageStream(empty, null, null) catch return error.SkipZigTest;
     drainAnthropic(&response);
     response.deinit();
@@ -111,7 +111,7 @@ test "L2: the GLM China Anthropic route reaches its own endpoint, path, and mode
 
     var registry = try ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = "zai-coding-plan",
         .channel = "cn-anthropic",
         .model = "glm-5.3",
@@ -121,7 +121,7 @@ test "L2: the GLM China Anthropic route reaches its own endpoint, path, and mode
     var route = outcome.route;
     defer route.deinit();
 
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.anthropic, route.transport);
+    try std.testing.expectEqual(core.types_mod.ProviderKind.anthropic, route.transport);
     const captured = try captureAnthropicRequest(server, &route, "zai-plan-secret");
 
     try std.testing.expect(std.mem.indexOf(u8, requestLine(captured), "/api/anthropic/v1/messages") != null);
@@ -141,7 +141,7 @@ test "L2: the GLM OpenAI-wire route reaches the coding-plan path with the OpenAI
 
     var registry = try ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = "glm",
         .channel = "cn-openai",
         .model = "glm-5.3",
@@ -151,12 +151,12 @@ test "L2: the GLM OpenAI-wire route reaches the coding-plan path with the OpenAI
     var route = outcome.route;
     defer route.deinit();
 
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.openai, route.transport);
-    try std.testing.expectEqual(cc.types_mod.OpenAIProtocol.chat_completions, route.openai_protocol);
+    try std.testing.expectEqual(core.types_mod.ProviderKind.openai, route.transport);
+    try std.testing.expectEqual(core.types_mod.OpenAIProtocol.chat_completions, route.openai_protocol);
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.api_openai.OpenAIClient.init(
+    var client = core.api_openai.OpenAIClient.init(
         a,
         io_runtime.io(),
         "zai-plan-secret",
@@ -167,8 +167,8 @@ test "L2: the GLM OpenAI-wire route reaches the coding-plan path with the OpenAI
     client.auth_scheme = route.auth_scheme;
     defer client.deinit();
 
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = client.provider().sendStream(&messages, null, null, null, null, null, "") catch
         return error.SkipZigTest;
@@ -192,29 +192,29 @@ test "L2: the general Z.AI surface is rejected before any request exists" {
     const a = std.testing.allocator;
     var registry = try ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = "zai-coding-plan",
         .channel = "cn-openai",
         .base_url = "https://open.bigmodel.cn/api/paas/v4",
     });
     try std.testing.expect(outcome == .failure);
     try std.testing.expectEqual(
-        cc.provider_profile.EndpointError.ForbiddenEndpointPath,
+        core.provider_profile.EndpointError.ForbiddenEndpointPath,
         outcome.failure.endpoint_rejected,
     );
 }
 
 // ── relay identity ───────────────────────────────────────────────────────────
 
-const RELAY_MODELS = [_]cc.provider_profile.ModelEntry{.{
+const RELAY_MODELS = [_]core.provider_profile.ModelEntry{.{
     .request_model_id = "relay-glm-pro",
     .display_name = "GLM-5.3",
     .canonical_model_id = "zai/glm-5.3",
     .upstream_model_id = "glm-5.3",
 }};
-const RELAY_ROUTES = [_]cc.provider_profile.ProtocolRoute{.{ .protocol = .anthropic_messages }};
-const RELAY_KINDS = [_]cc.provider_credential.CredentialKind{.api_key};
-const RELAY_ALIASES = [_]cc.provider_credential.EnvAlias{
+const RELAY_ROUTES = [_]core.provider_profile.ProtocolRoute{.{ .protocol = .anthropic_messages }};
+const RELAY_KINDS = [_]core.provider_credential.CredentialKind{.api_key};
+const RELAY_ALIASES = [_]core.provider_credential.EnvAlias{
     .{ .name = "RELAY_A_KEY", .kind = .api_key, .canonical = true },
 };
 
@@ -227,7 +227,7 @@ test "L2: a relay shows the canonical model while sending its own request id" {
 
     var registry = try ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
-    const channels = [_]cc.provider_profile.ChannelDescriptor{.{
+    const channels = [_]core.provider_profile.ChannelDescriptor{.{
         .id = Slug.lit("channel-1"),
         .display_name = "Relay A",
         .base_url = origin,
@@ -247,11 +247,11 @@ test "L2: a relay shows the canonical model while sending its own request id" {
 
     var catalog = try registry.buildCatalog(a, .{ .only_provider = Slug.lit("relay-a") });
     defer catalog.deinit();
-    var kernel = cc.provider_control_plane.Kernel.init(a, &catalog);
+    var kernel = core.provider_control_plane.Kernel.init(a, &catalog);
     defer kernel.deinit();
 
     // What every UI sees.
-    var view: std.ArrayList(cc.provider_control_plane.OfferSummary) = .empty;
+    var view: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer view.deinit(a);
     const page = try kernel.modelList(.{}, .{}, a, &view);
     try std.testing.expectEqual(@as(usize, 1), page.offers.len);
@@ -259,7 +259,7 @@ test "L2: a relay shows the canonical model while sending its own request id" {
     try std.testing.expectEqualStrings("zai/glm-5.3", page.offers[0].canonical_model_id.?);
 
     // What actually goes on the wire.
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{ .provider = "relay-a" });
+    const outcome = try core.provider_startup.resolve(a, &registry, .{ .provider = "relay-a" });
     var route = outcome.route;
     defer route.deinit();
     const captured = try captureAnthropicRequest(server, &route, "relay-secret");
@@ -270,12 +270,12 @@ test "L2: a relay shows the canonical model while sending its own request id" {
 
 // ── credentials ──────────────────────────────────────────────────────────────
 
-const XKEY_ROUTES = [_]cc.provider_profile.ProtocolRoute{.{ .protocol = .anthropic_messages }};
-const XKEY_MODELS = [_]cc.provider_profile.ModelEntry{.{
+const XKEY_ROUTES = [_]core.provider_profile.ProtocolRoute{.{ .protocol = .anthropic_messages }};
+const XKEY_MODELS = [_]core.provider_profile.ModelEntry{.{
     .request_model_id = "vendor-m1",
     .display_name = "Vendor M1",
 }};
-const XKEY_KINDS = [_]cc.provider_credential.CredentialKind{.api_key};
+const XKEY_KINDS = [_]core.provider_credential.CredentialKind{.api_key};
 
 test "L2: the provider's declared auth scheme changes the real downstream header" {
     const a = std.testing.allocator;
@@ -286,7 +286,7 @@ test "L2: the provider's declared auth scheme changes the real downstream header
 
     var registry = try ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
-    const channels = [_]cc.provider_profile.ChannelDescriptor{.{
+    const channels = [_]core.provider_profile.ChannelDescriptor{.{
         .id = Slug.lit("only"),
         .display_name = "Vendor",
         .base_url = origin,
@@ -302,7 +302,7 @@ test "L2: the provider's declared auth scheme changes the real downstream header
         .auth = .{ .api_key_header = "x-api-key" },
     });
 
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{ .provider = "xkey-vendor" });
+    const outcome = try core.provider_startup.resolve(a, &registry, .{ .provider = "xkey-vendor" });
     var route = outcome.route;
     defer route.deinit();
     const captured = try captureAnthropicRequest(server, &route, "vendor-secret");
@@ -318,7 +318,7 @@ test "L2: a credential cannot cross provider boundaries and never reaches a UI s
     defer registry.deinit();
     var catalog = try registry.buildCatalog(a, .{ .only_provider = Slug.lit("zai-coding-plan") });
     defer catalog.deinit();
-    var reference_buffer: [cc.provider_ids.MAX_SLUG_LEN]u8 = undefined;
+    var reference_buffer: [core.provider_ids.MAX_SLUG_LEN]u8 = undefined;
 
     const Env = struct {
         pairs: []const [2][]const u8,
@@ -331,7 +331,7 @@ test "L2: a credential cannot cross provider boundaries and never reaches a UI s
 
     // A Metask key in the environment must not authenticate a Z.AI route.
     var metask_only = Env{ .pairs = &.{.{ "METASK_API_KEY", "metask-secret" }} };
-    try std.testing.expectError(error.MissingCredentials, cc.provider_runtime_binding.bindOffer(
+    try std.testing.expectError(error.MissingCredentials, core.provider_runtime_binding.bindOffer(
         &registry,
         &catalog.items()[0],
         .{ .env = .{ .ctx = @ptrCast(&metask_only), .getFn = Env.get } },
@@ -341,7 +341,7 @@ test "L2: a credential cannot cross provider boundaries and never reaches a UI s
 
     // Any documented Z.AI alias works, and the resolved reference is secret free.
     var glm = Env{ .pairs = &.{.{ "GLM_API_KEY", "zai-secret" }} };
-    const binding = try cc.provider_runtime_binding.bindOffer(
+    const binding = try core.provider_runtime_binding.bindOffer(
         &registry,
         &catalog.items()[0],
         .{ .env = .{ .ctx = @ptrCast(&glm), .getFn = Env.get } },
@@ -352,9 +352,9 @@ test "L2: a credential cannot cross provider boundaries and never reaches a UI s
     try std.testing.expect(std.mem.indexOf(u8, binding.credential_ref.id.slice(), "zai-secret") == null);
 
     // The client-facing view carries the reference id, never the material.
-    var kernel = cc.provider_control_plane.Kernel.init(a, &catalog);
+    var kernel = core.provider_control_plane.Kernel.init(a, &catalog);
     defer kernel.deinit();
-    var view: std.ArrayList(cc.provider_control_plane.OfferSummary) = .empty;
+    var view: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer view.deinit(a);
     const page = try kernel.modelList(.{}, .{}, a, &view);
     for (page.offers) |summary| {
@@ -371,18 +371,18 @@ test "L2: two clients read the same catalog and selection from one kernel" {
     defer registry.deinit();
     var catalog = try registry.buildCatalog(a, .{});
     defer catalog.deinit();
-    var kernel = cc.provider_control_plane.Kernel.init(a, &catalog);
+    var kernel = core.provider_control_plane.Kernel.init(a, &catalog);
     defer kernel.deinit();
 
     // "TUI" commits a session selection.
-    var tui_target: ?*const cc.provider_offer.ModelOffer = null;
+    var tui_target: ?*const core.provider_offer.ModelOffer = null;
     for (catalog.items()) |*candidate| {
         if (candidate.channel_id.eqlText("global-anthropic") and
             std.mem.eql(u8, candidate.request_model_id, "glm-5.3")) tui_target = candidate;
     }
     const commit = kernel.selectionCommit(
         .{ .request_id = 7 },
-        cc.provider_selection.RuntimeSelection.pinned(
+        core.provider_selection.RuntimeSelection.pinned(
             tui_target.?.offer_id,
             tui_target.?.offer_revision,
             .session,
@@ -392,7 +392,7 @@ test "L2: two clients read the same catalog and selection from one kernel" {
     try std.testing.expect(commit == .committed);
 
     // "Web UI" reads the same kernel: same current offer, same event stream.
-    var web_buffer: std.ArrayList(cc.provider_control_plane.OfferSummary) = .empty;
+    var web_buffer: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer web_buffer.deinit(a);
     const web_view = try kernel.modelList(
         .{ .request_id = 8 },
@@ -409,12 +409,12 @@ test "L2: two clients read the same catalog and selection from one kernel" {
     try std.testing.expect(described.is_current);
     try std.testing.expectEqualStrings("global", described.region.?);
 
-    var events: std.ArrayList(cc.provider_control_plane.ControlPlaneEvent) = .empty;
+    var events: std.ArrayList(core.provider_control_plane.ControlPlaneEvent) = .empty;
     defer events.deinit(a);
     const replay = try kernel.replayEvents(0, a, &events);
     try std.testing.expect(!replay.gap);
     try std.testing.expectEqual(
-        cc.provider_control_plane.EventType.runtime_selection_changed,
+        core.provider_control_plane.EventType.runtime_selection_changed,
         replay.events[replay.events.len - 1].event_type,
     );
 }
@@ -427,7 +427,7 @@ test "L2: two clients read the same catalog and selection from one kernel" {
 /// resolved by the CRT against the process's current drive.
 var fixture_root_buf: [512]u8 = undefined;
 fn fixtureRoot() [:0]const u8 {
-    return cc.util_fs.testing.perPidDir(&fixture_root_buf, "cc-zig-provider-l2");
+    return core.util_fs.testing.perPidDir(&fixture_root_buf, "cc-zig-provider-l2");
 }
 
 /// `<root>/<name>/config.json`; the store creates the parent directories itself.
@@ -483,7 +483,7 @@ fn readWholeFile(a: std.mem.Allocator, path: []const u8) ![]u8 {
 
 const AddProvider = struct {
     id: Slug,
-    fn run(ctx: *anyopaque, document: *cc.provider_config_doc.Document) anyerror!void {
+    fn run(ctx: *anyopaque, document: *core.provider_config_doc.Document) anyerror!void {
         const self: *AddProvider = @ptrCast(@alignCast(ctx));
         try document.upsertProvider(.{ .id = self.id, .credential_ref = Slug.lit("cred-1") });
     }
@@ -496,7 +496,7 @@ test "L2: config commits are atomic, revisioned, and idempotent on retry" {
     removeTempDir(path);
     defer removeTempDir(path);
 
-    var store = try cc.provider_config_store.Store.initPath(a, path);
+    var store = try core.provider_config_store.Store.initPath(a, path);
     defer store.deinit();
 
     var add_metask = AddProvider{ .id = Slug.lit("metask") };
@@ -547,7 +547,7 @@ test "L2: an injected crash leaves the previous complete document intact" {
     removeTempDir(path);
     defer removeTempDir(path);
 
-    var store = try cc.provider_config_store.Store.initPath(a, path);
+    var store = try core.provider_config_store.Store.initPath(a, path);
     defer store.deinit();
 
     var add_metask = AddProvider{ .id = Slug.lit("metask") };
@@ -557,8 +557,8 @@ test "L2: an injected crash leaves the previous complete document intact" {
     });
 
     var add_zai = AddProvider{ .id = Slug.lit("zai-coding-plan") };
-    for ([_]cc.provider_config_store.CrashPoint{ .after_temp_write, .before_rename }) |point| {
-        var crashing = try cc.provider_config_store.Store.initPath(a, path);
+    for ([_]core.provider_config_store.CrashPoint{ .after_temp_write, .before_rename }) |point| {
+        var crashing = try core.provider_config_store.Store.initPath(a, path);
         defer crashing.deinit();
         crashing.crash_after = point;
         try std.testing.expectError(error.CrashInjected, crashing.commit(.{
@@ -585,7 +585,7 @@ test "L2: a durable selection survives a reload and does not clobber other keys"
 
     // Another writer's document already exists.
     const dir = std.fs.path.dirname(path).?;
-    try cc.fs_util.mkdirParents(dir);
+    try core.fs_util.mkdirParents(dir);
     {
         const path_z = try a.dupeZ(u8, path);
         defer a.free(path_z);
@@ -604,11 +604,11 @@ test "L2: a durable selection survives a reload and does not clobber other keys"
     defer catalog.deinit();
     const target = catalog.items()[0];
 
-    var store = try cc.provider_config_store.Store.initPath(a, path);
+    var store = try core.provider_config_store.Store.initPath(a, path);
     defer store.deinit();
-    const result = try cc.provider_config_store.setGlobalSelection(
+    const result = try core.provider_config_store.setGlobalSelection(
         &store,
-        cc.provider_selection.RuntimeSelection.pinned(target.offer_id, target.offer_revision, .global),
+        core.provider_selection.RuntimeSelection.pinned(target.offer_id, target.offer_revision, .global),
         null,
         "commit-1",
     );
@@ -626,7 +626,7 @@ test "L2: a durable selection survives a reload and does not clobber other keys"
     try std.testing.expect(std.mem.indexOf(u8, bytes, "claude-sonnet-4-6") != null);
 
     // And the restored selection still resolves to the same route.
-    const resolution = try cc.provider_selection.resolve(&catalog, reloaded.global_selection.?);
+    const resolution = try core.provider_selection.resolve(&catalog, reloaded.global_selection.?);
     try std.testing.expectEqualStrings(target.endpoint_ref, resolution.primary().endpoint_ref);
 }
 
@@ -639,7 +639,7 @@ test "L2: an idempotent retry is recognized after intervening commits" {
     removeTempDir(path);
     defer removeTempDir(path);
 
-    var store = try cc.provider_config_store.Store.initPath(a, path);
+    var store = try core.provider_config_store.Store.initPath(a, path);
     defer store.deinit();
 
     var add_metask = AddProvider{ .id = Slug.lit("metask") };
@@ -680,14 +680,14 @@ test "L2: an endpoint carrying a credential is refused before it reaches any sur
     defer registry.deinit();
     // A `user@host` base URL would put the secret into ModelOffer.endpoint_ref,
     // and from there into model.list, events, and setup output.
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = "zai-coding-plan",
         .channel = "cn-openai",
         .base_url = "https://sk-live-secret@relay.internal/api/coding/paas/v4",
     });
     try std.testing.expect(outcome == .failure);
     try std.testing.expectEqual(
-        cc.provider_profile.EndpointError.CredentialInEndpoint,
+        core.provider_profile.EndpointError.CredentialInEndpoint,
         outcome.failure.endpoint_rejected,
     );
     const text = try outcome.failure.message(a);
@@ -702,12 +702,12 @@ test "L2: --offer and --channel may not contradict each other" {
     var catalog = try registry.buildCatalog(a, .{ .only_provider = Slug.lit("zai-coding-plan") });
     defer catalog.deinit();
 
-    var anthropic_offer: ?cc.provider_ids.OfferId = null;
+    var anthropic_offer: ?core.provider_ids.OfferId = null;
     for (catalog.items()) |candidate| {
         if (candidate.channel_id.eqlText("cn-anthropic")) anthropic_offer = candidate.offer_id;
     }
     const rendered = anthropic_offer.?.render();
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = "zai",
         .channel = "cn-openai",
         .offer_id = &rendered,
@@ -721,14 +721,6 @@ test "L2: --offer and --channel may not contradict each other" {
 
 // ── restart: a durable selection is what the next process actually routes to ──
 
-fn setEnvZ(name: [*:0]const u8, value: [*:0]const u8) void {
-    @import("platform").paths.setEnv(name, value);
-}
-
-fn unsetEnvZ(name: [*:0]const u8) void {
-    @import("platform").paths.unsetEnv(name);
-}
-
 test "L2: a stored pin the catalog no longer offers is never silently remapped" {
     const a = std.testing.allocator;
     const path = try tempConfigPath(a, "stale-pin");
@@ -736,12 +728,12 @@ test "L2: a stored pin the catalog no longer offers is never silently remapped" 
     removeTempDir(path);
     defer removeTempDir(path);
 
-    var store = try cc.provider_config_store.Store.initPath(a, path);
+    var store = try core.provider_config_store.Store.initPath(a, path);
     defer store.deinit();
-    const missing = cc.provider_ids.OfferId{ .digest = @splat(0x5A) };
-    _ = try cc.provider_config_store.setGlobalSelection(
+    const missing = core.provider_ids.OfferId{ .digest = @splat(0x5A) };
+    _ = try core.provider_config_store.setGlobalSelection(
         &store,
-        cc.provider_selection.RuntimeSelection.pinned(missing, 1, .global),
+        core.provider_selection.RuntimeSelection.pinned(missing, 1, .global),
         null,
         "stale-commit",
     );
@@ -753,7 +745,7 @@ test "L2: a stored pin the catalog no longer offers is never silently remapped" 
 
     // Resolution reports the pin as unresolved instead of picking a neighbour;
     // `applyPersistedGlobalSelection` turns exactly this into a startup error.
-    const outcome = try cc.provider_startup.resolveSelection(a, &registry, reloaded.global_selection.?);
+    const outcome = try core.provider_startup.resolveSelection(a, &registry, reloaded.global_selection.?);
     try std.testing.expect(outcome == .failure);
     try std.testing.expect(outcome.failure == .unresolved_selection);
 }
@@ -766,9 +758,9 @@ test "L2: a session selection is written beside the session, not into config.jso
     defer removeTempDir(config_path);
 
     const session_dir = std.fs.path.dirname(config_path).?;
-    var config_store = try cc.provider_config_store.Store.initPath(a, config_path);
+    var config_store = try core.provider_config_store.Store.initPath(a, config_path);
     defer config_store.deinit();
-    var session_store = try cc.provider_config_store.Store.initSessionFile(a, session_dir);
+    var session_store = try core.provider_config_store.Store.initSessionFile(a, session_dir);
     defer session_store.deinit();
     defer removeTempDir(session_store.path);
 
@@ -779,15 +771,15 @@ test "L2: a session selection is written beside the session, not into config.jso
     const global_target = catalog.items()[0];
     const session_target = catalog.items()[1];
 
-    _ = try cc.provider_config_store.setGlobalSelection(
+    _ = try core.provider_config_store.setGlobalSelection(
         &config_store,
-        cc.provider_selection.RuntimeSelection.pinned(global_target.offer_id, global_target.offer_revision, .global),
+        core.provider_selection.RuntimeSelection.pinned(global_target.offer_id, global_target.offer_revision, .global),
         null,
         "global-commit",
     );
-    _ = try cc.provider_config_store.setSessionSelection(
+    _ = try core.provider_config_store.setSessionSelection(
         &session_store,
-        cc.provider_selection.RuntimeSelection.pinned(session_target.offer_id, session_target.offer_revision, .session),
+        core.provider_selection.RuntimeSelection.pinned(session_target.offer_id, session_target.offer_revision, .session),
         null,
         "session-commit",
     );
@@ -804,84 +796,7 @@ test "L2: a session selection is written beside the session, not into config.jso
     try std.testing.expect(session_doc.session_selection.?.target.pinned_offer.offer_id.eql(session_target.offer_id));
 }
 
-test "L2: a session-selected offer reaches the endpoint, path, and wire model it named" {
-    const a = std.testing.allocator;
-    var server = try harness.MockServer.start(MINIMAL_OPENAI_SSE, 0);
-    defer server.stop();
-    const origin = try server.urlOwned(a);
-    defer a.free(origin);
-    const base = try std.fmt.allocPrint(a, "{s}/api/coding/paas/v4", .{origin});
-    defer a.free(base);
-
-    var registry = try ProviderRegistry.initWithBuiltins(a);
-    defer registry.deinit();
-    var catalog = try registry.buildCatalog(a, .{
-        .only_provider = Slug.lit("zai-coding-plan"),
-        .endpoint_overrides = &.{.{
-            .provider_id = Slug.lit("zai-coding-plan"),
-            .channel_id = Slug.lit("cn-openai"),
-            .base_url = base,
-        }},
-    });
-    defer catalog.deinit();
-
-    var kernel = cc.provider_control_plane.Kernel.init(a, &catalog);
-    defer kernel.deinit();
-    kernel.registry = &registry;
-
-    const target = for (catalog.items()) |offer| {
-        if (offer.channel_id.eqlText("cn-openai") and std.mem.eql(u8, offer.request_model_id, "glm-5.3")) break offer;
-    } else return error.OfferMissing;
-    const selection = cc.provider_selection.RuntimeSelection.pinned(target.offer_id, target.offer_revision, .session);
-    const committed = kernel.selectionCommit(.{}, selection, .session);
-    try std.testing.expect(committed == .committed);
-    // A session-scoped selection leaves the durable document alone.
-    try std.testing.expectEqual(cc.provider_selection.Scope.session, committed.committed.scope);
-    try std.testing.expect(!committed.committed.requires_persist);
-
-    // The kernel's effective selection is what the transport must bind.
-    var reference_buffer: [cc.provider_ids.MAX_SLUG_LEN]u8 = undefined;
-    const binding = try cc.provider_runtime_binding.bind(
-        &registry,
-        kernel.catalogSnapshot(),
-        kernel.effectiveSelection().?,
-        .{ .cli_api_key = .{ .provider_id = Slug.lit("zai-coding-plan"), .secret = "picked-secret" } },
-        &reference_buffer,
-    );
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.openai, binding.transport);
-
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-    var client = cc.api_openai.OpenAIClient.init(
-        a,
-        io_runtime.io(),
-        binding.secret,
-        binding.request_model_id,
-        binding.endpoint_url,
-    );
-    client.protocol = binding.openai_protocol;
-    client.auth_scheme = binding.auth_scheme;
-    defer client.deinit();
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
-    };
-    var handle = client.provider().sendStream(&messages, null, null, null, null, null, "") catch
-        return error.SkipZigTest;
-    while (handle.next() catch null) |event| switch (event) {
-        .text => |text| a.free(text),
-        else => {},
-    };
-    handle.deinit();
-
-    const captured = server.lastRequest() orelse return error.NoRequestCaptured;
-    // What the user picked is what went on the wire.
-    try std.testing.expect(std.mem.indexOf(u8, requestLine(captured), "/api/coding/paas/v4") != null);
-    try std.testing.expectEqualStrings("Bearer picked-secret", headerValue(captured, "authorization").?);
-    const model_field = captured.jsonField("model") orelse return error.ModelFieldMissing;
-    try std.testing.expect(std.mem.indexOf(u8, model_field, "glm-5.3") != null);
-}
-
-// ── user-defined providers ───────────────────────────────────────────────────
+// ── the picker as a control-plane client ─────────────────────────────────────
 
 test "L2: a configured relay reaches its own path, header, and wire model id" {
     const a = std.testing.allocator;
@@ -907,26 +822,26 @@ test "L2: a configured relay reaches its own path, header, and wire model id" {
     , .{origin});
     defer a.free(definition);
 
-    var definitions = try cc.provider_custom.parse(a, definition);
+    var definitions = try core.provider_custom.parse(a, definition);
     defer definitions.deinit();
     var registry = try ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
     for (definitions.profiles()) |built| try registry.register(built);
 
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{ .provider = "relay" });
+    const outcome = try core.provider_startup.resolve(a, &registry, .{ .provider = "relay" });
     try std.testing.expect(outcome == .route);
     var route = outcome.route;
     defer route.deinit();
 
     // A relay only moved the path, so the OpenAI transport serves it — no
     // adapter, no code, and no fallback to a wire the server does not speak.
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.openai, route.transport);
+    try std.testing.expectEqual(core.types_mod.ProviderKind.openai, route.transport);
     try std.testing.expectEqualStrings("relay-glm-pro", route.request_model_id);
     try std.testing.expectEqual(@as(?u32, 200_000), route.limits.context_window);
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.api_openai.OpenAIClient.init(
+    var client = core.api_openai.OpenAIClient.init(
         a,
         io_runtime.io(),
         "relay-secret",
@@ -937,8 +852,8 @@ test "L2: a configured relay reaches its own path, header, and wire model id" {
     client.auth_scheme = route.auth_scheme;
     defer client.deinit();
 
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = client.provider().sendStream(&messages, null, null, null, null, null, "") catch
         return error.SkipZigTest;
@@ -960,44 +875,6 @@ test "L2: a configured relay reaches its own path, header, and wire model id" {
     try std.testing.expect(std.mem.indexOf(u8, model_field, "glm-5.3") == null);
 }
 
-test "L2: a configured provider's declared metadata reaches every client the same way" {
-    const a = std.testing.allocator;
-    const host = try cc.provider_host.Host.create(a);
-    defer host.destroy();
-
-    try host.adoptCustomProviders(
-        \\{"custom_providers": {"house-relay": {
-        \\  "channels": [{"id":"primary","base_url":"https://relay.example.com/v1","protocol":"openai_chat"}],
-        \\  "models": [{"request_model_id":"relay-glm-pro","canonical_model_id":"zai/glm-5.3",
-        \\    "limits": {"context_window": 200000},
-        \\    "price": {"currency":"EUR","input":2.5,"output":9,"discount_basis_points":9000},
-        \\    "controls": [{"id":"reasoning_effort","label":"Reasoning","kind":"enumeration","values":["low","high"]}]}]}}}
-    );
-
-    var page: std.ArrayList(cc.provider_control_plane.OfferSummary) = .empty;
-    defer page.deinit(a);
-    const listed = try host.kernel.modelList(.{}, .{ .provider_id = Slug.lit("house-relay") }, a, &page);
-    try std.testing.expectEqual(@as(usize, 1), listed.offers.len);
-    const summary = listed.offers[0];
-
-    // Everything the definition declared is on the summary every UI reads.
-    try std.testing.expectEqual(@as(?u32, 200_000), summary.limits.context_window);
-    try std.testing.expectEqualStrings("EUR", summary.quote.priced().?.currency.slice());
-    try std.testing.expectEqual(@as(?u16, 9_000), summary.quote.priced().?.discount_basis_points);
-    try std.testing.expectEqual(@as(usize, 1), summary.controls.len);
-    try std.testing.expectEqualStrings("reasoning_effort", summary.controls[0].id);
-
-    // Token admission uses the declared limit, so a prompt that cannot fit is
-    // rejected before any request exists.
-    const admission = summary.limits.admit(
-        .{ .input_tokens = 500_000, .requested_output_tokens = 1_000 },
-        .{},
-    );
-    try std.testing.expect(admission == .rejected);
-}
-
-// ── provider-scoped OAuth lifecycle ──────────────────────────────────────────
-
 /// `<root>/oauth-<name>/store.json`; the OAuth session creates the parent directories.
 fn oauthTempPath(a: std.mem.Allocator, name: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{s}/oauth-{s}/store.json", .{ fixtureRoot(), name });
@@ -1018,7 +895,7 @@ test "L2: an expired provider token refreshes over real HTTP and persists the ro
     removeTempDir(path);
     defer removeTempDir(path);
 
-    var session = try cc.provider_oauth.Session.init(a, Slug.lit("openai"), path);
+    var session = try core.provider_oauth.Session.init(a, Slug.lit("openai"), path);
     defer session.deinit();
     try session.importOutcome(.{
         .access_token = "at-1",
@@ -1028,7 +905,7 @@ test "L2: an expired provider token refreshes over real HTTP and persists the ro
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var exchange = cc.api_oauth_exchange.HttpExchange{
+    var exchange = core.api_oauth_exchange.HttpExchange{
         .allocator = a,
         .io = io_runtime.io(),
         .endpoint = .{ .token_url = origin, .client_id = "metacodes-test" },
@@ -1066,7 +943,7 @@ test "L2: a rejected refresh is terminal and leaves the stored login untouched" 
     removeTempDir(path);
     defer removeTempDir(path);
 
-    var session = try cc.provider_oauth.Session.init(a, Slug.lit("openai"), path);
+    var session = try core.provider_oauth.Session.init(a, Slug.lit("openai"), path);
     defer session.deinit();
     try session.importOutcome(.{
         .access_token = "at-1",
@@ -1076,7 +953,7 @@ test "L2: a rejected refresh is terminal and leaves the stored login untouched" 
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var exchange = cc.api_oauth_exchange.HttpExchange{
+    var exchange = core.api_oauth_exchange.HttpExchange{
         .allocator = a,
         .io = io_runtime.io(),
         .endpoint = .{ .token_url = origin, .client_id = "metacodes-test" },
@@ -1112,8 +989,8 @@ test "L2: an OAuth access token authenticates the provider's own route" {
     });
     defer catalog.deinit();
 
-    var reference_buffer: [cc.provider_ids.MAX_SLUG_LEN]u8 = undefined;
-    const binding = try cc.provider_runtime_binding.bindOffer(
+    var reference_buffer: [core.provider_ids.MAX_SLUG_LEN]u8 = undefined;
+    const binding = try core.provider_runtime_binding.bindOffer(
         &registry,
         &catalog.items()[0],
         .{
@@ -1129,7 +1006,7 @@ test "L2: an OAuth access token authenticates the provider's own route" {
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.api_openai.OpenAIClient.init(
+    var client = core.api_openai.OpenAIClient.init(
         a,
         io_runtime.io(),
         binding.secret,
@@ -1140,8 +1017,8 @@ test "L2: an OAuth access token authenticates the provider's own route" {
     client.auth_scheme = binding.auth_scheme;
     defer client.deinit();
 
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = client.provider().sendStream(&messages, null, null, null, null, null, "") catch
         return error.SkipZigTest;
@@ -1165,9 +1042,9 @@ test "L2: a session-scoped commit never reaches config.json, and a global one do
     defer removeTempDir(config_path);
 
     const session_dir = std.fs.path.dirname(config_path).?;
-    var config_store = try cc.provider_config_store.Store.initPath(a, config_path);
+    var config_store = try core.provider_config_store.Store.initPath(a, config_path);
     defer config_store.deinit();
-    var session_store = try cc.provider_config_store.Store.initSessionFile(a, session_dir);
+    var session_store = try core.provider_config_store.Store.initSessionFile(a, session_dir);
     defer session_store.deinit();
     defer removeTempDir(session_store.path);
 
@@ -1175,7 +1052,7 @@ test "L2: a session-scoped commit never reaches config.json, and a global one do
     defer registry.deinit();
     var catalog = try registry.buildCatalog(a, .{});
     defer catalog.deinit();
-    var kernel = cc.provider_control_plane.Kernel.init(a, &catalog);
+    var kernel = core.provider_control_plane.Kernel.init(a, &catalog);
     defer kernel.deinit();
 
     const session_target = catalog.items()[0];
@@ -1183,13 +1060,13 @@ test "L2: a session-scoped commit never reaches config.json, and a global one do
 
     const session_commit = kernel.selectionCommit(
         .{},
-        cc.provider_selection.RuntimeSelection.pinned(session_target.offer_id, session_target.offer_revision, .session),
+        core.provider_selection.RuntimeSelection.pinned(session_target.offer_id, session_target.offer_revision, .session),
         .session,
     );
     // Session scope is not durable *globally*: the kernel does not ask for a
     // config write, and the host writes the session's own file instead.
     try std.testing.expect(!session_commit.committed.requires_persist);
-    _ = try cc.provider_config_store.setSessionSelection(
+    _ = try core.provider_config_store.setSessionSelection(
         &session_store,
         session_commit.committed.selection,
         null,
@@ -1198,11 +1075,11 @@ test "L2: a session-scoped commit never reaches config.json, and a global one do
 
     const global_commit = kernel.selectionCommit(
         .{},
-        cc.provider_selection.RuntimeSelection.pinned(global_target.offer_id, global_target.offer_revision, .global),
+        core.provider_selection.RuntimeSelection.pinned(global_target.offer_id, global_target.offer_revision, .global),
         .global,
     );
     try std.testing.expect(global_commit.committed.requires_persist);
-    _ = try cc.provider_config_store.setGlobalSelection(
+    _ = try core.provider_config_store.setGlobalSelection(
         &config_store,
         global_commit.committed.selection,
         null,
@@ -1223,7 +1100,7 @@ test "L2: a session-scoped commit never reaches config.json, and a global one do
 
     // Restoring is session-first: the narrower scope wins on resume.
     const restored = session_doc.session_selection.?;
-    const resolution = try cc.provider_selection.resolve(&catalog, restored);
+    const resolution = try core.provider_selection.resolve(&catalog, restored);
     try std.testing.expect(resolution.primary().offer_id.eql(session_target.offer_id));
 }
 
@@ -1237,7 +1114,7 @@ test "L2: a control the offer declares changes the bytes actually sent" {
     const Capture = struct {
         fn run(
             allocator: std.mem.Allocator,
-            effort: ?cc.types_mod.ReasoningEffort,
+            effort: ?core.types_mod.ReasoningEffort,
         ) ![]u8 {
             var server = try harness.MockServer.start(MINIMAL_RESPONSES_SSE, 0);
             defer server.stop();
@@ -1252,8 +1129,8 @@ test "L2: a control the offer declares changes the bytes actually sent" {
             });
             defer catalog.deinit();
 
-            var reference_buffer: [cc.provider_ids.MAX_SLUG_LEN]u8 = undefined;
-            const bound = try cc.provider_runtime_binding.bindOffer(
+            var reference_buffer: [core.provider_ids.MAX_SLUG_LEN]u8 = undefined;
+            const bound = try core.provider_runtime_binding.bindOffer(
                 &registry,
                 &catalog.items()[0],
                 .{ .cli_api_key = .{ .provider_id = Slug.lit("openai"), .secret = "sk-control" } },
@@ -1263,7 +1140,7 @@ test "L2: a control the offer declares changes the bytes actually sent" {
 
             var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
             defer io_runtime.deinit();
-            var client = cc.api_openai.OpenAIClient.init(
+            var client = core.api_openai.OpenAIClient.init(
                 allocator,
                 io_runtime.io(),
                 bound.secret,
@@ -1275,8 +1152,8 @@ test "L2: a control the offer declares changes the bytes actually sent" {
             client.reasoning_effort = effort;
             defer client.deinit();
 
-            const messages = [_]cc.types_mod.ApiMessage{
-                .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+            const messages = [_]core.types_mod.ApiMessage{
+                .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
             };
             var handle = client.provider().sendStream(&messages, null, null, null, null, null, "") catch
                 return error.SkipZigTest;
@@ -1304,44 +1181,9 @@ test "L2: a control the offer declares changes the bytes actually sent" {
     try std.testing.expect(!std.mem.eql(u8, without, with_high));
 }
 
-test "L2: a provider metadata extension round-trips through the generic client view" {
-    const a = std.testing.allocator;
-    // A control carrying an opaque provider payload: the kernel must move it
-    // through `model.list` untouched, so a client can render vendor-specific
-    // metadata without any Core or TUI change.
-    var definitions = try cc.provider_custom.parse(a,
-        \\{"custom_providers": {"vendor-x": {
-        \\  "channels": [{"id":"c","base_url":"https://x.example.com/v1","protocol":"openai_chat"}],
-        \\  "models": [{"request_model_id":"m","controls":[
-        \\    {"id":"thinking","label":"Thinking","kind":"enumeration","values":["on","off"],
-        \\     "cost_latency_warning":"slower and pricier"}]}]}}}
-    );
-    defer definitions.deinit();
-
-    var registry = try ProviderRegistry.initWithBuiltins(a);
-    defer registry.deinit();
-    for (definitions.profiles()) |built| try registry.register(built);
-    var catalog = try registry.buildCatalog(a, .{ .only_provider = Slug.lit("vendor-x") });
-    defer catalog.deinit();
-
-    var kernel = cc.provider_control_plane.Kernel.init(a, &catalog);
-    defer kernel.deinit();
-    var page: std.ArrayList(cc.provider_control_plane.OfferSummary) = .empty;
-    defer page.deinit(a);
-    const listed = try kernel.modelList(.{}, .{}, a, &page);
-    try std.testing.expectEqual(@as(usize, 1), listed.offers.len);
-
-    const spec = listed.offers[0].controls[0];
-    try std.testing.expectEqualStrings("thinking", spec.id);
-    try std.testing.expectEqualStrings("Thinking", spec.label);
-    try std.testing.expectEqual(@as(usize, 2), spec.allowed_values.len);
-    // Provider-owned metadata the kernel neither interprets nor drops.
-    try std.testing.expectEqualStrings("slower and pricier", spec.cost_latency_warning.?);
-}
-
 test "L2: a configured provider carries several model families and their variants" {
     const a = std.testing.allocator;
-    var definitions = try cc.provider_custom.parse(a,
+    var definitions = try core.provider_custom.parse(a,
         \\{"custom_providers": {"house": {
         \\  "channels": [
         \\    {"id":"chat","base_url":"https://house.example.com/v1","protocol":"openai_chat"},
@@ -1400,7 +1242,7 @@ test "L2: a configured provider carries several model families and their variant
 
 test "L2: an opaque upstream identity is preserved rather than derived" {
     const a = std.testing.allocator;
-    var definitions = try cc.provider_custom.parse(a,
+    var definitions = try core.provider_custom.parse(a,
         \\{"custom_providers": {"opaque": {
         \\  "channels": [{"id":"c","base_url":"https://opaque.example.com/v1","protocol":"openai_chat"}],
         \\  "models": [
@@ -1433,7 +1275,7 @@ test "L2: an opaque upstream identity is preserved rather than derived" {
 
 test "L2: a session that named its provider on the command line has a current offer" {
     const a = std.testing.allocator;
-    const host = try cc.provider_host.Host.create(a);
+    const host = try core.provider_host.Host.create(a);
     defer host.destroy();
 
     // Before seeding, the kernel believes there is no selection — which is what
@@ -1442,7 +1284,7 @@ test "L2: a session that named its provider on the command line has a current of
     try std.testing.expect(host.kernel.currentOfferId() == null);
 
     const target = host.kernel.catalogSnapshot().items()[3];
-    host.kernel.seedSessionSelection(cc.provider_selection.RuntimeSelection.pinned(
+    host.kernel.seedSessionSelection(core.provider_selection.RuntimeSelection.pinned(
         target.offer_id,
         target.offer_revision,
         .session,
@@ -1453,7 +1295,7 @@ test "L2: a session that named its provider on the command line has a current of
     // Seeding is not a commit: no event, no revision bump, and it never
     // overwrites a selection the user actually made.
     const other = host.kernel.catalogSnapshot().items()[0];
-    host.kernel.seedSessionSelection(cc.provider_selection.RuntimeSelection.pinned(
+    host.kernel.seedSessionSelection(core.provider_selection.RuntimeSelection.pinned(
         other.offer_id,
         other.offer_revision,
         .session,
@@ -1463,7 +1305,7 @@ test "L2: a session that named its provider on the command line has a current of
     // A real commit still wins over the seed.
     const committed = host.kernel.selectionCommit(
         .{},
-        cc.provider_selection.RuntimeSelection.pinned(other.offer_id, other.offer_revision, .session),
+        core.provider_selection.RuntimeSelection.pinned(other.offer_id, other.offer_revision, .session),
         .session,
     );
     try std.testing.expect(committed == .committed);
@@ -1488,7 +1330,7 @@ test "L2: a catalog endpoint answering non-2xx releases its body exactly once" {
     // the check.
     // A refused credential is distinguished from an outage: one the user must
     // act on, the other a retry can fix.
-    try std.testing.expectError(error.Unauthorized, cc.api_catalog_fetch.fetch(a, io_runtime.io(), .{
+    try std.testing.expectError(error.Unauthorized, core.api_catalog_fetch.fetch(a, io_runtime.io(), .{
         .url = origin,
         .bearer = "sk-catalog",
     }));
@@ -1496,14 +1338,14 @@ test "L2: a catalog endpoint answering non-2xx releases its body exactly once" {
 
 test "L2: an unreachable catalog endpoint leaves the previous catalog in place" {
     const a = std.testing.allocator;
-    const host = try cc.provider_host.Host.create(a);
+    const host = try core.provider_host.Host.create(a);
     defer host.destroy();
     const before = host.kernel.catalogSnapshot().items().len;
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
     // Port 1 on loopback refuses immediately.
-    try std.testing.expect(cc.api_catalog_fetch.fetch(a, io_runtime.io(), .{
+    try std.testing.expect(core.api_catalog_fetch.fetch(a, io_runtime.io(), .{
         .url = "http://127.0.0.1:1/models",
     }) == error.RequestFailed);
 
@@ -1520,20 +1362,20 @@ test "L2: a `--provider` startup route is a resolvable selection before any comm
     // runs past expiry into 401s.
     var registry = try ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{ .provider = "openai" });
+    const outcome = try core.provider_startup.resolve(a, &registry, .{ .provider = "openai" });
     var route = outcome.route;
     defer route.deinit();
 
     // This is what `applyStartupOutcome` puts into `Config.selected_offer_id`.
     const rendered = route.offer_id.render();
 
-    const host = try cc.provider_host.Host.create(a);
+    const host = try core.provider_host.Host.create(a);
     defer host.destroy();
     // And this is what `seedStartupSelection` does with it.
-    const offer_id = try cc.provider_ids.OfferId.parse(&rendered);
+    const offer_id = try core.provider_ids.OfferId.parse(&rendered);
     const found = host.kernel.catalogSnapshot().find(offer_id) orelse
         return error.StartupOfferMissingFromCatalog;
-    host.kernel.seedSessionSelection(cc.provider_selection.RuntimeSelection.pinned(
+    host.kernel.seedSessionSelection(core.provider_selection.RuntimeSelection.pinned(
         found.offer_id,
         found.offer_revision,
         .session,
@@ -1543,8 +1385,156 @@ test "L2: a `--provider` startup route is a resolvable selection before any comm
     // that owns the OAuth lifecycle.
     const selection = host.kernel.effectiveSelection() orelse
         return error.NoEffectiveSelection;
-    const resolution = try cc.provider_selection.resolve(host.kernel.catalogSnapshot(), selection);
+    const resolution = try core.provider_selection.resolve(host.kernel.catalogSnapshot(), selection);
     const profile = host.registry.findById(resolution.primary().provider_id).?;
     try std.testing.expect(profile.id.eqlText("openai"));
     try std.testing.expect(profile.oauth_token_url != null);
+}
+
+test "L2: a session-selected offer reaches the endpoint, path, and wire model it named" {
+    const a = std.testing.allocator;
+    var server = try harness.MockServer.start(MINIMAL_OPENAI_SSE, 0);
+    defer server.stop();
+    const origin = try server.urlOwned(a);
+    defer a.free(origin);
+    const base = try std.fmt.allocPrint(a, "{s}/api/coding/paas/v4", .{origin});
+    defer a.free(base);
+
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+    var catalog = try registry.buildCatalog(a, .{
+        .only_provider = Slug.lit("zai-coding-plan"),
+        .endpoint_overrides = &.{.{
+            .provider_id = Slug.lit("zai-coding-plan"),
+            .channel_id = Slug.lit("cn-openai"),
+            .base_url = base,
+        }},
+    });
+    defer catalog.deinit();
+
+    var kernel = core.provider_control_plane.Kernel.init(a, &catalog);
+    defer kernel.deinit();
+    kernel.registry = &registry;
+
+    const target = for (catalog.items()) |offer| {
+        if (offer.channel_id.eqlText("cn-openai") and std.mem.eql(u8, offer.request_model_id, "glm-5.3")) break offer;
+    } else return error.OfferMissing;
+    const selection = core.provider_selection.RuntimeSelection.pinned(target.offer_id, target.offer_revision, .session);
+    const committed = kernel.selectionCommit(.{}, selection, .session);
+    try std.testing.expect(committed == .committed);
+    // A session-scoped selection leaves the durable document alone.
+    try std.testing.expectEqual(core.provider_selection.Scope.session, committed.committed.scope);
+    try std.testing.expect(!committed.committed.requires_persist);
+
+    // The kernel's effective selection is what the transport must bind.
+    var reference_buffer: [core.provider_ids.MAX_SLUG_LEN]u8 = undefined;
+    const binding = try core.provider_runtime_binding.bind(
+        &registry,
+        kernel.catalogSnapshot(),
+        kernel.effectiveSelection().?,
+        .{ .cli_api_key = .{ .provider_id = Slug.lit("zai-coding-plan"), .secret = "picked-secret" } },
+        &reference_buffer,
+    );
+    try std.testing.expectEqual(core.types_mod.ProviderKind.openai, binding.transport);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = core.api_openai.OpenAIClient.init(
+        a,
+        io_runtime.io(),
+        binding.secret,
+        binding.request_model_id,
+        binding.endpoint_url,
+    );
+    client.protocol = binding.openai_protocol;
+    client.auth_scheme = binding.auth_scheme;
+    defer client.deinit();
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
+    };
+    var handle = client.provider().sendStream(&messages, null, null, null, null, null, "") catch
+        return error.SkipZigTest;
+    while (handle.next() catch null) |event| switch (event) {
+        .text => |text| a.free(text),
+        else => {},
+    };
+    handle.deinit();
+
+    const captured = server.lastRequest() orelse return error.NoRequestCaptured;
+    // What the user picked is what went on the wire.
+    try std.testing.expect(std.mem.indexOf(u8, requestLine(captured), "/api/coding/paas/v4") != null);
+    try std.testing.expectEqualStrings("Bearer picked-secret", headerValue(captured, "authorization").?);
+    const model_field = captured.jsonField("model") orelse return error.ModelFieldMissing;
+    try std.testing.expect(std.mem.indexOf(u8, model_field, "glm-5.3") != null);
+}
+
+test "L2: a configured provider's declared metadata reaches every client the same way" {
+    const a = std.testing.allocator;
+    const host = try core.provider_host.Host.create(a);
+    defer host.destroy();
+
+    try host.adoptCustomProviders(
+        \\{"custom_providers": {"house-relay": {
+        \\  "channels": [{"id":"primary","base_url":"https://relay.example.com/v1","protocol":"openai_chat"}],
+        \\  "models": [{"request_model_id":"relay-glm-pro","canonical_model_id":"zai/glm-5.3",
+        \\    "limits": {"context_window": 200000},
+        \\    "price": {"currency":"EUR","input":2.5,"output":9,"discount_basis_points":9000},
+        \\    "controls": [{"id":"reasoning_effort","label":"Reasoning","kind":"enumeration","values":["low","high"]}]}]}}}
+    );
+
+    var page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
+    defer page.deinit(a);
+    const listed = try host.kernel.modelList(.{}, .{ .provider_id = Slug.lit("house-relay") }, a, &page);
+    try std.testing.expectEqual(@as(usize, 1), listed.offers.len);
+    const summary = listed.offers[0];
+
+    // Everything the definition declared is on the summary every UI reads.
+    try std.testing.expectEqual(@as(?u32, 200_000), summary.limits.context_window);
+    try std.testing.expectEqualStrings("EUR", summary.quote.priced().?.currency.slice());
+    try std.testing.expectEqual(@as(?u16, 9_000), summary.quote.priced().?.discount_basis_points);
+    try std.testing.expectEqual(@as(usize, 1), summary.controls.len);
+    try std.testing.expectEqualStrings("reasoning_effort", summary.controls[0].id);
+
+    // Token admission uses the declared limit, so a prompt that cannot fit is
+    // rejected before any request exists.
+    const admission = summary.limits.admit(
+        .{ .input_tokens = 500_000, .requested_output_tokens = 1_000 },
+        .{},
+    );
+    try std.testing.expect(admission == .rejected);
+}
+
+test "L2: a provider metadata extension round-trips through the generic client view" {
+    const a = std.testing.allocator;
+    // A control carrying an opaque provider payload: the kernel must move it
+    // through `model.list` untouched, so a client can render vendor-specific
+    // metadata without any Core or TUI change.
+    var definitions = try core.provider_custom.parse(a,
+        \\{"custom_providers": {"vendor-x": {
+        \\  "channels": [{"id":"c","base_url":"https://x.example.com/v1","protocol":"openai_chat"}],
+        \\  "models": [{"request_model_id":"m","controls":[
+        \\    {"id":"thinking","label":"Thinking","kind":"enumeration","values":["on","off"],
+        \\     "cost_latency_warning":"slower and pricier"}]}]}}}
+    );
+    defer definitions.deinit();
+
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+    for (definitions.profiles()) |built| try registry.register(built);
+    var catalog = try registry.buildCatalog(a, .{ .only_provider = Slug.lit("vendor-x") });
+    defer catalog.deinit();
+
+    var kernel = core.provider_control_plane.Kernel.init(a, &catalog);
+    defer kernel.deinit();
+    var page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
+    defer page.deinit(a);
+    const listed = try kernel.modelList(.{}, .{}, a, &page);
+    try std.testing.expectEqual(@as(usize, 1), listed.offers.len);
+
+    const spec = listed.offers[0].controls[0];
+    try std.testing.expectEqualStrings("thinking", spec.id);
+    try std.testing.expectEqualStrings("Thinking", spec.label);
+    try std.testing.expectEqual(@as(usize, 2), spec.allowed_values.len);
+    // Provider-owned metadata the kernel neither interprets nor drops.
+    try std.testing.expectEqualStrings("slower and pricier", spec.cost_latency_warning.?);
 }

@@ -34,7 +34,7 @@ provider's official one.
 Preview features default to disabled. `new Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
-`ExecuteCode` with preview disabled is rejected. This requires AgentCore ABI revision 30.
+`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 30.
 
 Set `new Runtime({ progressUpdates: true })` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without

@@ -14,10 +14,8 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("test_core");
-const ppaths = @import("platform").paths;
-
-const Vendor = cc.api_dialect.Vendor;
+const core = @import("test_core");
+const Vendor = core.api_dialect.Vendor;
 
 const OPENAI_END_TURN_SSE =
     "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" ++
@@ -31,16 +29,7 @@ const ANTHROPIC_END_TURN_SSE =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
-const RELAY_ENV = "VENDOR_DIALECT_RELAY_KEY";
-const RELAY_KEY = "relay-secret";
-
-/// `http://127.0.0.1:<port>`, the origin `urlOwned` puts `/v1/messages` behind.
-fn originOf(allocator: std.mem.Allocator, server: *harness.MockServer) ![]u8 {
-    const url = try server.urlOwned(allocator);
-    return url[0 .. url.len - "/v1/messages".len];
-}
-
-fn drain(allocator: std.mem.Allocator, provider: cc.api_provider.Provider, messages: []const cc.types_mod.ApiMessage) !void {
+fn drain(allocator: std.mem.Allocator, provider: core.api_provider.Provider, messages: []const core.types_mod.ApiMessage) !void {
     return drainAs(allocator, provider, messages, null, null);
 }
 
@@ -48,7 +37,7 @@ fn drain(allocator: std.mem.Allocator, provider: cc.api_provider.Provider, messa
 /// agent whose definition names another model sends it. `allocator` is the
 /// provider's own: registry-built providers allocate events with
 /// `std.heap.c_allocator`.
-fn drainAs(allocator: std.mem.Allocator, provider: cc.api_provider.Provider, messages: []const cc.types_mod.ApiMessage, system: ?[]const u8, model_override: ?[]const u8) !void {
+fn drainAs(allocator: std.mem.Allocator, provider: core.api_provider.Provider, messages: []const core.types_mod.ApiMessage, system: ?[]const u8, model_override: ?[]const u8) !void {
     var handle = try provider.sendStream(messages, system, null, null, model_override, null, "");
     defer handle.deinit();
     while (try handle.next()) |event| switch (event) {
@@ -57,44 +46,12 @@ fn drainAs(allocator: std.mem.Allocator, provider: cc.api_provider.Provider, mes
     };
 }
 
-const HI = [_]cc.types_mod.ApiMessage{
-    .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+const HI = [_]core.types_mod.ApiMessage{
+    .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
 };
 
-const EnvGuard = struct {
-    allocator: std.mem.Allocator,
-    name: [*:0]const u8,
-    previous: ?[:0]u8,
-
-    fn set(allocator: std.mem.Allocator, name: [*:0]const u8, value: ?[*:0]const u8) !EnvGuard {
-        const previous = if (std.c.getenv(name)) |raw| try allocator.dupeZ(u8, std.mem.span(raw)) else null;
-        if (value) |v| ppaths.setEnv(name, v) else ppaths.unsetEnv(name);
-        return .{ .allocator = allocator, .name = name, .previous = previous };
-    }
-
-    fn restore(self: *EnvGuard) void {
-        if (self.previous) |previous| {
-            ppaths.setEnv(self.name, previous.ptr);
-            self.allocator.free(previous);
-        } else ppaths.unsetEnv(self.name);
-        self.* = undefined;
-    }
-};
-
-const cleared_variables = [_][*:0]const u8{
-    "METASK_API_KEY",
-    "METASK_GATEWAY_URL",
-    "METACODES_PROVIDER",
-    "METACODES_CONFIG_FILE",
-    "DEEPSEEK_API_KEY",
-};
-
-/// A scratch HOME holding a `config.json` with three relays on the same mock
-/// server: `declared` says its route speaks DeepSeek, `plain` says nothing,
-/// and `gateway` declares Kimi on one of its two models only. Their model ids
-/// carry no vendor name, so only the declarations can matter.
-const STRICT_SKILL = cc.api_capability_activation.STRICT_SKILL_SECTION_MARKER;
-const SKILLS_SYSTEM = "base\n\n" ++ cc.api_capability_activation.SKILLS_SECTION_MARKER ++ "\n- verify: bounded review";
+const STRICT_SKILL = core.api_capability_activation.STRICT_SKILL_SECTION_MARKER;
+const SKILLS_SYSTEM = "base\n\n" ++ core.api_capability_activation.SKILLS_SECTION_MARKER ++ "\n- verify: bounded review";
 
 test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM's dialect, not the lead's Claude entry's" {
     const a = std.testing.allocator;
@@ -104,9 +61,9 @@ test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM
     defer a.free(url);
     const origin = url[0 .. url.len - "/v1/messages".len];
 
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(a);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = "metask",
         .model = "claude-sonnet-4-6",
         .base_url = origin,
@@ -121,9 +78,17 @@ test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM
 
     // Child agents: a provider bound to the lead's model, the child's model
     // per call.
-    var jobs = try cc.agent_job_registry.AgentJobRegistry.init(a, "metask-key", route.endpoint_url, route.request_model_id, route.transport);
+    var jobs = try core.agent_job_registry.AgentJobRegistry.init(a, "metask-key", route.endpoint_url, route.request_model_id, route.transport);
     defer jobs.deinit();
-    try jobs.setRoute("metask-key", route.endpoint_url, route.transport, route.openai_protocol, route.auth_scheme, route.dialect);
+    try jobs.setRoute(.{
+        .credential = .{ .fixed = "metask-key" },
+        .base_url = route.endpoint_url,
+        .model = route.request_model_id,
+        .provider_kind = route.transport,
+        .openai_protocol = route.openai_protocol,
+        .auth_scheme = route.auth_scheme,
+        .dialect = route.dialect,
+    });
     var child = try jobs.makeProvider();
     defer child.deinit();
     try drainAs(std.heap.c_allocator, child.provider(), &HI, SKILLS_SYSTEM, null);
@@ -142,7 +107,7 @@ test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-    var teammates = try cc.swarm_teammate.TeammateRegistry.initWithDialectResolver(a, "metask-key", route.endpoint_url, route.request_model_id, route.transport, route.openai_protocol, root, .builtin());
+    var teammates = try core.swarm_teammate.TeammateRegistry.initWithDialectResolver(a, "metask-key", route.endpoint_url, route.request_model_id, route.transport, route.openai_protocol, root, .builtin());
     defer teammates.deinit();
     teammates.auth_scheme = route.auth_scheme;
     teammates.dialect = route.dialect;
@@ -162,13 +127,13 @@ test "L2 dialect: the startup route of a built-in vendor reaches the factory-bui
     defer a.free(url);
     const origin = url[0 .. url.len - "/v1/messages".len];
 
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(a);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
     // The mock stands in for the China channel; loopback plaintext passes the
     // route policy, which still requires the `/v1` marker.
     const base_url = try std.fmt.allocPrint(a, "{s}/v1", .{origin});
     defer a.free(base_url);
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = "kimi",
         .model = "my-kimi-deployment",
         .base_url = base_url,
@@ -178,7 +143,7 @@ test "L2 dialect: the startup route of a built-in vendor reaches the factory-bui
     defer route.deinit();
     try std.testing.expectEqual(Vendor.kimi, route.dialect.route.?);
 
-    var owned = try cc.api_provider_factory.makeProviderWithOptions(
+    var owned = try core.api_provider_factory.makeProviderWithOptions(
         a,
         route.transport,
         .{ .fixed = "kimi-key" },
@@ -207,13 +172,13 @@ test "L2 dialect: a declared route reaches the factory-built client even for an 
     defer a.free(url);
     const origin = url[0 .. url.len - "/v1/messages".len];
 
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(a);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
     // The mock stands in for the Coding Plan's OpenAI channel; loopback
     // plaintext passes the route policy, which still requires `/coding/`.
     const base_url = try std.fmt.allocPrint(a, "{s}/api/coding/paas/v4", .{origin});
     defer a.free(base_url);
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = "zai-coding-plan",
         .channel = "cn-openai",
         .model = "house-deployment",
@@ -224,7 +189,7 @@ test "L2 dialect: a declared route reaches the factory-built client even for an 
     defer route.deinit();
     try std.testing.expectEqual(Vendor.glm, route.dialect.route.?);
 
-    var owned = try cc.api_provider_factory.makeProviderWithOptions(
+    var owned = try core.api_provider_factory.makeProviderWithOptions(
         a,
         route.transport,
         .{ .fixed = "zai-key" },
@@ -246,17 +211,17 @@ test "L2 dialect: a declared route reaches the factory-built client even for an 
 
 /// One request on a built-in vendor's Anthropic channel, through the startup
 /// route and the factory-built client, with `effort` set; returns the body.
-fn anthropicChannelBody(a: std.mem.Allocator, server: *harness.MockServer, provider: []const u8, channel: []const u8, path: []const u8, model: []const u8, effort: cc.types_mod.ReasoningEffort) ![]u8 {
+fn anthropicChannelBody(a: std.mem.Allocator, server: *harness.MockServer, provider: []const u8, channel: []const u8, path: []const u8, model: []const u8, effort: core.types_mod.ReasoningEffort) ![]u8 {
     const url = try server.urlOwned(a);
     defer a.free(url);
     const origin = url[0 .. url.len - "/v1/messages".len];
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(a);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
     // The mock stands in for the channel; loopback plaintext passes the route
     // policy, which still requires the channel's path marker.
     const base_url = try std.fmt.allocPrint(a, "{s}{s}", .{ origin, path });
     defer a.free(base_url);
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{
+    const outcome = try core.provider_startup.resolve(a, &registry, .{
         .provider = provider,
         .channel = channel,
         .model = model,
@@ -265,8 +230,8 @@ fn anthropicChannelBody(a: std.mem.Allocator, server: *harness.MockServer, provi
     try std.testing.expect(outcome == .route);
     var route = outcome.route;
     defer route.deinit();
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.anthropic, route.transport);
-    var owned = try cc.api_provider_factory.makeProviderWithOptions(
+    try std.testing.expectEqual(core.types_mod.ProviderKind.anthropic, route.transport);
+    var owned = try core.api_provider_factory.makeProviderWithOptions(
         a,
         route.transport,
         .{ .fixed = "vendor-key" },
@@ -334,7 +299,7 @@ test "L2 dialect: Kimi K3 and K2.7-code leave a temperature/top_p override out; 
         defer server.stop();
         const url = try server.urlOwned(a);
         defer a.free(url);
-        var client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), "key", case[0], url);
+        var client = core.api_openai.OpenAIClient.init(a, io_rt.io(), "key", case[0], url);
         defer client.deinit();
         client.overrides.temperature = 0.2;
         client.overrides.top_p = 0.5;
@@ -345,26 +310,26 @@ test "L2 dialect: Kimi K3 and K2.7-code leave a temperature/top_p override out; 
     }
 }
 
-fn historyWithThinking(conv: *cc.conversation.Conversation, a: std.mem.Allocator) !void {
+fn historyWithThinking(conv: *core.conversation.Conversation, a: std.mem.Allocator) !void {
     try conv.appendText(.user, "list the files");
-    const assistant = try a.alloc(cc.core_message.Block, 2);
+    const assistant = try a.alloc(core.core_message.Block, 2);
     assistant[0] = .{ .thinking = try a.dupe(u8, "plan: call Glob first") };
     assistant[1] = .{ .tool_use = .{ .id = try a.dupe(u8, "call_1"), .name = try a.dupe(u8, "Glob"), .input = try a.dupe(u8, "{\"pattern\":\"*\"}") } };
     try conv.append(.{ .role = .assistant, .blocks = assistant });
-    const result = try a.alloc(cc.core_message.Block, 1);
+    const result = try a.alloc(core.core_message.Block, 1);
     result[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "call_1"), .content = try a.dupe(u8, "a.txt"), .is_error = false } };
     try conv.append(.{ .role = .user, .blocks = result });
 }
 
-fn runOneTurn(conv: *cc.conversation.Conversation, provider: cc.api_provider.Provider, a: std.mem.Allocator) !void {
-    const perm = cc.permission.createContext(.bypass_permissions, a);
-    var render = cc.writer_backend.WriterBackend.initNull();
+fn runOneTurn(conv: *core.conversation.Conversation, provider: core.api_provider.Provider, a: std.mem.Allocator) !void {
+    const perm = core.permission.createContext(.bypass_permissions, a);
+    var render = core.writer_backend.WriterBackend.initNull();
     const be = render.backend();
-    const result = try cc.agent_loop.run(conv, provider, &.{}, &perm, .{
+    const result = try core.agent_loop.run(conv, provider, &.{}, &perm, .{
         .max_turns = 1,
         .auto_compact_threshold = std.math.maxInt(usize),
     }, &be, a);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
 }
 
 test "L2 dialect: DeepSeek gets the assistant's thinking back as reasoning_content, OpenAI does not" {
@@ -377,11 +342,11 @@ test "L2 dialect: DeepSeek gets the assistant's thinking back as reasoning_conte
         defer server.stop();
         const url = try server.urlOwned(a);
         defer a.free(url);
-        var client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), "key", "house-model", url);
+        var client = core.api_openai.OpenAIClient.init(a, io_rt.io(), "key", "house-model", url);
         defer client.deinit();
         client.declared_dialect = .{ .route = case[0] };
 
-        var conv = cc.conversation.Conversation.init(a);
+        var conv = core.conversation.Conversation.init(a);
         defer conv.deinit();
         try historyWithThinking(&conv, a);
         try runOneTurn(&conv, client.provider(), a);
@@ -404,11 +369,11 @@ test "L2 dialect: Claude never receives an unsigned thinking block; DeepSeek's A
         defer server.stop();
         const url = try server.urlOwned(a);
         defer a.free(url);
-        var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "key", case[1], url);
+        var client = core.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "key", case[1], url);
         defer client.deinit();
         client.declared_dialect = .{ .route = case[0] };
 
-        var conv = cc.conversation.Conversation.init(a);
+        var conv = core.conversation.Conversation.init(a);
         defer conv.deinit();
         try historyWithThinking(&conv, a);
         try runOneTurn(&conv, client.provider(), a);

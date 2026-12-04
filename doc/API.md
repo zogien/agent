@@ -33,8 +33,8 @@ to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
-On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
-installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+On Windows, when the Bash tool runs PowerShell or cmd because neither Git
+Bash nor a BusyBox supplied beside the executable is available, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read, return `No matches found` for an empty search and report a ripgrep
 failure as an error. The CLI and the default profiles offer neither anywhere
@@ -57,6 +57,12 @@ user has another on `PATH`; `RG_BIN` selects a different one.
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
 | Plugin inventory | `--dump-plugins`, Zig | versioned v1 | additive observation fields only where specified |
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
+
+Python and Node accept the same permission-mode names in Session creation,
+mode updates and their public lookup helper, including canonical camelCase,
+underscore and hyphenated spellings, historical aliases and `full_access`.
+Their SDK aliases do not extend the CLI vocabulary; see
+[AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
 Use [SessionHost](#sessionhost-a-multi-session-service-for-network-hosts)
 behind your own transport, or use the [AgentCore SDK](#agentcore-binary-embedding)
@@ -143,11 +149,11 @@ Preview features default to disabled, and each has its own switch:
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-Child agents inherit the features. Each feature's own selection and permission
-rules still apply. HarnessMM and RSI have independent runtime settings.
-AgentCore ABI revision 30 exposes `RuntimeConfigV1.preview` (0 or 1, default
-0), where 1 enables every feature; Python uses `Runtime(preview=True)` and
-Node.js uses `new Runtime({ preview: true })`. The SDKs include `ExecuteCode`
+AgentCore ABI revision 30 exposes `RuntimeConfigV1.preview` as one bit per
+feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
+`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
+bit; default 0); Python's `Runtime(preview=True)` and Node.js's
+`new Runtime({ preview: true })` set every bit. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
 disabled is rejected.
 
@@ -1042,12 +1048,22 @@ holder a Host keeps.
 malformed or of another version fails as a cancellation, never as a
 grant, and closes as `malformed` (`wire.closedOnParseError`). An answer that
 races an interrupt or close loses: it is refused or discarded and the request
-closes as `cancelled`. A request nobody answered fails through
-`wire.cancelResponse(request, why)`: a permission prompt with the
-`ui_request.Unanswered` error naming the timeout, cancellation or unreadable
-answer, so the model reads that nobody answered instead of that the user
-declined; a question or a custom UI with `InputAborted`
-([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)). `tests/fixtures/wire/v1` pins one line for every event tag and request
+closes as `cancelled`. Native Session adapters use
+`mc.protocol.wire.noAnswerError(request, why)` and AgentSession uses
+`isNoAnswerError(request, err)` from the same policy. Permissions return the
+reason-specific `Unanswered` error; questions return `UiCancelled` and fail
+only the tool; custom requests return `InputAborted` and poison the Session.
+AgentCore maps `UI_CANCELLED` through this policy, preserving permission
+provenance `user_cancelled`. Its ABI has no timeout or unreadable status and
+rejects custom requests before invoking the Host callback; invalid callback
+answers still follow the Host failure path.
+
+The wire/terminal interface uses `wire.cancelResponse(request, why)`:
+permissions retain the reason-specific `Unanswered` error, while questions
+and custom UI return `InputAborted`. Both interfaces report an unanswered
+permission prompt to the model without attributing it to the user's refusal
+([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)).
+`tests/fixtures/wire/v1` pins one line for every event tag and request
 kind, plus capability frames with core's reply to each, and doubles as
 conformance vectors for Hosts in other languages.
 
@@ -1431,15 +1447,25 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 
 ## AgentCore binary embedding
 
+Zig hosts decode auth logout and token-import JSON with
+`decodeAuthLogoutResult` and `decodeAuthImportResult`. Their owned results
+expose typed outcomes, notices and enums; missing required fields and unknown
+enum values fail decoding. Release each result with `deinit`.
+
+Provider and MCP administration refusals decode with `decodeProviderRefusal`
+and `decodeMcpRefusal`. Their `error` fields are `ProviderRefusalKind` and
+`McpRefusalKind` enums; unknown reasons fail decoding. Optional diagnostic
+fields remain available, and each owned result is released with `deinit`.
+
 The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 (C11/C++17), the `sdk/zig` and `sdk/rust` bindings, one target-specific static
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
-the exact 80-byte root, all seven mandatory typed tables, reserved zeros, function
+the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
-What the seven tables cover, provider protocol selection, the `on_event`
+What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, saved sessions through the `transcript` table, background jobs through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a
