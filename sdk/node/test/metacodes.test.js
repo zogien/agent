@@ -44,6 +44,21 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
   return { runtime, session };
 }
 
+for (const scenario of ['saved-sessions', 'no-root']) {
+  test('transcript and runtime settings: ' + scenario, { skip }, async t => {
+    const cwd = workspace(t);
+    const env = { ...process.env, HOME: cwd, USERPROFILE: cwd, CODEX_HOME: cwd,
+      CLAUDE_CONFIG_DIR: cwd, XDG_CONFIG_HOME: cwd, APPDATA: cwd, LOCALAPPDATA: cwd,
+      METACODES_AGENTCORE_LIB: metacodes.candidateLibraryPaths().find(p => fs.existsSync(p)) };
+    delete env.METACODES_HOME;
+    if (scenario === 'no-root') {
+      delete env.HOME;
+      delete env.USERPROFILE;
+    }
+    await promisify(execFile)(process.execPath, [path.join(__dirname, 'fixtures/saved-sessions.js'), scenario], { cwd, env });
+  });
+}
+
 function stdioMock(t) {
   const mock = process.env.METACODES_MOCK_MCP_SERVER || path.resolve(__dirname, '../../../zig-out/bin',
     process.platform === 'win32' ? 'mock_mcp_server.exe' : 'mock_mcp_server');

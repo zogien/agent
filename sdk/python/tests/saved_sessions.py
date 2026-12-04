@@ -1,0 +1,110 @@
+import json
+import sys
+import unittest
+from pathlib import Path
+
+import metacodes
+from mock_provider import MockProvider
+
+
+class SavedSessions(unittest.TestCase):
+    def status(self, code, operation, *args, **kwargs):
+        with self.assertRaises(metacodes.AgentCoreError) as caught:
+            operation(*args, **kwargs)
+        self.assertEqual(caught.exception.status_name, code)
+        return caught.exception
+
+    def test_no_root(self):
+        with metacodes.Runtime(tools=[]) as runtime:
+            self.status("INVALID_STATE", runtime.session, "mock-model", workspace=str(Path.cwd()),
+                        api_key="test-key", persist_transcript=True)
+
+    def test_saved_sessions(self):
+        cwd = str(Path.cwd())
+        state = Path(cwd, "state")
+        state.mkdir()
+        price = dict(model="mock-model", input_per_mtok=1, output_per_mtok=2, cache_read_per_mtok=3, cache_write_per_mtok=4)
+        settings = dict(state_dir=str(state), model_prices=[price], log_level="info", log_modules="agentcore:debug",
+                        log_file=str(Path(cwd, "runtime.log")), log_stderr="suppressed", signal_policy="default",
+                        install_layout="release", telemetry="off", kg_service_executable=sys.executable)
+        for key in settings:
+            with self.subTest(key=key), self.assertRaises(TypeError):
+                metacodes.Runtime(settings={key: 42})
+        for key in price:
+            with self.subTest(key=key), self.assertRaises(TypeError):
+                metacodes.Runtime(settings={"model_prices": [{**price, key: False}]})
+        with self.assertRaises(TypeError):
+            metacodes.Runtime(settings=[])
+        script = [("text", "ephemeral"), ("text", "first reply"), ("text", "discard this"), ("text", "continued")]
+        with metacodes.Runtime(tools=[], settings=settings) as runtime, MockProvider(script) as provider:
+            def session(**options):
+                return runtime.session("mock-model", workspace=cwd, api_key="test-key", base_url=provider.base_url, **options)
+
+            metacodes.Runtime(settings=settings).close()
+            self.status("INVALID_ARGUMENT", metacodes.Runtime, settings={**settings, "model_prices": []})
+            self.assertIn("runtime settings applied", Path(settings["log_file"]).read_text(encoding="utf-8"))
+            for options in (dict(persist_transcript=1), dict(saved_session_id=None)):
+                with self.assertRaises(TypeError):
+                    session(**options)
+            for method, args in (
+                (runtime.list_sessions, [cwd]), (runtime.resolve_session_id, [cwd, "a"]),
+                (runtime.read_messages, [cwd, "x", 0, 1]), (runtime.import_session, [cwd, "claude-code", cwd]),
+            ):
+                for i in range(len(args)):
+                    with self.subTest(method=method.__name__, arg=i), self.assertRaises(TypeError):
+                        method(*args[:i], False, *args[i + 1:])
+
+            ephemeral = session(persist_transcript=False)
+            self.assertEqual(ephemeral.run("temporary").text, "ephemeral")
+            ephemeral.close()
+            self.assertEqual(runtime.list_sessions(cwd)["sessions"], [])
+
+            saved = session(persist_transcript=True)
+            self.assertEqual(saved.run("first question").text, "first reply")
+            sid = saved.describe()["session_id"]
+            listing = runtime.list_sessions(cwd)
+            entry, = listing["sessions"]
+            self.assertEqual((entry["session_id"], entry["message_count"]), (sid, 2))
+            project = Path(listing["project_dir"])
+            self.assertEqual(project.parent, state / "projects")
+            meta = json.loads((project / sid / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(entry["last_modified_ns"], meta["last_modified_ns"])
+            self.assertEqual(runtime.resolve_session_id(cwd, sid[:6]), entry)
+            error = self.status("INVALID_ARGUMENT", runtime.resolve_session_id, cwd, "absent")
+            self.assertEqual(error.failure["error"], "no_matching_session")
+            messages = runtime.read_messages(cwd, sid)["messages"]
+            self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
+            for message, expected in zip(messages, ("first question", "first reply")):
+                self.assertIn({"type": "text", "text": expected, "host_injected": False}, message["blocks"])
+            self.assertEqual(runtime.read_messages(cwd, sid, 1, 1)["messages"][0]["index"], 1)
+            resume = dict(persist_transcript=True, saved_session_id=sid)
+            self.status("LOGICAL_SESSION_CONFLICT", session, **resume)
+            self.status("INVALID_ARGUMENT", session, saved_session_id=sid)
+            saved.run("discarded question")
+            self.assertEqual(runtime.read_messages(cwd, sid)["total"], 4)
+            saved.set_model("updated-model")
+            self.assertEqual(saved.describe()["model"], "updated-model")
+            saved.rewind_to_user_message(3)
+            self.assertEqual(runtime.read_messages(cwd, sid)["total"], 2)
+            self.assertEqual(runtime.list_sessions(cwd)["sessions"][0]["model"], "updated-model")
+            saved.close()
+            reopened = session(**resume)
+            self.assertEqual(reopened.run("another question").text, "continued")
+            history = json.dumps(provider.requests[-1]["messages"])
+            self.assertIn("first question", history)
+            self.assertIn("first reply", history)
+            self.assertNotIn("discarded question", history)
+            self.assertEqual(runtime.read_messages(cwd, sid)["total"], 4)
+            reopened.close()
+
+            file = str(Path(__file__).resolve().parents[2] / "fixtures/saved-claude-code.jsonl")
+            imported = runtime.import_session(cwd, "claude-code", file)
+            self.assertEqual(imported["model"], "imported:claude-code")
+            session(persist_transcript=True, saved_session_id=imported["session_id"]).close()
+            for source, path, kind in (("unknown", file, "invalid_source"), ("claude-code", "relative", "invalid_path")):
+                error = self.status("INVALID_ARGUMENT", runtime.import_session, cwd, source, path)
+                self.assertEqual(error.failure["error"], kind)
+
+
+if __name__ == "__main__":
+    unittest.main()
