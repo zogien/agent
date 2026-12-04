@@ -138,6 +138,44 @@ function copyProfile(profile) {
   });
 }
 
+function stringField(value, key) {
+  if (typeof value !== 'string') throw new TypeError(key + ' must be a string');
+  return value;
+}
+
+function copySettings(settings) {
+  if (settings === undefined) return null;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings))
+    throw new TypeError('settings must be an object');
+  const result = {};
+  for (const key of ['stateDir', 'logModules', 'logFile', 'kgServiceExecutable'])
+    result[key] = Buffer.from(stringField(settings[key] === undefined ? '' : settings[key], key));
+  const choices = {
+    logLevel: ['from_environment', 'debug', 'info', 'warn', 'error'],
+    logStderr: ['allowed', 'suppressed'],
+    installLayout: ['development', 'release'],
+    signalPolicy: ['default', 'sigpipe_ignored'],
+    telemetry: ['off', 'on'],
+  };
+  for (const [key, names] of Object.entries(choices)) {
+    const value = settings[key];
+    result[key] = value === undefined ? 0 : names.indexOf(value);
+    if (result[key] < 0) throw new TypeError(key + ' must be one of ' + names.join(', '));
+  }
+  const { modelPrices = [] } = settings;
+  if (!Array.isArray(modelPrices)) throw new TypeError('modelPrices must be an array');
+  result.modelPrices = Array.from(modelPrices, ({ model, ...prices }) => {
+    const item = { model: Buffer.from(stringField(model, 'model')) };
+    for (const key of ['inputPerMtok', 'outputPerMtok', 'cacheReadPerMtok', 'cacheWritePerMtok']) {
+      const value = prices[key] === undefined ? 0 : prices[key];
+      if (typeof value !== 'number') throw new TypeError(key + ' must be a number');
+      item[key] = value;
+    }
+    return item;
+  });
+  return result;
+}
+
 function copyCapabilities(entries = []) {
   if (!Array.isArray(entries) || entries.length > 256) throw new RangeError('modelCapabilities allows up to 256 models');
   return Array.from(entries, ({ model, imageInput, maxInputTokens = 0, maxTokens = 0 }) => {
@@ -387,7 +425,7 @@ class Runtime {
   #catalogs = new Map();
 
   constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, progressUpdates = false,
-    enableTeams = false, mcpServers = [], mcpCatalogLimits, processPlugins = [] } = {}) {
+    enableTeams = false, mcpServers = [], mcpCatalogLimits, processPlugins = [], settings } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
     if (typeof progressUpdates !== 'boolean') throw new TypeError('progressUpdates must be a boolean');
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
@@ -420,8 +458,46 @@ class Runtime {
       return { root: Buffer.from(path.resolve(root)), layer: code };
     });
     this._mcpJobs = 0;
+    this._transcriptJobs = 0;
     this._handle = this._native.runtimeCreate(this.tools, specs, preview,
-      { enableTeams, progressUpdates, plugins, servers: mcp.servers(mcpServers, this._native), limits });
+      { enableTeams, progressUpdates, plugins, servers: mcp.servers(mcpServers, this._native), limits,
+        settings: copySettings(settings), AgentCoreError });
+  }
+
+  async #transcript(operation, fields, projection) {
+    if (!this._handle) throw new Error('runtime is closed');
+    this._transcriptJobs++;
+    try {
+      const result = await this._native[operation](this._handle, JSON.stringify(fields));
+      if (result.status) {
+        const error = new AgentCoreError(operation, result.status, result.statusName, result.diagnostic);
+        if (result.document) error.failure = JSON.parse(result.document);
+        throw error;
+      }
+      return projection ? decode(projection, result.document) : JSON.parse(result.document);
+    } finally { this._transcriptJobs--; }
+  }
+
+  async listSessions({ cwd }) {
+    return this.#transcript('listSessions', { cwd: stringField(cwd, 'cwd') }, 7);
+  }
+
+  async resolveSessionId({ cwd, query }) {
+    return this.#transcript('resolveSessionId', { cwd: stringField(cwd, 'cwd'), query: stringField(query, 'query') }, 8);
+  }
+
+  async readMessages({ cwd, sessionId, offset = 0, limit = 100 }) {
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(limit))
+      throw new TypeError('offset and limit must be safe integers');
+    return this.#transcript('readMessages', {
+      cwd: stringField(cwd, 'cwd'), session_id: stringField(sessionId, 'sessionId'), offset, limit,
+    });
+  }
+
+  async importSession({ cwd, source, path }) {
+    return this.#transcript('importSession', {
+      cwd: stringField(cwd, 'cwd'), source: stringField(source, 'source'), path: stringField(path, 'path'),
+    }, 8);
   }
 
   async applyMcpConfiguration({ desiredRevision, servers }) {
@@ -503,6 +579,7 @@ class Runtime {
   close() {
     if (!this._handle) return;
     if (this._restores) throw new Error('session restore in progress');
+    if (this._transcriptJobs) throw new Error('transcript operation in progress');
     if (this._mcpJobs) throw new Error('MCP operation in progress');
     for (const session of [...this.sessions]) session.close();
     for (const catalog of this.#catalogs.keys()) this.releaseCatalog(catalog);
@@ -567,7 +644,10 @@ class Session {
     const journal = ['ephemeral', 'durable_workspace'].indexOf(options.runJournalMode ?? 'ephemeral');
     if (journal < 0) throw new TypeError('invalid runJournalMode');
     if (readCheckpoint && options.promptProfile != null) throw new TypeError('restore uses the checkpoint prompt profile');
-    const { skillCatalog, skillPolicy } = options;
+    const { persistTranscript = false, savedSessionId = '', skillCatalog, skillPolicy } = options;
+    if (typeof persistTranscript !== 'boolean') throw new TypeError('persistTranscript must be a boolean');
+    if (readCheckpoint && (persistTranscript || savedSessionId))
+      throw new TypeError('restore uses the checkpoint session');
     const bindSkills = skillCatalog !== undefined || skillPolicy !== undefined;
     const config = {
       hasUiHandler: Boolean(onUiRequest),
@@ -577,6 +657,7 @@ class Session {
       grants: bindSkills ? copyGrants(skillPolicy) : null,
       catalog: bindSkills ? runtime._catalogHandle(skillCatalog) : null,
       promptProfile: copyProfile(options.promptProfile),
+      AgentCoreError, persistTranscript: Number(persistTranscript), savedSessionId: Buffer.from(stringField(savedSessionId, 'savedSessionId')),
       modelCapabilities: copyCapabilities(options.modelCapabilities),
       durableBudget: copyBudget(options.durableBudget),
       limits: options.limits,

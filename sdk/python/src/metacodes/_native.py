@@ -652,7 +652,16 @@ AuthApi = _slot_table("AuthApi", 9)
 ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
-TranscriptApi = _slot_table("TranscriptApi", 4)
+JsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, ctypes.POINTER(OwnedBytes), _DIAG)
+
+
+class TranscriptApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32), ("reserved0", ctypes.c_uint32),
+        ("list_sessions", JsonRequestFn), ("read_messages", JsonRequestFn),
+        ("resolve_session_id", JsonRequestFn), ("import_session", JsonRequestFn),
+    ]
+
 JobsApi = _slot_table("JobsApi", 4)
 KgApi = _slot_table("KgApi", 3)
 TeamworkApi = _slot_table("TeamworkApi", 4)
@@ -697,6 +706,7 @@ class AgentCoreError(RuntimeError):
         self.status = status
         self.status_name = STATUS_NAMES.get(status, "UNKNOWN_%d" % status)
         self.diagnostic = diagnostic
+        self.failure = None
         message = "%s failed: %s" % (operation, self.status_name)
         if diagnostic:
             message += ": " + diagnostic

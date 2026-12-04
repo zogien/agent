@@ -28,14 +28,11 @@ REVISION_30_NODE_DEFERRALS = {
         "models": "list_offers resolve_selection usage_quota validate_selection",
         "provider": "add_custom describe list probe remove_custom set_default",
         "runtime": "lock_process_spawn unlock_process_spawn",
-        "runtime_config_v1": "settings",
         "session": "request_background run_shell",
         "session_control": "reload_hooks set_run_policy",
-        "session_create_config_v1": "persist_transcript reserved1 saved_session_id",
         "skill": "set_overrides",
         "team": "deliver_message read_inbox",
         "teamwork": "interview prepare snapshot start",
-        "transcript": "import_session list_sessions read_messages resolve_session_id",
     }.items()
     for field in fields.split()
 }
@@ -190,6 +187,9 @@ def check(root=ROOT):
         source = source_path.read_text(encoding="utf-8")
         access = r"g_api->(\w+)->(\w+)\s*\(" if language == "node" else r"\.api\.(\w+)\.contents\.(\w+)\s*\("
         calls = {f"{table}.{field}" for table, field in re.findall(access, source)}
+        if language == "python":
+            calls.update("transcript." + field for field in re.findall(
+                r"self\._transcript\(self\._lib\.api\.transcript\.contents\.(\w+),", source))
         manifest = json.loads((root / f"sdk/{language}/abi-coverage.json").read_text(encoding="utf-8"))
         for key in sorted(keys ^ manifest.keys()):
             errors.append(f"{language} {key}: " + ("missing from manifest" if key in keys else "absent from header"))

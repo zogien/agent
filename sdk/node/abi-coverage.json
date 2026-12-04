@@ -515,30 +515,14 @@
   "mcp.submit_login_input": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
-  "model_price_v1.cache_read_per_mtok": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "model_price_v1.cache_write_per_mtok": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "model_price_v1.input_per_mtok": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "model_price_v1.model": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "model_price_v1.output_per_mtok": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "model_price_v1.reserved": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "model_price_v1.reserved0": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "model_price_v1.struct_size": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
+  "model_price_v1.cache_read_per_mtok": "RuntimeOptions.settings",
+  "model_price_v1.cache_write_per_mtok": "RuntimeOptions.settings",
+  "model_price_v1.input_per_mtok": "RuntimeOptions.settings",
+  "model_price_v1.model": "RuntimeOptions.settings",
+  "model_price_v1.output_per_mtok": "RuntimeOptions.settings",
+  "model_price_v1.reserved": "RuntimeOptions.settings",
+  "model_price_v1.reserved0": "RuntimeOptions.settings",
+  "model_price_v1.struct_size": "RuntimeOptions.settings",
   "models.list_offers": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
@@ -575,48 +559,20 @@
   "runtime.unlock_process_spawn": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
-  "runtime_config_v1.settings": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.install_layout_code": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.kg_service_executable": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.log_file": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.log_level_code": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.log_modules": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.log_stderr_code": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.model_price_count": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.model_prices": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.reserved": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.signal_policy_code": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.state_dir": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.struct_size": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "runtime_settings_v1.telemetry_code": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
+  "runtime_config_v1.settings": "RuntimeOptions.settings",
+  "runtime_settings_v1.install_layout_code": "RuntimeOptions.settings",
+  "runtime_settings_v1.kg_service_executable": "RuntimeOptions.settings",
+  "runtime_settings_v1.log_file": "RuntimeOptions.settings",
+  "runtime_settings_v1.log_level_code": "RuntimeOptions.settings",
+  "runtime_settings_v1.log_modules": "RuntimeOptions.settings",
+  "runtime_settings_v1.log_stderr_code": "RuntimeOptions.settings",
+  "runtime_settings_v1.model_price_count": "RuntimeOptions.settings",
+  "runtime_settings_v1.model_prices": "RuntimeOptions.settings",
+  "runtime_settings_v1.reserved": "RuntimeOptions.settings",
+  "runtime_settings_v1.signal_policy_code": "RuntimeOptions.settings",
+  "runtime_settings_v1.state_dir": "RuntimeOptions.settings",
+  "runtime_settings_v1.struct_size": "RuntimeOptions.settings",
+  "runtime_settings_v1.telemetry_code": "RuntimeOptions.settings",
   "session.request_background": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
@@ -632,15 +588,9 @@
   "session_control.set_run_policy": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
-  "session_create_config_v1.persist_transcript": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "session_create_config_v1.reserved1": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "session_create_config_v1.saved_session_id": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
+  "session_create_config_v1.persist_transcript": "SessionOptions.persistTranscript",
+  "session_create_config_v1.reserved1": "SessionOptions.persistTranscript",
+  "session_create_config_v1.saved_session_id": "SessionOptions.savedSessionId",
   "skill.set_overrides": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
@@ -662,16 +612,8 @@
   "teamwork.start": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
-  "transcript.import_session": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "transcript.list_sessions": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "transcript.read_messages": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
-  "transcript.resolve_session_id": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  }
+  "transcript.import_session": "Runtime.importSession",
+  "transcript.list_sessions": "Runtime.listSessions",
+  "transcript.read_messages": "Runtime.readMessages",
+  "transcript.resolve_session_id": "Runtime.resolveSessionId"
 }

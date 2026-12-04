@@ -389,7 +389,7 @@ typedef struct runtime_s {
     tool_ctx_t *tool_contexts;
     owned_t *tool_strings; /* 3 per tool: name, description, schema */
     uint32_t tool_count;
-    uint32_t mcp_jobs;
+    uint32_t runtime_jobs;
     int destroyed;
 } runtime_t;
 
@@ -437,6 +437,52 @@ static runtime_t *get_runtime(napi_env env, napi_value value) {
     return runtime;
 }
 
+static void throw_create_status(napi_env env, napi_value opts, const char *operation, uint32_t status,
+                                metask_agentcore_owned_bytes_v1 *diagnostic) {
+    napi_value ctor = node_field(env, opts, "AgentCoreError"), args[4], error;
+    napi_create_string_utf8(env, operation, NAPI_AUTO_LENGTH, &args[0]);
+    napi_create_uint32(env, status, &args[1]);
+    napi_create_string_utf8(env, status_name(status), NAPI_AUTO_LENGTH, &args[2]);
+    args[3] = make_string(env, &(owned_t){diagnostic->ptr, diagnostic->len});
+    if (ctor && napi_new_instance(env, ctor, 4, args, &error) == napi_ok) {
+        g_api->buffer_release(diagnostic);
+        napi_throw(env, error);
+    } else throw_status(env, operation, status, diagnostic);
+}
+
+static int read_settings(napi_env env, napi_value value, metask_agentcore_runtime_settings_v1 *settings,
+                         metask_agentcore_model_price_v1 **prices) {
+    settings->struct_size = sizeof(*settings);
+    napi_value array = node_field(env, value, "modelPrices");
+    uint32_t count;
+    if (napi_get_array_length(env, array, &count) != napi_ok ||
+        !get_property_u32(env, value, "logLevel", &settings->log_level_code) ||
+        !get_property_u32(env, value, "logStderr", &settings->log_stderr_code) ||
+        !get_property_u32(env, value, "installLayout", &settings->install_layout_code) ||
+        !get_property_u32(env, value, "signalPolicy", &settings->signal_policy_code) ||
+        !get_property_u32(env, value, "telemetry", &settings->telemetry_code) ||
+        !buffer_view(env, value, "logModules", &settings->log_modules) ||
+        !buffer_view(env, value, "logFile", &settings->log_file) ||
+        !buffer_view(env, value, "stateDir", &settings->state_dir) ||
+        !buffer_view(env, value, "kgServiceExecutable", &settings->kg_service_executable)) return 0;
+    if (!count) return 1;
+    *prices = calloc(count, sizeof(**prices));
+    if (!*prices) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value item = node_element(env, array, i);
+        metask_agentcore_model_price_v1 *p = &(*prices)[i];
+        p->struct_size = sizeof(*p);
+        if (!buffer_view(env, item, "model", &p->model) ||
+            napi_get_value_double(env, node_field(env, item, "inputPerMtok"), &p->input_per_mtok) != napi_ok ||
+            napi_get_value_double(env, node_field(env, item, "outputPerMtok"), &p->output_per_mtok) != napi_ok ||
+            napi_get_value_double(env, node_field(env, item, "cacheReadPerMtok"), &p->cache_read_per_mtok) != napi_ok ||
+            napi_get_value_double(env, node_field(env, item, "cacheWritePerMtok"), &p->cache_write_per_mtok) != napi_ok) return 0;
+    }
+    settings->model_prices = *prices;
+    settings->model_price_count = count;
+    return 1;
+}
+
 static napi_value runtime_create(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value argv[4];
@@ -463,6 +509,8 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     metask_agentcore_host_stream_tool_v1 *stream_tools = NULL;
     uint32_t buffered_count = 0, stream_count = 0;
     mcp_servers_t servers = {0};
+    metask_agentcore_runtime_settings_v1 settings = {0};
+    metask_agentcore_model_price_v1 *prices = NULL;
     if (runtime == NULL) {
         free_list(&builtin);
         napi_throw_error(env, NULL, "out of memory");
@@ -562,6 +610,16 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         }
         plugins.process_plugins = count ? sources : NULL;
         plugins.process_plugin_count = count;
+        napi_value settings_value = node_field(env, opts, "settings");
+        napi_valuetype settings_type;
+        if (napi_typeof(env, settings_value, &settings_type) != napi_ok) goto fail;
+        if (settings_type == napi_object) {
+            if (!read_settings(env, settings_value, &settings, &prices)) {
+                napi_throw_error(env, NULL, "cannot marshal runtime settings");
+                goto fail;
+            }
+            config.settings = &settings;
+        }
         config.enable_teams = teams;
         config.mcp_catalog_limits = type == napi_null ? NULL : &limits;
         config.mcp_servers = servers.items;
@@ -569,6 +627,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->runtime->create(&config, plugins.process_plugin_count || stream_count ? &plugins : NULL, &runtime->handle, &diagnostic);
+    free(prices);
     free_servers(&servers);
     free_list(&builtin);
     free(host_tools);
@@ -576,7 +635,8 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     stream_tools = NULL;
     host_tools = NULL;
     if (status != METASK_AGENTCORE_STATUS_OK) {
-        throw_status(env, "runtime.create", status, &diagnostic);
+        if (argc == 4) throw_create_status(env, argv[3], "runtime.create", status, &diagnostic);
+        else throw_status(env, "runtime.create", status, &diagnostic);
         goto fail_after_list;
     }
     g_api->buffer_release(&diagnostic);
@@ -585,6 +645,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     return external;
 
 fail:
+    free(prices);
     free_servers(&servers);
     free_list(&builtin);
 fail_after_list:
@@ -603,8 +664,8 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     runtime_t *runtime = get_runtime(env, argv[0]);
     if (runtime == NULL) return NULL;
-    if (runtime->mcp_jobs) {
-        napi_throw_error(env, "BUSY", "MCP operation in progress");
+    if (runtime->runtime_jobs) {
+        napi_throw_error(env, "BUSY", "runtime operation in progress");
         return NULL;
     }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
@@ -621,10 +682,10 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
 
 /* ---------- Session ---------- */
 
-enum mcp_operation { MCP_REFRESH, MCP_APPLY, MCP_DESCRIBE };
+enum runtime_operation { MCP_REFRESH, MCP_APPLY, MCP_DESCRIBE, LIST_SESSIONS, READ_MESSAGES, RESOLVE_SESSION_ID, IMPORT_SESSION };
 typedef struct {
     runtime_t *runtime;
-    enum mcp_operation operation;
+    enum runtime_operation operation;
     napi_threadsafe_function completion;
     mcp_environment_t *owner;
     mutex_t lock;
@@ -633,17 +694,23 @@ typedef struct {
     napi_deferred promise;
     napi_ref inputs;
     mcp_servers_t servers;
+    owned_t request;
     metask_agentcore_mcp_configuration_v1 config;
     metask_agentcore_mcp_apply_report_v1 report;
     uint64_t generation;
     uint32_t status;
     metask_agentcore_owned_bytes_v1 diagnostic, document;
-} mcp_job_t;
+} runtime_job_t;
 
-static THREAD_RESULT execute_mcp_job(void *data) {
-    mcp_job_t *job = data;
+static THREAD_RESULT execute_runtime_job(void *data) {
+    runtime_job_t *job = data;
     metask_agentcore_runtime *r = job->runtime->handle;
+    metask_agentcore_bytes_view_v1 request = view_of(&job->request);
     switch (job->operation) {
+    case LIST_SESSIONS: job->status = g_api->transcript->list_sessions(r, request, &job->document, &job->diagnostic); break;
+    case READ_MESSAGES: job->status = g_api->transcript->read_messages(r, request, &job->document, &job->diagnostic); break;
+    case RESOLVE_SESSION_ID: job->status = g_api->transcript->resolve_session_id(r, request, &job->document, &job->diagnostic); break;
+    case IMPORT_SESSION: job->status = g_api->transcript->import_session(r, request, &job->document, &job->diagnostic); break;
     case MCP_REFRESH: job->status = g_api->mcp->refresh(r, &job->generation, &job->diagnostic); break;
     case MCP_DESCRIBE: job->status = g_api->mcp->describe(r, &job->document, &job->diagnostic); break;
     case MCP_APPLY: job->status = g_api->mcp->apply_configuration(r, &job->config, &job->report, &job->diagnostic); break;
@@ -659,7 +726,8 @@ static THREAD_RESULT execute_mcp_job(void *data) {
     return THREAD_DONE;
 }
 
-static void free_mcp_job(napi_env env, mcp_job_t *job) {
+static void free_runtime_job(napi_env env, runtime_job_t *job) {
+    free(job->request.ptr);
     free_servers(&job->servers);
     if (job->inputs) napi_delete_reference(env, job->inputs);
     cond_destroy(&job->wake);
@@ -669,26 +737,36 @@ static void free_mcp_job(napi_env env, mcp_job_t *job) {
     free(job);
 }
 
-static void finalize_mcp_job(napi_env env, void *data, void *hint) {
-    mcp_job_t *job = data;
+static void finalize_runtime_job(napi_env env, void *data, void *hint) {
+    runtime_job_t *job = data;
     mutex_lock(&job->lock);
     if (job->started && !job->finished) {
         job->stopping = true;
-        stop_mcp_environment(job->owner);
+        if (job->owner) stop_mcp_environment(job->owner);
         while (!job->finished) cond_wait(&job->wake, &job->lock);
     }
     mutex_unlock(&job->lock);
     g_api->buffer_release(&job->diagnostic);
     g_api->buffer_release(&job->document);
-    free_mcp_job(env, job);
+    free_runtime_job(env, job);
 }
 
-static void complete_mcp_job(napi_env env, napi_value callback, void *ctx, void *data) {
-    mcp_job_t *job = ctx;
+static void complete_runtime_job(napi_env env, napi_value callback, void *ctx, void *data) {
+    runtime_job_t *job = ctx;
     if (!env) return;
-    job->runtime->mcp_jobs--;
+    job->runtime->runtime_jobs--;
     napi_value value;
-    if (job->status) {
+    if (job->operation >= LIST_SESSIONS) {
+        napi_create_object(env, &value);
+        napi_value status, name;
+        napi_create_uint32(env, job->status, &status);
+        napi_create_string_utf8(env, status_name(job->status), NAPI_AUTO_LENGTH, &name);
+        node_set_field(env, value, "status", status);
+        node_set_field(env, value, "statusName", name);
+        node_set_field(env, value, "diagnostic", make_string(env, &(owned_t){job->diagnostic.ptr, job->diagnostic.len}));
+        node_set_field(env, value, "document", make_string(env, &(owned_t){job->document.ptr, job->document.len}));
+        napi_resolve_deferred(env, job->promise, value);
+    } else if (job->status) {
         const char *code = status_name(job->status);
         napi_value label, message;
         napi_create_string_utf8(env, code, NAPI_AUTO_LENGTH, &label);
@@ -712,54 +790,65 @@ static void complete_mcp_job(napi_env env, napi_value callback, void *ctx, void 
     }
 }
 
-static napi_value queue_mcp_job(napi_env env, napi_callback_info info, enum mcp_operation op) {
+static napi_value queue_runtime_job(napi_env env, napi_callback_info info, enum runtime_operation op) {
     size_t argc = 2;
     napi_value argv[2], name, promise;
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     runtime_t *runtime = get_runtime(env, argv[0]);
     if (!runtime) return NULL;
-    mcp_job_t *job = calloc(1, sizeof(*job));
+    runtime_job_t *job = calloc(1, sizeof(*job));
     if (!job) { napi_throw_error(env, NULL, "out of memory"); return NULL; }
     atomic_fetch_add(&runtime->refs, 1);
     mutex_init(&job->lock);
     cond_init(&job->wake);
     job->operation = op;
     job->runtime = runtime;
-    if (napi_get_instance_data(env, (void **)&job->owner) != napi_ok) {
-        free_mcp_job(env, job);
-        return NULL;
+    if (op >= LIST_SESSIONS) {
+        if (argc != 2 || !get_string(env, argv[1], &job->request)) {
+            free_runtime_job(env, job);
+            return NULL;
+        }
+    } else {
+        if (napi_get_instance_data(env, (void **)&job->owner) != napi_ok) {
+            free_runtime_job(env, job);
+            return NULL;
+        }
+        atomic_fetch_add(&job->owner->refs, 1);
     }
-    atomic_fetch_add(&job->owner->refs, 1);
     if (op == MCP_APPLY) {
         if (argc != 2 || !read_u64(env, argv[1], "desiredRevision", &job->config.desired_revision) ||
             napi_create_reference(env, argv[1], 1, &job->inputs) != napi_ok ||
             !read_servers(env, node_field(env, argv[1], "servers"), &job->servers)) {
             napi_throw_type_error(env, NULL, "invalid MCP configuration");
-            free_mcp_job(env, job);
+            free_runtime_job(env, job);
             return NULL;
         }
         job->config.struct_size = sizeof(job->config);
         job->config.servers = job->servers.items;
         job->config.server_count = job->servers.count;
     }
-    if (napi_create_string_utf8(env, "metacodes.mcp.control", NAPI_AUTO_LENGTH, &name) == napi_ok &&
+    if (napi_create_string_utf8(env, "metacodes.runtime.control", NAPI_AUTO_LENGTH, &name) == napi_ok &&
         napi_create_promise(env, &job->promise, &promise) == napi_ok &&
-        napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, job, finalize_mcp_job,
-                                       job, complete_mcp_job, &job->completion) == napi_ok) {
-        if (spawn_thread(execute_mcp_job, job) == 0) {
+        napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, job, finalize_runtime_job,
+                                       job, complete_runtime_job, &job->completion) == napi_ok) {
+        if (spawn_thread(execute_runtime_job, job) == 0) {
             job->started = true;
-            runtime->mcp_jobs++;
+            runtime->runtime_jobs++;
             return promise;
         }
         napi_release_threadsafe_function(job->completion, napi_tsfn_abort);
-    } else free_mcp_job(env, job);
-    napi_throw_error(env, NULL, "cannot queue MCP operation");
+    } else free_runtime_job(env, job);
+    napi_throw_error(env, NULL, "cannot queue runtime operation");
     return NULL;
 }
 
-static napi_value refresh_mcp(napi_env env, napi_callback_info info) { return queue_mcp_job(env, info, MCP_REFRESH); }
-static napi_value describe_mcp(napi_env env, napi_callback_info info) { return queue_mcp_job(env, info, MCP_DESCRIBE); }
-static napi_value apply_mcp(napi_env env, napi_callback_info info) { return queue_mcp_job(env, info, MCP_APPLY); }
+static napi_value refresh_mcp(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, MCP_REFRESH); }
+static napi_value describe_mcp(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, MCP_DESCRIBE); }
+static napi_value apply_mcp(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, MCP_APPLY); }
+static napi_value list_sessions(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, LIST_SESSIONS); }
+static napi_value read_messages(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, READ_MESSAGES); }
+static napi_value resolve_session_id(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, RESOLVE_SESSION_ID); }
+static napi_value import_session(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, IMPORT_SESSION); }
 
 typedef struct session_s {
     struct session_s *next;
@@ -1658,6 +1747,11 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.struct_size = (uint32_t)sizeof(config);
     config.host = &host;
     config.model = view_of(&model);
+    if (!get_property_u32(env, cfg, "persistTranscript", &config.persist_transcript) ||
+        !buffer_view(env, cfg, "savedSessionId", &config.saved_session_id)) {
+        napi_throw_type_error(env, NULL, "invalid saved session options");
+        goto done;
+    }
     config.prompt_profile = profile.profile.section_count ? &profile.profile : NULL;
 
     session = (session_t *)calloc(1, sizeof(session_t));
@@ -1706,7 +1800,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         napi_release_threadsafe_function(session->tsfn, napi_tsfn_abort);
         free(session);
         session = NULL;
-        throw_status(env, argc == 4 ? "session.restore" : "session.create", status, &diagnostic);
+        if (argc == 4) throw_status(env, "session.restore", status, &diagnostic);
+        else throw_create_status(env, cfg, "session.create", status, &diagnostic);
         goto done;
     }
     g_api->buffer_release(&diagnostic);
@@ -2416,6 +2511,10 @@ NAPI_MODULE_INIT() {
     EXPORT("mcpReply", mcp_reply);
     EXPORT("applyMcp", apply_mcp);
     EXPORT("describeMcp", describe_mcp);
+    EXPORT("listSessions", list_sessions);
+    EXPORT("readMessages", read_messages);
+    EXPORT("resolveSessionId", resolve_session_id);
+    EXPORT("importSession", import_session);
     EXPORT("refreshMcp", refresh_mcp);
     EXPORT("updateMcpSelection", update_mcp_selection);
     EXPORT("describeTeam", describe_team);

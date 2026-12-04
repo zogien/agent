@@ -17,14 +17,34 @@ from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Seque
 from . import _native as n
 
 
-class _ModelCapabilityName(TypedDict):
+class _ModelName(TypedDict):
     model: str
 
 
-class ModelCapability(_ModelCapabilityName, total=False):
+class ModelCapability(_ModelName, total=False):
     image_input: bool
     max_input_tokens: int
     max_tokens: int
+
+
+class ModelPrice(_ModelName, total=False):
+    input_per_mtok: float
+    output_per_mtok: float
+    cache_read_per_mtok: float
+    cache_write_per_mtok: float
+
+
+class RuntimeSettings(TypedDict, total=False):
+    log_level: Literal["from_environment", "debug", "info", "warn", "error"]
+    log_modules: str
+    log_file: str
+    state_dir: str
+    model_prices: Sequence[ModelPrice]
+    log_stderr: Literal["allowed", "suppressed"]
+    install_layout: Literal["development", "release"]
+    signal_policy: Literal["default", "sigpipe_ignored"]
+    telemetry: Literal["off", "on"]
+    kg_service_executable: str
 
 
 class SessionDescription(TypedDict, total=False):
@@ -418,6 +438,41 @@ class _RunState:
                 self.usage[key] += int(payload.get(key, 0) or 0)
 
 
+def _runtime_settings(arena: n.ViewArena, settings: RuntimeSettings):
+    if not isinstance(settings, dict):
+        raise TypeError("settings must be a dictionary")
+    native = n.RuntimeSettings(struct_size=ctypes.sizeof(n.RuntimeSettings))
+    for key in ("log_modules", "log_file", "state_dir", "kg_service_executable"):
+        setattr(native, key, arena.view(_string(settings.get(key, ""))))
+    choices = {
+        "log_level": ("from_environment", "debug", "info", "warn", "error"),
+        "log_stderr": ("allowed", "suppressed"),
+        "install_layout": ("development", "release"),
+        "signal_policy": ("default", "sigpipe_ignored"),
+        "telemetry": ("off", "on"),
+    }
+    for key, names in choices.items():
+        value = _string(settings.get(key, names[0]))
+        setattr(native, key + "_code", names.index(value))
+    prices = settings.get("model_prices", ())
+    if not isinstance(prices, (list, tuple)):
+        raise TypeError("model_prices must be a list or tuple")
+    if prices:
+        array = arena.keep((n.ModelPrice * len(prices))())
+        for target, item in zip(array, prices):
+            if not isinstance(item, dict):
+                raise TypeError("each model price must be a dictionary")
+            target.struct_size = ctypes.sizeof(n.ModelPrice)
+            target.model = arena.view(_string(item.get("model")))
+            for key in ("input_per_mtok", "output_per_mtok", "cache_read_per_mtok", "cache_write_per_mtok"):
+                price = item.get(key, 0)
+                if type(price) not in (int, float):
+                    raise TypeError(key + " must be a number")
+                setattr(target, key, price)
+        native.model_prices, native.model_price_count = array, len(array)
+    return ctypes.pointer(arena.keep(native))
+
+
 class Runtime:
     """An AgentCore Runtime: the tool catalog sessions select from.
 
@@ -436,6 +491,7 @@ class Runtime:
         enable_teams: bool = False,
         process_plugins: Sequence[dict] = (),
         progress_updates: bool = False,
+        settings: Optional[RuntimeSettings] = None,
     ) -> None:
         if not isinstance(preview, bool):
             raise TypeError("preview must be a boolean")
@@ -488,6 +544,8 @@ class Runtime:
             raise ValueError("process_plugins allows up to 64 sources")
         sources = (n.ProcessPluginSource * len(process_plugins))()
         plugin_arena = n.ViewArena()
+        if settings is not None:
+            config.settings = _runtime_settings(plugin_arena, settings)
         layers = ("builtin", "personal", "project", "session", "managed")
         for source, spec in zip(sources, process_plugins):
             if not spec["root"] or spec["layer"] not in layers:
@@ -507,6 +565,7 @@ class Runtime:
         self._lib.check("runtime.create", status, diagnostic)
         self._handle = handle
         self._sessions: List["Session"] = []
+        self._transcript_lock = threading.Lock()
 
     def _publish(self, owned: n.OwnedBytes, data: bytes) -> None:
         if not data:
@@ -579,6 +638,37 @@ class Runtime:
 
         return execute
 
+    def _transcript(self, slot, operation: str, **request: Any) -> dict:
+        arena = n.ViewArena()
+        result, diagnostic = n.OwnedBytes(), n.OwnedBytes()
+        with self._transcript_lock:
+            status = slot(self._handle, arena.view(json.dumps(request)), ctypes.byref(result), ctypes.byref(diagnostic))
+        document = self._lib.take_bytes(result)
+        try:
+            self._lib.check("transcript." + operation, status, diagnostic)
+        except n.AgentCoreError as error:
+            if document:
+                error.failure = json.loads(document)
+            raise
+        return json.loads(document)
+
+    def list_sessions(self, cwd: str) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.list_sessions, "list_sessions", cwd=_string(cwd))
+
+    def resolve_session_id(self, cwd: str, query: str) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.resolve_session_id, "resolve_session_id",
+                                cwd=_string(cwd), query=_string(query))
+
+    def read_messages(self, cwd: str, session_id: str, offset: int = 0, limit: int = 100) -> dict:
+        if type(offset) is not int or type(limit) is not int:
+            raise TypeError("offset and limit must be integers")
+        return self._transcript(self._lib.api.transcript.contents.read_messages, "read_messages",
+                                cwd=_string(cwd), session_id=_string(session_id), offset=offset, limit=limit)
+
+    def import_session(self, cwd: str, source: str, path: str) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.import_session, "import_session",
+                                cwd=_string(cwd), source=_string(source), path=_string(path))
+
     def session(self, model: str, **options: Any) -> "Session":
         """Create a :class:`Session`; see its constructor for ``options``."""
         session = Session(self, model, **options)
@@ -594,9 +684,12 @@ class Runtime:
         for session in list(self._sessions):
             session.close(timeout)
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.runtime.contents.destroy(self._handle, ctypes.byref(diagnostic))
-        if status == n.STATUS_OK:
-            self._handle = ctypes.c_void_p()
+        with self._transcript_lock:
+            if not self._handle:
+                return
+            status = self._lib.api.runtime.contents.destroy(self._handle, ctypes.byref(diagnostic))
+            if status == n.STATUS_OK:
+                self._handle = ctypes.c_void_p()
         self._lib.check("runtime.destroy", status, diagnostic)
 
     def __enter__(self) -> "Runtime":
@@ -718,6 +811,8 @@ class Session:
         shell: str = "disabled",
         openai_protocol: Optional[str] = None,
         prompt_profile: Optional[Sequence[dict]] = None,
+        persist_transcript: bool = False,
+        saved_session_id: str = "",
         model_capabilities: Sequence[ModelCapability] = (),
         durable_budget: Optional[dict] = None,
         run_journal_mode: str = "ephemeral",
@@ -824,6 +919,10 @@ class Session:
         config.host = ctypes.pointer(host)
         config.model = arena.view(model)
         config.prompt_profile = _prompt_profile(arena, prompt_profile)
+        if type(persist_transcript) is not bool:
+            raise TypeError("persist_transcript must be a boolean")
+        config.persist_transcript = persist_transcript
+        config.saved_session_id = arena.view(_string(saved_session_id))
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)

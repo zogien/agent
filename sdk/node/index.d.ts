@@ -125,6 +125,7 @@ export class AgentCoreError extends Error {
   readonly code: string;
   readonly status: number;
   readonly diagnostic: string;
+  readonly failure?: { error: string; [key: string]: unknown };
 }
 
 export type PromptSection = {
@@ -171,6 +172,8 @@ export interface SessionOptions {
   skillCatalog?: SkillCatalog;
   skillPolicy?: readonly string[];
   promptProfile?: readonly PromptSection[] | null;
+  persistTranscript?: boolean;
+  savedSessionId?: string;
   modelCapabilities?: readonly { model: string; imageInput?: boolean; maxInputTokens?: number; maxTokens?: number }[];
   durableBudget?: DurableBudget;
   runJournalMode?: 'ephemeral' | 'durable_workspace';
@@ -283,7 +286,53 @@ export class Session {
   close(): void;
 }
 
+export interface RuntimeSettings {
+  stateDir?: string;
+  logLevel?: 'from_environment' | 'debug' | 'info' | 'warn' | 'error';
+  logModules?: string;
+  logFile?: string;
+  logStderr?: 'allowed' | 'suppressed';
+  installLayout?: 'development' | 'release';
+  signalPolicy?: 'default' | 'sigpipe_ignored';
+  telemetry?: 'off' | 'on';
+  kgServiceExecutable?: string;
+  modelPrices?: readonly {
+    model: string;
+    inputPerMtok?: number;
+    outputPerMtok?: number;
+    cacheReadPerMtok?: number;
+    cacheWritePerMtok?: number;
+  }[];
+}
+
+export interface SavedSession {
+  session_id: string;
+  title: string;
+  model: string;
+  last_modified_ns: bigint;
+  message_count: number;
+}
+
+export type TranscriptBlock =
+  | { type: 'text'; text: string; host_injected: boolean }
+  | { type: 'tool_use'; id: string; name: string; input: string }
+  | { type: 'tool_result'; tool_use_id: string; content: string; is_error: boolean }
+  | { type: 'thinking'; thinking: string }
+  | { type: 'image'; media_type: string; data: string }
+  | { type: 'reasoning_item'; model: string };
+
+export interface TranscriptPage {
+  session_id: string;
+  total: number;
+  offset: number;
+  next_offset: number | null;
+  compact_boundary: number;
+  compact_summary: string | null;
+  messages: { index: number; role: string; origin: 'participant' | 'host'; blocks: TranscriptBlock[] }[];
+}
+
 export interface RuntimeOptions {
+  settings?: RuntimeSettings;
   processPlugins?: readonly { root: string; layer: 'builtin' | 'personal' | 'project' | 'session' | 'managed' }[];
   enableTeams?: boolean;
   progressUpdates?: boolean;
@@ -389,6 +438,10 @@ export interface SkillCatalog {
 export class Runtime {
   applyMcpConfiguration(config: { desiredRevision: number | bigint; servers: readonly McpServer[] }):
     Promise<{ disposition: 'applied' | 'superseded' | 'rejected'; desiredRevision: bigint; activeRevision: bigint; catalogGeneration: bigint }>;
+  listSessions(request: { cwd: string }): Promise<{ project_dir: string; sessions: SavedSession[] }>;
+  resolveSessionId(request: { cwd: string; query: string }): Promise<SavedSession>;
+  readMessages(request: { cwd: string; sessionId: string; offset?: number; limit?: number }): Promise<TranscriptPage>;
+  importSession(request: { cwd: string; source: string; path: string }): Promise<SavedSession>;
   refreshMcp(): Promise<bigint>;
   describeMcp(): Promise<McpCatalog>;
   constructor(options?: RuntimeOptions);
@@ -397,7 +450,7 @@ export class Runtime {
   resolveWorkspaceSkillCatalog(query?: SkillCatalogQuery): SkillCatalog;
   releaseCatalog(catalog: SkillCatalog): void;
   session(model: string, options?: SessionOptions): Session;
-  restoreSession(directory: string, options?: Omit<SessionOptions, 'promptProfile'> & { limits?: CheckpointLimits }): Promise<Session>;
+  restoreSession(directory: string, options?: Omit<SessionOptions, 'promptProfile' | 'persistTranscript' | 'savedSessionId'> & { limits?: CheckpointLimits }): Promise<Session>;
   close(): void;
 }
 
