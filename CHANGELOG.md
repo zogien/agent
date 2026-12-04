@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.18.0-fork.2 — 2026-12-05
+
 ### Added
 
 - Node and Python accept process-wide `settings` when creating a Runtime,
