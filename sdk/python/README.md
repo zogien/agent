@@ -42,6 +42,35 @@ reminder, at most twice per Run. The option defaults to `False`.
 
 The default tools are `Read`, `Glob` and `Grep`. Pass `tools=["Read"]` for a read-only file viewer without a ripgrep dependency.
 
+## Saved sessions
+
+Supply an absolute state directory in `settings["state_dir"]`, or set
+`METACODES_HOME` before creating the Runtime. Settings apply process-wide.
+Pass them on the first Runtime. Later Runtimes can omit them or pass equal
+settings. Different settings raise `AgentCoreError` with status name `INVALID_ARGUMENT`.
+
+```python
+def continue_conversation(cwd, state_dir, model):
+    with metacodes.Runtime(settings={"state_dir": state_dir}) as runtime:
+        options = {"workspace": cwd, "persist_transcript": True}
+        session = runtime.session(model, **options)
+        session.run("Remember the current milestone.")
+        sid = session.describe()["session_id"]
+        session.close()
+
+        entries = runtime.list_sessions(cwd)["sessions"]
+        saved = next(entry for entry in entries if entry["session_id"] == sid)
+        resumed = runtime.session(model, saved_session_id=saved["session_id"], **options)
+        return resumed.run("What was the milestone?")
+```
+
+Use an absolute existing directory for `cwd`. `resolve_session_id(cwd, query)`
+looks up an ID prefix. `read_messages(cwd, session_id, offset=0, limit=100)`
+returns message blocks with their wire fields, including `host_injected`.
+`import_session(cwd, source, path)` reads an absolute file path and returns an
+entry you can reopen. Structured refusals expose their wire error on
+`error.failure["error"]`.
+
 ## Session configuration and input
 
 ```python

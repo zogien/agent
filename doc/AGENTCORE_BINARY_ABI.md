@@ -3175,6 +3175,11 @@ names the files that did not parse.
 
 ### Saved sessions
 
+Node exposes the four transcript slots as Promise-returning Runtime methods.
+Python exposes them as synchronous Runtime methods. On a structured refusal,
+both preserve the status and diagnostic in `AgentCoreError` and decode the
+failure object from `out_result_json` into its `failure` attribute.
+
 The `transcript` table reads the sessions the CLI and AgentCore Hosts save
 under `<state root>/projects/<cwd hash>/<session id>/` (`transcript.jsonl` and
 `meta.json`). A Session is named by its 24-hex logical id, a byte string on
@@ -3187,11 +3192,12 @@ the same sessions; anything else is `invalid_cwd`.
 A Session created through the ABI saves itself there when
 `SessionCreateConfigV1.persist_transcript` is 1: under its logical id and its
 canonical `workspace_root` as `cwd`, in the state root the Runtime resolved
-(`RuntimeSettingsV1.state_dir`, else `METACODES_HOME`; neither is
-`INVALID_STATE`). It writes the committed Conversation after every Run,
+(`RuntimeSettingsV1.state_dir`, then `METACODES_HOME`, then the install manifest
+or the development home directory). An unresolvable root is `INVALID_STATE`.
+It writes the committed Conversation after every Run,
 compact and `rewind_to_user_message`, also while a background job it started
-is still running, and a `set_model` changes the model the
-listing shows; a Session the CLI saved and one a Host saved are the same kind
+is still running. After `set_model`, the next transcript write updates the
+model shown in the listing. A Session the CLI saved and one a Host saved are the same kind
 of record, and each side lists, reads and continues the other's. A
 non-empty `saved_session_id` (which needs `persist_transcript = 1`) makes
 `session->create` open that saved Session instead of a fresh one: the

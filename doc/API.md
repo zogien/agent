@@ -75,6 +75,11 @@ it ends with `STOP_API_ERROR` and a `context_window` model error whose
 includes the estimated input, blocking threshold, compaction outcome and any
 limit the server reported.
 
+Node and Python hosts can configure process-wide runtime settings, persist a
+Session across Runs, and reopen it by ID. Both SDKs list saved sessions,
+resolve ID prefixes, read message pages and import session files.
+[Node saved sessions](../sdk/node/README.md#saved-sessions) · [Python saved sessions](../sdk/python/README.md#saved-sessions)
+
 The Node and Python SDKs accept host-assigned Run IDs, load process tool
 packages, and expose checkpoint pressure in Run results. A UI callback can
 return `UI_CANCELLED` to close a question or permission prompt. Tool handlers
