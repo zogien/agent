@@ -51,10 +51,6 @@ for (const scenario of ['saved-sessions', 'no-root']) {
       CLAUDE_CONFIG_DIR: cwd, XDG_CONFIG_HOME: cwd, APPDATA: cwd, LOCALAPPDATA: cwd,
       METACODES_AGENTCORE_LIB: metacodes.candidateLibraryPaths().find(p => fs.existsSync(p)) };
     delete env.METACODES_HOME;
-    if (scenario === 'no-root') {
-      delete env.HOME;
-      delete env.USERPROFILE;
-    }
     await promisify(execFile)(process.execPath, [path.join(__dirname, 'fixtures/saved-sessions.js'), scenario], { cwd, env });
   });
 }

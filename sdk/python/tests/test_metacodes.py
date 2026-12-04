@@ -105,13 +105,9 @@ class PythonSdkTest(unittest.TestCase):
         if env.get("METACODES_PY_SDK_TEST_INSTALLED") != "1":
             env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
         for scenario in ("test_no_root", "test_saved_sessions"):
-            child_env = env.copy()
-            if scenario == "test_no_root":
-                child_env.pop("HOME")
-                child_env.pop("USERPROFILE")
             with self.subTest(scenario=scenario):
                 subprocess.run([sys.executable, str(Path(__file__).with_name("saved_sessions.py")), "SavedSessions." + scenario],
-                               env=child_env, cwd=root, check=True)
+                               env=env, cwd=root, check=True)
 
     def test_progress_updates_requires_a_boolean(self):
         for value in (1, "true", None):

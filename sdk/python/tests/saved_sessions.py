@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -15,6 +16,8 @@ class SavedSessions(unittest.TestCase):
         return caught.exception
 
     def test_no_root(self):
+        os.environ.pop("HOME", None)
+        os.environ.pop("USERPROFILE", None)
         with metacodes.Runtime(tools=[]) as runtime:
             self.status("INVALID_STATE", runtime.session, "mock-model", workspace=str(Path.cwd()),
                         api_key="test-key", persist_transcript=True)
