@@ -11,7 +11,6 @@ import ctypes
 import hashlib
 import json
 import copy
-import ctypes
 import csv
 import os
 import shutil

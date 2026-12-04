@@ -1960,7 +1960,7 @@ test "L2 #445 SessionHost cron: a CronCreate prompt fires as the Session's next 
     {
         var snapshot = try hosted.snapshot(a);
         defer snapshot.deinit(a);
-        try std.testing.expectEqual(cc.session_host.Phase.running, snapshot.phase);
+        try std.testing.expectEqual(core.session_host.Phase.running, snapshot.phase);
         try std.testing.expectEqual(@as(usize, 1), snapshot.queued);
     }
     server.releaseGatedResponse();
