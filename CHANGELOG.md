@@ -12,6 +12,17 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- Node and Python accept process-wide `settings` when creating a Runtime,
+  including a state directory and per-model prices. Sessions can save each
+  Run and reopen it with `persistTranscript` and `savedSessionId` (Python
+  `persist_transcript` and `saved_session_id`).
+- Runtime exposes `listSessions`, `resolveSessionId`, `readMessages` and
+  `importSession` in Node and their snake_case equivalents in Python.
+  Structured transcript refusals are available on `AgentCoreError.failure`.
+  Node returns `last_modified_ns` as a bigint.
+
 ### Changed
 
 - AgentCore follows upstream MetaCodes main through `08667ccf`. ABI revision
@@ -23,8 +34,8 @@ must do about it under `### Migration`.
   knowledge graphs and Teamwork. Session operations include shell requests,
   backgrounding, run policy and hook reloads.
 - Node and Python recognize the expanded layout and shared permission-mode
-  names. Their high-level bindings for the new administrative tables,
-  settings and session controls are deferred. Boolean preview options select
+  names. High-level bindings for the remaining administrative tables and
+  session controls are deferred. Boolean preview options select
   all preview bits, and the existing progress reminder option is preserved.
 - The Bash tool can use BusyBox beside the host executable if POSIX
   `/bin/sh` or Windows Git Bash is unavailable. SDK archives and npm packages

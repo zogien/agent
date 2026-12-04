@@ -96,6 +96,19 @@ class PythonSdkTest(unittest.TestCase):
         options.setdefault("api_key", "test-key")
         return runtime.session("mock-model", base_url=provider.base_url, **options)
 
+    def test_saved_sessions_in_isolated_processes(self):
+        root = str(self.root)
+        env = {**os.environ, "HOME": root, "USERPROFILE": root, "CODEX_HOME": root, "CLAUDE_CONFIG_DIR": root,
+               "XDG_CONFIG_HOME": root, "APPDATA": root, "LOCALAPPDATA": root,
+               "METACODES_AGENTCORE_LIB": str(next(p.resolve() for p in metacodes.candidate_library_paths() if p.is_file()))}
+        env.pop("METACODES_HOME", None)
+        if env.get("METACODES_PY_SDK_TEST_INSTALLED") != "1":
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        for scenario in ("test_no_root", "test_saved_sessions"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([sys.executable, str(Path(__file__).with_name("saved_sessions.py")), "SavedSessions." + scenario],
+                               env=env, cwd=root, check=True)
+
     def test_progress_updates_requires_a_boolean(self):
         for value in (1, "true", None):
             with self.subTest(value=value), self.assertRaisesRegex(TypeError, "progress_updates must be a boolean"):

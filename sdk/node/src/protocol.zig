@@ -11,6 +11,8 @@ extern fn node_set_element(Env, Value, u32, Value) bool;
 extern fn node_unsigned(Env, u64) ?Value;
 extern fn node_signed(Env, i64) ?Value;
 
+const Timestamp = struct { last_modified_ns: i64 };
+
 fn hasWide(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .int => |info| info.bits == 64,
@@ -89,6 +91,12 @@ fn decode(env: Env, kind: u32, bytes: []const u8, js: Value) !void {
             var catalog = try protocol.decodeMcpCatalog(gpa, bytes);
             defer catalog.deinit();
             _ = try project(env, js, catalog.value);
+        },
+        inline 7, 8 => |tag| {
+            const T = if (tag == 7) struct { sessions: []Timestamp } else Timestamp;
+            var parsed = try std.json.parseFromSlice(T, gpa, bytes, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            _ = try project(env, js, parsed.value);
         },
         else => return error.InvalidKind,
     }

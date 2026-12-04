@@ -43,6 +43,41 @@ reminder, at most twice per Run. The option defaults to `false`.
 
 The default tools are `Read`, `Glob` and `Grep`. Pass `tools: ['Read']` for a read-only file viewer without a ripgrep dependency.
 
+## Saved sessions
+
+Supply an absolute state directory in `settings.stateDir`, or set
+`METACODES_HOME` before creating the Runtime. Settings apply process-wide.
+Pass them on the first Runtime. Later Runtimes can omit them or pass equal
+settings. Different settings raise `AgentCoreError` with code `INVALID_ARGUMENT`.
+
+```js
+async function continueConversation(cwd, stateDir, model) {
+  const runtime = new Runtime({ settings: { stateDir } });
+  try {
+    const options = { workspace: cwd, persistTranscript: true };
+    const session = runtime.session(model, options);
+    await session.run('Remember the current milestone.');
+    const id = session.describe().session_id;
+    session.close();
+
+    const { sessions } = await runtime.listSessions({ cwd });
+    const saved = sessions.find(entry => entry.session_id === id);
+    const next = runtime.session(model, { ...options, savedSessionId: saved.session_id });
+    return await next.run('What was the milestone?');
+  } finally {
+    runtime.close();
+  }
+}
+```
+
+Use an absolute existing directory for `cwd`. `resolveSessionId({ cwd, query })`
+looks up an ID prefix. `readMessages({ cwd, sessionId, offset, limit })` returns
+a page of messages, including each text block's `host_injected` flag. The
+default page starts at offset 0 and holds up to 100 messages.
+`importSession({ cwd, source, path })` reads an absolute file path and returns
+an entry you can reopen. Results preserve the wire keys. `last_modified_ns` is
+a `bigint`. Structured refusals expose their wire error on `error.failure.error`.
+
 ## Session configuration and input
 
 Pass a section edit list as `promptProfile` when creating a Session. Each edit

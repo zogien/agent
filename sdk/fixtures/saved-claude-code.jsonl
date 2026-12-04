@@ -1,0 +1,2 @@
+{"type":"user","message":{"role":"user","content":"Where is the fixture?"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Inside this transcript."}]}}
