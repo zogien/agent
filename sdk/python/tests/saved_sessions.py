@@ -40,8 +40,8 @@ class SavedSessions(unittest.TestCase):
             metacodes.Runtime(settings=[])
         script = [("text", "ephemeral"), ("text", "first reply"), ("text", "discard this"), ("text", "continued")]
         with metacodes.Runtime(tools=[], settings=settings) as runtime, MockProvider(script) as provider:
-            def session(**options):
-                return runtime.session("mock-model", workspace=cwd, api_key="test-key", base_url=provider.base_url, **options)
+            def session(workspace=cwd, **options):
+                return runtime.session("mock-model", workspace=workspace, api_key="test-key", base_url=provider.base_url, **options)
 
             metacodes.Runtime(settings=settings).close()
             self.status("INVALID_ARGUMENT", metacodes.Runtime, settings={**settings, "model_prices": []})
@@ -82,15 +82,20 @@ class SavedSessions(unittest.TestCase):
             self.assertEqual(runtime.read_messages(cwd, sid, 1, 1)["messages"][0]["index"], 1)
             resume = dict(persist_transcript=True, saved_session_id=sid)
             self.status("LOGICAL_SESSION_CONFLICT", session, **resume)
+            other_workspace = Path(cwd, "other")
+            other_workspace.mkdir()
+            self.status("LOGICAL_SESSION_CONFLICT", session, workspace=str(other_workspace), **resume)
             self.status("INVALID_ARGUMENT", session, saved_session_id=sid)
             saved.run("discarded question")
             self.assertEqual(runtime.read_messages(cwd, sid)["total"], 4)
             saved.set_model("updated-model")
             self.assertEqual(saved.describe()["model"], "updated-model")
+            self.assertEqual(runtime.list_sessions(cwd)["sessions"][0]["model"], "mock-model")
             saved.rewind_to_user_message(3)
             self.assertEqual(runtime.read_messages(cwd, sid)["total"], 2)
             self.assertEqual(runtime.list_sessions(cwd)["sessions"][0]["model"], "updated-model")
             saved.close()
+            self.status("INVALID_ARGUMENT", session, workspace=str(other_workspace), **resume)
             reopened = session(**resume)
             self.assertEqual(reopened.run("another question").text, "continued")
             history = json.dumps(provider.requests[-1]["messages"])
