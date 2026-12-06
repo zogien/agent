@@ -1158,7 +1158,7 @@ test "executeBody leaves complete binary output inline without a recovery hint" 
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "output.bin", .data = "\x00\x01" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "output.bin", .data = "\x00\x01\x02\x03" });
     var path: [std.fs.max_path_bytes]u8 = undefined;
     var ctx = testCtx();
     ctx.cwd_abs = path[0..try tmp.dir.realPath(std.testing.io, &path)];
@@ -1172,7 +1172,7 @@ test "executeBody leaves complete binary output inline without a recovery hint" 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.@"inline".bytes, .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
-    try std.testing.expectEqualStrings("AAE=", obj.get("stdout").?.string);
+    try std.testing.expectEqualStrings("AAECAw==", obj.get("stdout").?.string);
     try std.testing.expectEqualStrings("base64", obj.get("stdout_encoding").?.string);
     try std.testing.expect(obj.get("stdout_source_encoding") == null);
     try std.testing.expect(obj.get("stdout_recoverable") == null);
