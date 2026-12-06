@@ -24438,6 +24438,26 @@ const BackgroundAskProbe = struct {
     server: *harness.MockServer,
     ui_calls: std.atomic.Value(u32) = .init(0),
 
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, bytes: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, sdk.borrowedBytes(bytes) catch return wire.EVENT_FATAL) catch return wire.EVENT_FATAL;
+        defer parsed.deinit();
+        const known = switch (parsed.value) {
+            .known => |value| value,
+            .unknown => return wire.EVENT_CONTINUE,
+        };
+        if (known == .tool_result and std.mem.eql(u8, known.tool_result.id, "t1")) {
+            // The child consumes its Write and reports the denial before the
+            // parent takes the next response from the shared cassette.
+            const deadline = core.util_time.nowMs() + 5000;
+            while (self.server.requestCount() < 3) {
+                if (core.util_time.nowMs() >= deadline) return wire.EVENT_FATAL;
+                core.util_time.sleepMs(10);
+            }
+        }
+        return wire.EVENT_CONTINUE;
+    }
+
     fn ui(
         raw: ?*anyopaque,
         _: ?*const wire.RunContextV1,
@@ -24446,8 +24466,6 @@ const BackgroundAskProbe = struct {
     ) callconv(.c) u32 {
         const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
         _ = self.ui_calls.fetchAdd(1, .acq_rel);
-        var waited: u32 = 0;
-        while (self.server.requestCount() < 4 and waited < 500) : (waited += 1) core.util_time.sleepMs(10);
         const encoded = sdk.borrowedBytes(request_json) catch return wire.UI_FATAL;
         const parsed = sdk.decodeUiRequest(std.heap.c_allocator, encoded) catch return wire.UI_FATAL;
         defer parsed.deinit();
@@ -24485,8 +24503,8 @@ test "L2 task tools: a background sub-agent's tool call that needs approval is d
     const bodies = [_][]const u8{
         teamToolSse("t1", "Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\",\\\"run_in_background\\\":true}"),
         write,
-        write,
         FINAL_SSE,
+        write,
         FINAL_SSE,
     };
     var server = try harness.MockServer.startCassette(&bodies, 0);
@@ -24495,7 +24513,7 @@ test "L2 task tools: a background sub-agent's tool call that needs approval is d
     defer a.free(url);
     const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("TaskOutput"), sdk.bytesView("Write") };
     var probe = BackgroundAskProbe{ .server = server };
-    var callbacks = eventCallbacks(&probe, acceptEvent);
+    var callbacks = eventCallbacks(&probe, BackgroundAskProbe.event);
     callbacks.on_ui_request = BackgroundAskProbe.ui;
     callbacks.release_response = BackgroundAskProbe.releaseUi;
     var host: SessionHost = undefined;
@@ -24516,6 +24534,8 @@ test "L2 task tools: a background sub-agent's tool call that needs approval is d
     try std.testing.expectEqualStrings("done", listed.get("agent").?.array.items[0].object.get("status").?.string);
     try std.testing.expectEqual(@as(u32, 1), probe.ui_calls.load(.acquire));
     try std.testing.expectEqual(@as(usize, 5), server.requestCount());
+    const child_result = server.requestAt(2) orelse return error.MissingChildRequest;
+    try std.testing.expect(std.mem.indexOf(u8, child_result.body(), "permission_denied") != null);
     const written_path = try std.fs.path.join(a, &.{ fixture.settings.root, "asked.txt" });
     defer a.free(written_path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, written_path, .{}));
