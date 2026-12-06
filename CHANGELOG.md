@@ -128,6 +128,11 @@ must do about it under `### Migration`.
   `lock_busy`, `out_of_memory`, `io_error`), covering `run_input`,
   `run_input_constrained`, `compact`, `rewind_to_user_message`,
   `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
+- Node and Python bind the revision 31 saved-session operations:
+  `deleteSession` / `delete_session`, `exportSession` / `export_session`, and
+  an optional `reportId` / `report_id` on `importSession` / `import_session`
+  for the `metacodes` source. Run results carry `transcriptOutcome` /
+  `transcript_outcome` and `transcriptError` / `transcript_error`.
 
 ### Changed
 
@@ -146,19 +151,27 @@ must do about it under `### Migration`.
 
 ### Fixed
 
-- Completed Bash results decode Windows ANSI and OEM text and identify its
-  source code page. When decoded output contains a C0 control character other
-  than tab, carriage return, or newline, previews, byte counts, SHA-256 digests,
-  and stored artifacts use the original bytes (#45).
-  Fully inlined channels omit the recovery flag, and
-  ReadArtifact explains how to recognize a stored artifact when an ID is missing.
+- On Windows, completed Bash results decode ANSI and OEM code-page text to
+  UTF-8 and record the source code page in `<channel>_source_encoding` (#42).
+  Output that still contains C0 control characters other than tab, carriage
+  return or newline after decoding is treated as binary and keeps its original
+  bytes (#45).
+- Fully inlined Bash channels omit `<channel>_recoverable`, and ReadArtifact
+  explains a missing artifact ID instead of a bare `ArtifactNotFound` (#42).
 
 ### Migration
 
-AgentCore now requires ABI revision 31. Hosts compiled with a revision 30
-header, including AgentCore 0.20.0, reject the new library. Rebuild native
-hosts against the revision 31 header and deploy the matching library and SDK.
-The Team table grows from 40 to 48 bytes and Transcript from 40 to 56.
+This fork now uses AgentCore ABI revision 31 from upstream main `904317bd`;
+no AgentCore release carries revision 31 yet. Hosts compiled with a revision
+30 header, from 0.18.0-fork.2 or AgentCore 0.20.0, reject the new library at
+discovery. Rebuild native hosts against the matching header and deploy the
+language bindings with the matching library.
+
+Compared with 0.18.0-fork.2, the 64-bit session creation config grows from 64
+to 80 bytes, MCP from 104 to 112, Jobs from 40 to 56, Team from 40 to 48 and
+Transcript from 40 to 56. Default discovery returns a 72-byte Session table
+and a 144-byte Session Control table (previously 72 and 104); with
+`METASK_AGENTCORE_ABI_V1_EXTENSIONS` it returns 80 and 168 bytes.
 
 ## 0.18.0-fork.2 — 2026-12-05
 
