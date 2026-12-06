@@ -38,7 +38,7 @@ class SavedSessions(unittest.TestCase):
                 metacodes.Runtime(settings={"model_prices": [{**price, key: False}]})
         with self.assertRaises(TypeError):
             metacodes.Runtime(settings=[])
-        script = [("text", "ephemeral"), ("text", "first reply"), ("text", "discard this"), ("text", "continued")]
+        script = [("text", "ephemeral"), ("text", "first reply"), ("text", "discard this"), ("text", "continued"), ("text", "restored")]
         with metacodes.Runtime(tools=[], settings=settings) as runtime, MockProvider(script) as provider:
             def session(workspace=cwd, **options):
                 return runtime.session("mock-model", workspace=workspace, api_key="test-key", base_url=provider.base_url, **options)
@@ -63,7 +63,10 @@ class SavedSessions(unittest.TestCase):
             self.assertEqual(runtime.list_sessions(cwd)["sessions"], [])
 
             saved = session(persist_transcript=True)
-            self.assertEqual(saved.run("first question").text, "first reply")
+            first = saved.run("first question")
+            self.assertEqual(first.text, "first reply")
+            self.assertEqual(first.transcript_outcome, "written")
+            self.assertIsNone(first.transcript_error)
             sid = saved.describe()["session_id"]
             listing = runtime.list_sessions(cwd)
             entry, = listing["sessions"]
@@ -97,13 +100,35 @@ class SavedSessions(unittest.TestCase):
             saved.close()
             self.status("INVALID_ARGUMENT", session, workspace=str(other_workspace), **resume)
             reopened = session(**resume)
-            self.assertEqual(reopened.run("another question").text, "continued")
+            secret = "sk-abcdefgh12345678"
+            self.assertEqual(reopened.run("another question " + secret).text, "continued")
             history = json.dumps(provider.requests[-1]["messages"])
             self.assertIn("first question", history)
             self.assertIn("first reply", history)
             self.assertNotIn("discarded question", history)
             self.assertEqual(runtime.read_messages(cwd, sid)["total"], 4)
             reopened.close()
+
+            dest_dir = str(Path(cwd, "export"))
+            Path(dest_dir).mkdir()
+            bundle = runtime.export_session(cwd, sid, dest_dir)
+            transcript = Path(dest_dir, "transcript.jsonl")
+            exported = next(file for file in bundle["files"] if file["name"] == transcript.name)
+            self.assertGreater(exported["masked_lines"], 0)
+            contents = transcript.read_text(encoding="utf-8")
+            self.assertIn("[REDACTED]", contents)
+            self.assertNotIn(secret, contents)
+            error = self.status("INVALID_ARGUMENT", runtime.export_session, cwd, sid, dest_dir)
+            self.assertEqual(error.failure["error"], "dest_dir_occupied")
+            restored = runtime.import_session(cwd, "metacodes", str(transcript), report_id="case-42")
+            restored_id = restored["session_id"]
+            self.assertNotEqual(restored_id, sid)
+            self.assertTrue(restored["title"].startswith("[case-42]"))
+            with session(persist_transcript=True, saved_session_id=restored_id) as continued:
+                self.assertEqual(continued.run("after import").text, "restored")
+                self.assertIn("first reply", json.dumps(provider.requests[-1]["messages"]))
+            self.assertEqual(runtime.delete_session(cwd, restored_id), {"session_id": restored_id, "deleted": True})
+            self.assertEqual([entry["session_id"] for entry in runtime.list_sessions(cwd)["sessions"]], [sid])
 
             file = str(Path(__file__).resolve().parents[2] / "fixtures/saved-claude-code.jsonl")
             imported = runtime.import_session(cwd, "claude-code", file)

@@ -67,6 +67,8 @@ export class UiRequest {
   allowSession(): object;
   denyOnce(): object;
   denySession(): object;
+  allowTool(): object;
+  denyTool(): object;
   answer(...values: string[][]): object;
 }
 
@@ -120,6 +122,10 @@ export interface RunResult {
   inputAdopted: number;
   /** Set exactly when the Run stopped on the model; null otherwise. */
   modelError: ModelError | null;
+  transcriptOutcome: 'none' | 'written' | 'failed';
+  transcriptError:
+    | 'permission_denied' | 'no_space' | 'path_not_found'
+    | 'path_too_long' | 'lock_busy' | 'out_of_memory' | 'io_error' | null;
 }
 
 export class AgentCoreError extends Error {
@@ -472,7 +478,12 @@ export class Runtime {
   listSessions(request: { cwd: string }): Promise<{ project_dir: string; sessions: SavedSession[] }>;
   resolveSessionId(request: { cwd: string; query: string }): Promise<SavedSession>;
   readMessages(request: { cwd: string; sessionId: string; offset?: number; limit?: number }): Promise<TranscriptPage>;
-  importSession(request: { cwd: string; source: string; path: string }): Promise<SavedSession>;
+  importSession(request: { cwd: string; source: string; path: string; reportId?: string }): Promise<SavedSession>;
+  deleteSession(request: { cwd: string; sessionId: string }): Promise<{ session_id: string; deleted: true }>;
+  exportSession(request: { cwd: string; sessionId: string; destDir: string }): Promise<{
+    session_id: string; dest_dir: string; total_bytes: number;
+    files: Array<{ name: string; bytes: number; masked_lines: number }>;
+  }>;
   refreshMcp(): Promise<bigint>;
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
   describeMcp(): Promise<McpCatalog>;

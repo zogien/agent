@@ -1,4 +1,4 @@
-agentcore.h sha256 5e9081761125a57fac9939498722826255704d48a5e24eb5d61a3ab520336aca
+agentcore.h sha256 08602d031b7d40630a92bbc2d778e2dfd228ed35790d6d5a1a0a97a592ae7261
 
 opaque metask_agentcore_runtime
 
@@ -241,7 +241,8 @@ struct metask_agentcore_skill_policy_v1 size 56 align 8
      4   4 reserved0: u32
      8   8 granted_skill_ids: [*c]const metask_agentcore_bytes_view_v1
     16   8 granted_skill_id_count: u64
-    24  32 reserved: [4]u64
+    24   8 granted_skill_states: [*c]const u32
+    32  24 reserved: [3]u64
 
 struct metask_agentcore_permission_rule_set_v1 size 88 align 8
      0   4 struct_size: u32
@@ -385,7 +386,7 @@ struct metask_agentcore_skill_source_v1 size 64 align 8
     24  16 source_instance_id: metask_agentcore_bytes_view_v1
     40   4 priority: i32
     44   4 reserved0: u32
-    48  16 reserved: [2]u64
+    48  16 skill_namespace: metask_agentcore_bytes_view_v1
 
 struct metask_agentcore_skill_catalog_query_v1 size 80 align 8
      0   4 struct_size: u32
@@ -438,7 +439,9 @@ struct metask_agentcore_run_result_v1 size 72 align 8
     32   8 required_checkpoint_bytes: u64
     40   4 input_accepted_count: u32
     44   4 input_adopted_count: u32
-    48  24 reserved: [3]u64
+    48   4 transcript_outcome_code: u32
+    52   4 transcript_error_code: u32
+    56  16 reserved: [2]u64
 
 struct metask_agentcore_submitted_input_v1 size 48 align 8
      0   4 struct_size: u32
@@ -461,7 +464,11 @@ struct metask_agentcore_compact_result_v1 size 88 align 8
     32   8 output_tokens: u64
     40   8 cache_read_input_tokens: u64
     48   8 cache_creation_input_tokens: u64
-    56  32 reserved: [4]u64
+    56   8 window_tokens: u64
+    64   8 manual_compact_threshold: u64
+    72   4 transcript_outcome_code: u32
+    76   4 transcript_error_code: u32
+    80   8 reserved: [1]u64
 
 struct metask_agentcore_checkpoint_limits_v1 size 88 align 8
      0   4 struct_size: u32
@@ -742,13 +749,14 @@ struct metask_agentcore_goal_api_v1 size 40 align 8
     24   8 update: metask_agentcore_goal_update_fn_v1
     32   8 clear: metask_agentcore_session_destroy_fn_v1
 
-struct metask_agentcore_team_api_v1 size 40 align 8
+struct metask_agentcore_team_api_v1 size 48 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 describe: metask_agentcore_session_describe_fn_v1
     16   8 poll: metask_agentcore_session_describe_fn_v1
     24   8 deliver_message: metask_agentcore_session_json_request_fn_v1
     32   8 read_inbox: metask_agentcore_session_json_request_fn_v1
+    40   8 take_spawn: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_auth_api_v1 size 80 align 8
      0   4 struct_size: u32
@@ -786,13 +794,15 @@ struct metask_agentcore_agents_api_v1 size 16 align 8
      4   4 reserved0: u32
      8   8 list: metask_agentcore_auth_logout_fn_v1
 
-struct metask_agentcore_transcript_api_v1 size 40 align 8
+struct metask_agentcore_transcript_api_v1 size 56 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 list_sessions: metask_agentcore_auth_logout_fn_v1
     16   8 read_messages: metask_agentcore_auth_logout_fn_v1
     24   8 resolve_session_id: metask_agentcore_auth_logout_fn_v1
     32   8 import_session: metask_agentcore_auth_logout_fn_v1
+    40   8 delete_session: metask_agentcore_auth_logout_fn_v1
+    48   8 export_session: metask_agentcore_auth_logout_fn_v1
 
 struct metask_agentcore_jobs_api_v1 size 56 align 8
      0   4 struct_size: u32
@@ -855,7 +865,7 @@ fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
 const METASK_AGENTCORE_ABI_V1_EXTENSIONS = 65537
-const METASK_AGENTCORE_ABI_REVISION = 30
+const METASK_AGENTCORE_ABI_REVISION = 31
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2
@@ -1047,6 +1057,10 @@ const METASK_AGENTCORE_PROMPT_OP_REPLACE = 2
 const METASK_AGENTCORE_PROMPT_OP_REMOVE = 3
 const METASK_AGENTCORE_SKILL_SOURCE_USER = 1
 const METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE = 2
+const METASK_AGENTCORE_SKILL_STATE_ON = 0
+const METASK_AGENTCORE_SKILL_STATE_NAME_ONLY = 1
+const METASK_AGENTCORE_SKILL_STATE_USER_INVOCABLE_ONLY = 2
+const METASK_AGENTCORE_SKILL_STATE_OFF = 3
 const METASK_AGENTCORE_COMPACT_COMPACTED = 1
 const METASK_AGENTCORE_COMPACT_NO_CHANGE = 2
 const METASK_AGENTCORE_COMPACT_DEGRADED = 3
@@ -1056,6 +1070,17 @@ const METASK_AGENTCORE_RUN_CHECKPOINT_BUDGET_REQUIRED = 1
 const METASK_AGENTCORE_RUN_CHECKPOINT_BUDGET_EXHAUSTED = 2
 const METASK_AGENTCORE_RUN_CHECKPOINT_RESOURCE_LIMIT = 3
 const METASK_AGENTCORE_RUN_RESULT_COMPACTION_RECOMMENDED = 1
+const METASK_AGENTCORE_TRANSCRIPT_OUTCOME_NONE = 0
+const METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN = 1
+const METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED = 2
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE = 0
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED = 1
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE = 2
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_NOT_FOUND = 3
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_TOO_LONG = 4
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY = 5
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY = 6
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_IO = 7
 const METASK_AGENTCORE_MCP_TRANSPORT_STDIO = 1
 const METASK_AGENTCORE_MCP_TRANSPORT_STREAMABLE_HTTP = 2
 const METASK_AGENTCORE_MCP_NEGOTIATION_AUTO = 1

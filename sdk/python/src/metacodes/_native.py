@@ -17,7 +17,7 @@ from typing import Final, Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 30
+ABI_REVISION = 31
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -133,6 +133,21 @@ STOP_REASONS = {
     8: "checkpoint_resource_limit",
     9: "budget",
     10: "backgrounded",
+}
+TRANSCRIPT_OUTCOMES = {
+    0: "none",
+    1: "written",
+    2: "failed",
+}
+TRANSCRIPT_ERRORS = {
+    0: None,
+    1: "permission_denied",
+    2: "no_space",
+    3: "path_not_found",
+    4: "path_too_long",
+    5: "lock_busy",
+    6: "out_of_memory",
+    7: "io_error",
 }
 RUN_INPUT_TEXT = 1
 RUN_INPUT_MULTIMODAL = 3
@@ -536,7 +551,9 @@ class RunResult(ctypes.Structure):
         ("required_checkpoint_bytes", ctypes.c_uint64),
         ("input_accepted_count", ctypes.c_uint32),
         ("input_adopted_count", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint64 * 3),
+        ("transcript_outcome_code", ctypes.c_uint32),
+        ("transcript_error_code", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint64 * 2),
     ]
 
 
@@ -755,7 +772,7 @@ class TeamApi(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32), ("reserved0", ctypes.c_uint32),
         ("describe", SessionDescribeFn), ("poll", SessionDescribeFn),
-        ("deliver_message", ctypes.c_void_p), ("read_inbox", ctypes.c_void_p),
+        ("deliver_message", ctypes.c_void_p), ("read_inbox", ctypes.c_void_p), ("take_spawn", ctypes.c_void_p),
     ]
 
 
@@ -771,6 +788,7 @@ class TranscriptApi(ctypes.Structure):
         ("struct_size", ctypes.c_uint32), ("reserved0", ctypes.c_uint32),
         ("list_sessions", JsonRequestFn), ("read_messages", JsonRequestFn),
         ("resolve_session_id", JsonRequestFn), ("import_session", JsonRequestFn),
+        ("delete_session", JsonRequestFn), ("export_session", JsonRequestFn),
     ]
 
 class JobsApi(ctypes.Structure):
@@ -832,6 +850,10 @@ assert SessionCallbacks.on_pending_input.offset == 80
 assert SessionControlApi.append_input.offset == 136
 assert SessionCallbacks.flags.offset == 72
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
+assert ctypes.sizeof(RunResult) == 72, "AgentCore RunResultV1 is 72 bytes"
+assert RunResult.transcript_outcome_code.offset == 48
+assert RunResult.transcript_error_code.offset == 52
+assert ctypes.sizeof(TranscriptApi) == 56, "AgentCore TranscriptApiV1 is 56 bytes"
 
 
 class AgentCoreError(RuntimeError):

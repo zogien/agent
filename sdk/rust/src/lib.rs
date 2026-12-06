@@ -794,6 +794,9 @@ impl TeamApi {
     pub fn read_inbox(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         self.table().read_inbox
     }
+    pub fn take_spawn(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().take_spawn
+    }
 }
 
 unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bool {
@@ -809,6 +812,7 @@ unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bo
         && table.poll.is_some()
         && table.deliver_message.is_some()
         && table.read_inbox.is_some()
+        && table.take_spawn.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -988,6 +992,12 @@ impl TranscriptApi {
     pub fn import_session(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().import_session
     }
+    pub fn delete_session(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().delete_session
+    }
+    pub fn export_session(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().export_session
+    }
 }
 
 unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_api_v1) -> bool {
@@ -1003,6 +1013,8 @@ unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_a
         && table.read_messages.is_some()
         && table.resolve_session_id.is_some()
         && table.import_session.is_some()
+        && table.delete_session.is_some()
+        && table.export_session.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1649,7 +1661,7 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 30);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 31);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),
@@ -1782,7 +1794,7 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_goal_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_goal_set_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_goal_update_v1>(), 64);
-        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 48);
         assert_eq!(size_of::<raw::metask_agentcore_team_config_v1>(), 88);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_LEAD, 1);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_MEMBER, 2);
@@ -1792,7 +1804,11 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_provider_api_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
-        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 56);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, export_session),
+            48
+        );
         assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 56);
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_jobs_api_v1, stop_all),

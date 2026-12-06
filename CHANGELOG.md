@@ -37,6 +37,113 @@ must do about it under `### Migration`.
   remain available through the native ABI. Auth completion actions and the
   native job descriptions also require a lower-level binding.
 
+- The run policy adds `host_command`, the command name the user runs the
+  Host by. Given, the Session's main system prompt carries the CLI's lines
+  naming that command for help and for managing MCP servers; absent or empty,
+  the prompt is unchanged. `set_run_policy` reports it, `null` when absent.
+- A Session whose workspace is a git worktree of another checkout's
+  repository can bind that checkout's Skill catalog (`bind_policy`); any other
+  workspace's catalog is still refused. `set_run_policy` `configured_mcp`
+  still requires the Session's workspace root to be the one the servers were
+  connected for, another checkout of the same repository included.
+- `session_control->update_permission_mode` is accepted during a Run, from any
+  thread including the Run's callbacks, as the CLI's Shift+Tab is: the next
+  Tool call the Run decides uses the new mode, under a new policy generation
+  with the Session grants revoked; a call already decided finishes under its
+  decision. It was `BUSY` during a Run.
+- `describe` has a `context` object, `{"estimated_tokens","window_tokens","manual_compact_threshold"}`,
+  and `CompactResultV1` reports `window_tokens` and `manual_compact_threshold`
+  (from two reserved words; the struct stays 88 bytes). `session_compact`
+  acts only past the threshold, half the model's input window, as the CLI's
+  `/compact` does; below it the outcome is `COMPACT_NO_CHANGE` with no
+  provider request. A Runtime reads the model windows from
+  `<state root>/models.toml`, as the CLI does. After `set_model` moves to a
+  model with a smaller window, the next Run compacts with the previous model
+  before its first request when the context is past the new model's
+  automatic threshold, as the CLI does; after `set_route` it compacts on the
+  previous route with the previous credential. A Host no longer calls
+  `compact` before `set_model` or `set_route`.
+- `team->poll` takes a member's mail too: the lead's and other members' plain
+  messages, the lead's first, as the input for the member's next Run, marked
+  read; a Host polls an idle member and runs it when there is input. The lead
+  may `SendMessage` (or `deliver_message`) to a name it has asked for and that
+  has not joined yet; the member takes it once it joins.
+- `mcp->connect_configured` takes `"mode":"auto"`, the CLI's per-request
+  MCP follow-up for a Host to call before each Run: nothing changed returns
+  at once; servers added or changed outside the working directories, and ones
+  whose login is now stored, connect; ones added or changed inside them
+  (`workspace_root`, `cwd`, `additional_directories`) wait for an explicit
+  reconnect; removed ones are closed; a `tools/list_changed` server is listed
+  again over its connection. The next Run of each Session is told, in the
+  CLI's words, with the Host's `reconnect_command`.
+- `SkillPolicyV1.granted_skill_states` (offset 24, from a reserved word; the
+  struct stays 56 bytes): one `SKILL_STATE_*` per granted Skill, the CLI's
+  `skillOverrides` states. `name_only` lists a Skill's name without its
+  description, `user_invocable_only` hides it from the model and runs it only
+  as `RUN_INPUT_SKILL`, `off` runs it neither way. Null keeps today's behavior.
+- `SkillSourceV1.skill_namespace` (offset 48, from the last two reserved
+  words; the struct stays 64 bytes): a namespaced source publishes its Skills
+  as `<namespace>:<name>`, as the CLI names a plugin's Skills, so same-named
+  Skills from different plugins and the Workspace coexist. Empty keeps today's
+  names.
+- `run_state` has a `waiting` phase and a `waiting_for` field (null outside
+  it): a Run that waits before its first request for the Session's TinyKG
+  probe says `waiting_for: "knowledge_graph"`, and `session_abort` ends that
+  wait at once, the Run `aborted` with no request made.
+- The Team table (48 bytes, Revision 31) adds `take_spawn`: the Host takes the
+  lead's oldest pending spawn request and the kernel forgets it, so
+  `describe` stops listing a teammate the Host already started, and a later
+  request for that name is a new one. A spawn request carries `model`, the
+  model `Task(model=…)` resolved to (null inherits the lead's).
+- Permission responses `allow_tool` and `deny_tool` answer for the whole
+  Tool: every later call of that Tool in the Session, the same Run and its
+  background sub-agents included. A request lists them after the other
+  responses when they may be given (built-in and Host Tools; `allow_tool`
+  only where `allow_session` is offered). They echo no `rule_id`, survive
+  `update_permission_rules` and `update_permission_mode`, and are not
+  checkpointed. `deny_tool` holds under every mode; `allow_tool` ranks below
+  explicit deny, Core safety, active Skill narrowing and explicit ask. The
+  Zig protocol, Python (`allow_tool()`, `deny_tool()`) and Node
+  (`allowTool()`, `denyTool()`) helpers speak them.
+- ABI revision 31. The Transcript table grows from 40 to 48 bytes and appends
+  `delete_session` (offset 40), which removes a saved session directory for
+  `{"cwd","session_id"}` using the same strict 24-hex id validation as
+  `read_messages`, refuses symlinks without following them, and rejects
+  deletion of a session currently open in the Runtime with
+  `LOGICAL_SESSION_CONFLICT` (`session_open`).
+- The Transcript table grows to 56 bytes with `export_session` (offset 48),
+  which writes a saved session's `transcript.jsonl`, `meta.json` and
+  `spans.jsonl` into `{"cwd","session_id","dest_dir"}` with secrets masked,
+  the bytes the CLI's `/bug` attaches, and returns each file's name, size and
+  masked lines. It never replaces a file: a `dest_dir` that already holds one
+  of the three names is refused as `dest_dir_occupied`.
+- `transcript->import_session` takes the source `metacodes` with an optional
+  `report_id`: it restores a `transcript.jsonl` that `export_session` or
+  `/bug` wrote (and the `meta.json` beside it) as a new session with its
+  compaction state, titled `[<report_id>] <title>`.
+- `RunResultV1` (offsets 48/52), `CompactResultV1` (offsets 72/76) and
+  `session_control->describe`'s `transcript` object report each transcript
+  flush's outcome (`written`/`failed`) and error category
+  (`permission_denied`, `no_space`, `path_not_found`, `path_too_long`,
+  `lock_busy`, `out_of_memory`, `io_error`), covering `run_input`,
+  `run_input_constrained`, `compact`, `rewind_to_user_message`,
+  `rollback_for_retry`, `append_input`, `run_shell`, and `initialize`.
+
+### Changed
+
+- A saved Session (`persist_transcript = 1`) with a durable journal keeps the
+  journal and its Run lease in the saved session's directory,
+  `projects/<hash>/<session_id>/`, where the CLI and `metacodes -p` keep
+  theirs, instead of `agentcore/sessions/<session_id>/`. Two processes running
+  the same saved session now see each other's lease. A journal left at the
+  old location is settled and renamed aside before the next Run.
+- A Run lease another process holds refuses only that Run with `STATUS_BUSY`
+  and the CLI's message naming that process's pid; the Session stays usable.
+  It used to poison the Session.
+- An inline Skill's body record now starts with `Base directory for this
+  skill: <dir>` and a blank line, as the CLI's does, so relative paths in a
+  Skill resolve.
+
 ### Fixed
 
 - Completed Bash results decode Windows ANSI and OEM text and identify its
@@ -48,18 +155,10 @@ must do about it under `### Migration`.
 
 ### Migration
 
-This fork now uses the officially released AgentCore 0.20.0 layout
-(`agentcore-v0.20.0`, `fb63ed8e`), ABI revision 30. Compared with
-0.18.0-fork.2, the 64-bit session creation config grows from 64 to 80 bytes,
-MCP from 104 to 112 and Jobs from 40 to 56. Default discovery returns a
-72-byte Session table and a 144-byte Session Control table (previously 72
-and 104). Discovery with `METASK_AGENTCORE_ABI_V1_EXTENSIONS` returns 80
-and 168 bytes respectively.
-
-A macOS host compiled with the 0.18.0-fork.2 header obtained a non-null
-revision-30 root from both libraries. Its header compatibility check passed
-with the old library and rejected the new one. Rebuild native hosts with
-the matching header and deploy language bindings with the matching library.
+AgentCore now requires ABI revision 31. Hosts compiled with a revision 30
+header, including AgentCore 0.20.0, reject the new library. Rebuild native
+hosts against the revision 31 header and deploy the matching library and SDK.
+The Team table grows from 40 to 48 bytes and Transcript from 40 to 56.
 
 ## 0.18.0-fork.2 — 2026-12-05
 

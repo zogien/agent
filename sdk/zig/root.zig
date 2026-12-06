@@ -690,6 +690,9 @@ pub const TeamApi = struct {
     pub fn readInbox(self: TeamApi) types.SessionJsonRequestFnV1 {
         return self.raw.read_inbox.?;
     }
+    pub fn takeSpawn(self: TeamApi) types.SessionJsonRequestFnV1 {
+        return self.raw.take_spawn.?;
+    }
 };
 
 fn validateTeamApi(raw: ?*const types.TeamApiV1) bool {
@@ -697,7 +700,7 @@ fn validateTeamApi(raw: ?*const types.TeamApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.TeamApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TeamApiV1) and api.reserved0 == 0 and
         api.describe != null and api.poll != null and api.deliver_message != null and
-        api.read_inbox != null;
+        api.read_inbox != null and api.take_spawn != null;
 }
 
 pub const AuthApi = struct {
@@ -875,6 +878,12 @@ pub const TranscriptApi = struct {
     pub fn importSession(self: TranscriptApi) types.JsonRequestFnV1 {
         return self.raw.import_session.?;
     }
+    pub fn deleteSession(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.delete_session.?;
+    }
+    pub fn exportSession(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.export_session.?;
+    }
 };
 
 fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
@@ -882,7 +891,7 @@ fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.TranscriptApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TranscriptApiV1) and api.reserved0 == 0 and
         api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null and
-        api.import_session != null;
+        api.import_session != null and api.delete_session != null and api.export_session != null;
 }
 
 pub const JobsApi = struct {

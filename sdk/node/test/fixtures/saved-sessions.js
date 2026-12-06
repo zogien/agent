@@ -25,7 +25,7 @@ async function savedSessions() {
   assert.throws(() => new Runtime({ settings: [] }), TypeError);
   const runtime = new Runtime({ tools: [], settings });
   const provider = await startMockProvider([['text', 'ephemeral'], ['text', 'first reply'],
-    ['text', 'discard this'], ['text', 'continued']]);
+    ['text', 'discard this'], ['text', 'continued'], ['text', 'restored']]);
   const open = options => runtime.session('mock-model', { ...openOptions, baseUrl: provider.baseUrl, ...options });
   try {
     new Runtime({ settings }).close();
@@ -48,7 +48,10 @@ async function savedSessions() {
     assert.deepEqual((await runtime.listSessions({ cwd })).sessions, []);
 
     const session = open({ persistTranscript: true });
-    assert.equal((await session.run('first question')).text, 'first reply');
+    const first = await session.run('first question');
+    assert.equal(first.text, 'first reply');
+    assert.equal(first.transcriptOutcome, 'written');
+    assert.equal(first.transcriptError, null);
     const id = session.describe().session_id;
     const list = await runtime.listSessions({ cwd });
     assert.equal(list.sessions.length, 1);
@@ -84,13 +87,35 @@ async function savedSessions() {
     session.close();
     assert.throws(openInOtherWorkspace, status('INVALID_ARGUMENT'));
     const reopened = open(resume);
-    assert.equal((await reopened.run('another question')).text, 'continued');
+    const secret = 'sk-abcdefgh12345678';
+    assert.equal((await reopened.run('another question ' + secret)).text, 'continued');
     const history = JSON.stringify(provider.requests.at(-1).messages);
     assert.match(history, /first question/);
     assert.match(history, /first reply/);
     assert.doesNotMatch(history, /discarded question/);
     assert.equal((await read()).total, 4);
     reopened.close();
+
+    const destDir = path.join(cwd, 'export');
+    fs.mkdirSync(destDir);
+    const request = { cwd, sessionId: id, destDir };
+    const bundle = await runtime.exportSession(request);
+    assert.ok(bundle.files.find(file => file.name === 'transcript.jsonl').masked_lines > 0);
+    const transcript = path.join(destDir, 'transcript.jsonl');
+    const contents = fs.readFileSync(transcript, 'utf8');
+    assert.ok(contents.includes('[REDACTED]'));
+    assert.ok(!contents.includes(secret));
+    await assert.rejects(runtime.exportSession(request), failure('dest_dir_occupied'));
+    const restored = await runtime.importSession({ cwd, source: 'metacodes', path: transcript, reportId: 'case-42' });
+    assert.notEqual(restored.session_id, id);
+    assert.match(restored.title, /^\[case-42\]/);
+    const continued = open({ persistTranscript: true, savedSessionId: restored.session_id });
+    assert.equal((await continued.run('after import')).text, 'restored');
+    assert.match(JSON.stringify(provider.requests.at(-1).messages), /first reply/);
+    continued.close();
+    assert.deepEqual(await runtime.deleteSession({ cwd, sessionId: restored.session_id }),
+      { session_id: restored.session_id, deleted: true });
+    assert.deepEqual((await runtime.listSessions({ cwd })).sessions.map(entry => entry.session_id), [id]);
 
     const file = path.resolve(__dirname, '../../../fixtures/saved-claude-code.jsonl');
     const imported = await runtime.importSession({ cwd, source: 'claude-code', path: file });

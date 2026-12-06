@@ -34,7 +34,7 @@ provider's official one.
 Preview features default to disabled. `new Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
-`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 30.
+`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 31.
 
 Set `new Runtime({ progressUpdates: true })` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -77,6 +77,12 @@ default page starts at offset 0 and holds up to 100 messages.
 `importSession({ cwd, source, path })` reads an absolute file path and returns
 an entry you can reopen. Results preserve the wire keys. `last_modified_ns` is
 a `bigint`. Structured refusals expose their wire error on `error.failure.error`.
+
+`exportSession({ cwd, sessionId, destDir })` writes masked session files to
+an existing absolute directory. The result lists each file's size and masked-line
+count. Import its `transcript.jsonl` with `source: 'metacodes'` and an optional
+`reportId` to create a new session. Close a session before calling
+`deleteSession({ cwd, sessionId })`.
 
 ## Session configuration and input
 

@@ -714,7 +714,7 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
 
 /* ---------- Session ---------- */
 
-enum runtime_operation { MCP_REFRESH, MCP_APPLY, MCP_DESCRIBE, LIST_SESSIONS, READ_MESSAGES, RESOLVE_SESSION_ID, IMPORT_SESSION };
+enum runtime_operation { MCP_REFRESH, MCP_APPLY, MCP_DESCRIBE, LIST_SESSIONS, READ_MESSAGES, RESOLVE_SESSION_ID, IMPORT_SESSION, DELETE_SESSION, EXPORT_SESSION };
 typedef struct {
     runtime_t *runtime;
     enum runtime_operation operation;
@@ -743,6 +743,8 @@ static THREAD_RESULT execute_runtime_job(void *data) {
     case READ_MESSAGES: job->status = g_api->transcript->read_messages(r, request, &job->document, &job->diagnostic); break;
     case RESOLVE_SESSION_ID: job->status = g_api->transcript->resolve_session_id(r, request, &job->document, &job->diagnostic); break;
     case IMPORT_SESSION: job->status = g_api->transcript->import_session(r, request, &job->document, &job->diagnostic); break;
+    case DELETE_SESSION: job->status = g_api->transcript->delete_session(r, request, &job->document, &job->diagnostic); break;
+    case EXPORT_SESSION: job->status = g_api->transcript->export_session(r, request, &job->document, &job->diagnostic); break;
     case MCP_REFRESH: job->status = g_api->mcp->refresh(r, &job->generation, &job->diagnostic); break;
     case MCP_DESCRIBE: job->status = g_api->mcp->describe(r, &job->document, &job->diagnostic); break;
     case MCP_APPLY: job->status = g_api->mcp->apply_configuration(r, &job->config, &job->report, &job->diagnostic); break;
@@ -881,6 +883,8 @@ static napi_value list_sessions(napi_env env, napi_callback_info info) { return 
 static napi_value read_messages(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, READ_MESSAGES); }
 static napi_value resolve_session_id(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, RESOLVE_SESSION_ID); }
 static napi_value import_session(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, IMPORT_SESSION); }
+static napi_value delete_session(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, DELETE_SESSION); }
+static napi_value export_session(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, EXPORT_SESSION); }
 
 typedef struct session_s {
     struct session_s *next;
@@ -1382,6 +1386,10 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
             napi_set_named_property(env, result, "inputAccepted", value);
             napi_create_uint32(env, message->result.input_adopted_count, &value);
             napi_set_named_property(env, result, "inputAdopted", value);
+            napi_create_uint32(env, message->result.transcript_outcome_code, &value);
+            napi_set_named_property(env, result, "transcriptOutcomeCode", value);
+            napi_create_uint32(env, message->result.transcript_error_code, &value);
+            napi_set_named_property(env, result, "transcriptErrorCode", value);
         }
         napi_set_named_property(env, result, "diagnostic", make_string(env, &message->data));
         napi_create_string_utf8(env, message->kind == MSG_COMPACT ? "compact" : "done", NAPI_AUTO_LENGTH, &argv[0]);
@@ -2960,6 +2968,8 @@ NAPI_MODULE_INIT() {
     EXPORT("readMessages", read_messages);
     EXPORT("resolveSessionId", resolve_session_id);
     EXPORT("importSession", import_session);
+    EXPORT("deleteSession", delete_session);
+    EXPORT("exportSession", export_session);
     EXPORT("refreshMcp", refresh_mcp);
     EXPORT("updateMcpSelection", update_mcp_selection);
     EXPORT("describeTeam", describe_team);

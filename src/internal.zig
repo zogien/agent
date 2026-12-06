@@ -106,6 +106,7 @@ pub const core = struct {
     pub const mcp_session = @import("metacodes-coding").core.mcp_session;
     pub const message = @import("metacodes-kernel").message;
     pub const message_repair = @import("metacodes-coding").core.message_repair;
+    pub const model_switch = @import("metacodes-coding").core.model_switch;
     pub const obligation_gate = @import("metacodes-coding").core.obligation_gate;
     pub const ontology_rule_projection = @import("metacodes-coding").core.ontology_rule_projection;
     pub const output_semantics = @import("metacodes-guard").core.output_semantics;
@@ -150,6 +151,7 @@ pub const core = struct {
     pub const suspend_state = @import("metacodes-coding").core.suspend_state;
     pub const system_prompt = @import("metacodes-coding").core.system_prompt;
     pub const task_store = @import("metacodes-coding").core.task_store;
+    pub const session_bundle = @import("metacodes-coding").core.session_bundle;
     pub const session_import = @import("metacodes-coding").core.session_import;
     pub const tee_backend = @import("metacodes-coding").core.tee_backend;
     pub const test_integrity = @import("metacodes-coding").core.test_integrity;
@@ -236,6 +238,8 @@ pub const mcp = struct {
     pub const catalog = @import("metacodes-coding").mcp.catalog;
     pub const client = @import("metacodes-coding").mcp.client;
     pub const config = @import("metacodes-coding").mcp.config;
+    pub const follow = @import("metacodes-coding").mcp.follow;
+    pub const watch = @import("metacodes-coding").mcp.watch;
     pub const configured = @import("metacodes-coding").mcp.configured;
     pub const conformance = @import("metacodes-coding").mcp.conformance;
     pub const era_classic = @import("metacodes-coding").mcp.era_classic;
@@ -423,6 +427,7 @@ pub const tools = struct {
 };
 pub const util = struct {
     pub const abort = @import("metacodes-base").util.abort;
+    pub const command_name = @import("metacodes-base").util.command_name;
     pub const event_journal = @import("metacodes-base").util.event_journal;
     pub const file_lock = @import("metacodes-base").util.file_lock;
     pub const fs = @import("metacodes-base").util.fs;
@@ -436,6 +441,7 @@ pub const util = struct {
     pub const time = @import("metacodes-base").util.time;
     pub const toml = @import("metacodes-base").util.toml;
     pub const toolchain = @import("metacodes-base").util.toolchain;
+    pub const url = @import("metacodes-base").util.url;
 };
 
 test {

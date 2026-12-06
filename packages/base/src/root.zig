@@ -16,6 +16,7 @@ pub const tools = struct {
 };
 pub const util = struct {
     pub const abort = @import("util/abort.zig");
+    pub const command_name = @import("util/command_name.zig");
     pub const controller_git = @import("util/controller_git.zig");
     pub const event_journal = @import("util/event_journal.zig");
     pub const file_lock = @import("util/file_lock.zig");
@@ -33,6 +34,7 @@ pub const util = struct {
     pub const time = @import("util/time.zig");
     pub const toml = @import("util/toml.zig");
     pub const toolchain = @import("util/toolchain.zig");
+    pub const url = @import("util/url.zig");
     pub const utf8 = @import("util/utf8.zig");
 };
 pub const kernel_command = @import("kernel_command.zig");

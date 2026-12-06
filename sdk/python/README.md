@@ -33,7 +33,7 @@ provider's official one. An OpenAI-compatible server is addressed with
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
-with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 30.
+with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 31.
 
 Set `metacodes.Runtime(progress_updates=True)` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -70,6 +70,12 @@ returns message blocks with their wire fields, including `host_injected`.
 `import_session(cwd, source, path)` reads an absolute file path and returns an
 entry you can reopen. Structured refusals expose their wire error on
 `error.failure["error"]`.
+
+`export_session(cwd, session_id, dest_dir)` writes masked session files to
+an existing absolute directory. The result lists each file's size and masked-line
+count. Import its `transcript.jsonl` with `source="metacodes"` and an optional
+`report_id` to create a new session. Close a session before calling
+`delete_session(cwd, session_id)`.
 
 ## Session configuration and input
 
