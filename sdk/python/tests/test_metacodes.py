@@ -219,6 +219,30 @@ class PythonSdkTest(unittest.TestCase):
             self.assertEqual(session.run("write").stop_reason, "end_turn")
             self.assertEqual(json.loads(last_tool_result(provider.requests[1]))["media_type"], "text/plain; charset=utf-8")
 
+    def test_ephemeral_session_read_artifact_after_inline_bash(self):
+        def read_stdout(request):
+            bash = json.loads(last_tool_result(request))
+            return {"artifact_id": "sha256:" + bash["stdout_sha256"]}
+
+        script = [("tool", "Bash", {"command": "echo ready"}), ("tool", "ReadArtifact", read_stdout), ("echo",)]
+        with MockProvider(script) as provider, metacodes.Runtime(tools=["Bash"]) as runtime:
+            session = self.session(runtime, provider, shell="unrestricted", permission_mode="full_access")
+            result = session.run("Run the command and look up its output digest.")
+            self.assertEqual(result.stop_reason, "end_turn")
+            bash = json.loads(last_tool_result(provider.requests[1]))
+            self.assertEqual(bash["stdout"].splitlines(), ["ready"])
+            self.assertIsNone(bash["stdout_artifact_id"])
+            session_root = self.root / ".metacodes/agentcore/sessions" / session.describe()["session_id"]
+            self.assertFalse(session_root.exists())
+            artifact_id = "sha256:" + bash["stdout_sha256"]
+            detail = json.loads(last_tool_result(provider.requests[2]))["error"]["detail"]
+            self.assertEqual(
+                detail,
+                f"No artifact was stored for ID {artifact_id}. For Bash output, use only an ID "
+                "supplied in <channel>_artifact_id. Complete inline output is already in the original "
+                "result. Do not retry this ID.",
+            )
+
     def test_short_stream_output_is_stored_and_readable_by_sha256(self):
         expected = "雪だより第二块 🙂".encode("utf-8")
         digest = hashlib.sha256(expected).hexdigest()

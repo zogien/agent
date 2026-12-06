@@ -1357,22 +1357,31 @@ fn ensureSecureSpoolDirectory(allocator: std.mem.Allocator, root: []const u8, di
 }
 
 fn validateSecureDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) !void {
-    try rejectSymlink(allocator, root);
-    if (builtin.os.tag != .windows) try requireTrustedDirectory(allocator, root);
+    if (builtin.os.tag == .windows) {
+        try rejectSymlink(allocator, root);
+    } else {
+        try requireStoredDirectory(allocator, root);
+        try requireTrustedDirectory(allocator, root);
+    }
     const tool_results = try std.fmt.allocPrint(allocator, "{s}/tool-results", .{root});
     defer allocator.free(tool_results);
     for ([_][]const u8{ tool_results, directory }) |path| {
-        const path_z = try allocator.dupeZ(u8, path);
-        defer allocator.free(path_z);
-        const info = pfs.statNoFollow(path_z.ptr) catch |err| return switch (err) {
-            error.NotFound => error.ArtifactNotFound,
-            error.Unavailable => error.ArtifactDirectoryStatFailed,
-        };
-        switch (info.kind) {
-            .symlink => return error.ArtifactPathSymlink,
-            .directory => if (builtin.os.tag != .windows) try requirePrivateDirectory(allocator, path),
-            else => return error.ArtifactDirectoryUnsafe,
-        }
+        try requireStoredDirectory(allocator, path);
+        if (builtin.os.tag != .windows) try requirePrivateDirectory(allocator, path);
+    }
+}
+
+fn requireStoredDirectory(allocator: std.mem.Allocator, path: []const u8) !void {
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const info = pfs.statNoFollow(path_z.ptr) catch |err| return switch (err) {
+        error.NotFound => error.ArtifactNotFound,
+        error.Unavailable => error.ArtifactDirectoryStatFailed,
+    };
+    switch (info.kind) {
+        .symlink => return error.ArtifactPathSymlink,
+        .directory => {},
+        else => return error.ArtifactDirectoryUnsafe,
     }
 }
 

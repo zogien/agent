@@ -180,7 +180,8 @@ class MockProvider:
                     # OpenAI protocol: text steps only.
                     payload = openai_text_response(step[1] if step[0] == "text" else "unsupported step")
                 elif step[0] == "tool":
-                    payload = tool_response(index, step[1], step[2])
+                    arguments = step[2](body) if callable(step[2]) else step[2]
+                    payload = tool_response(index, step[1], arguments)
                 elif step[0] == "echo":
                     payload = text_response(index, "saw: " + last_tool_result(body))
                 elif step[0] == "thinking_cut":
