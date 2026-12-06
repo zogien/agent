@@ -37,6 +37,12 @@ must do about it under `### Migration`.
   remain available through the native ABI. Auth completion actions and the
   native job descriptions also require a lower-level binding.
 
+### Fixed
+
+- Completed Bash results decode Windows ANSI and OEM text and identify its
+  source code page. Fully inlined channels omit the recovery flag, and
+  ReadArtifact explains how to recognize a stored artifact when an ID is missing.
+
 ### Migration
 
 This fork now uses the officially released AgentCore 0.20.0 layout
