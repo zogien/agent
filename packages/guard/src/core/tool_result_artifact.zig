@@ -1226,8 +1226,7 @@ pub fn resolveSearchPath(
     errdefer allocator.free(path);
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-    if (fd < 0) return error.ArtifactNotFound;
+    const fd = try openStoredBlob(path_z.ptr);
     defer _ = pfs.close(fd);
     const info = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
     if (!safeArtifactInfo(info)) return error.ArtifactUnsafeFile;
@@ -1251,8 +1250,7 @@ pub fn readChunk(
     defer allocator.free(path);
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-    if (fd < 0) return error.ArtifactNotFound;
+    const fd = try openStoredBlob(path_z.ptr);
     defer _ = pfs.close(fd);
     try pfs.makeCloseOnExec(fd);
     const before = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
@@ -1334,7 +1332,13 @@ fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, digest: [ID
 fn ensureSecureDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) !void {
     try rejectSymlink(allocator, root);
     try util_fs.mkdirParents(directory);
-    try validateSecureDirectory(allocator, root, directory);
+    validateSecureDirectory(allocator, root, directory) catch |err| return if (err == error.ArtifactNotFound) error.ArtifactDirectoryStatFailed else err;
+}
+
+fn openStoredBlob(path: [*:0]const u8) !pfs.Fd {
+    const fd = pfs.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (fd < 0) return if (pfs.lastErrnoIs(.NOENT)) error.ArtifactNotFound else error.ArtifactSourceOpenFailed;
+    return fd;
 }
 
 fn ensureSecureSpoolDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) !void {
@@ -1354,14 +1358,21 @@ fn ensureSecureSpoolDirectory(allocator: std.mem.Allocator, root: []const u8, di
 
 fn validateSecureDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) !void {
     try rejectSymlink(allocator, root);
+    if (builtin.os.tag != .windows) try requireTrustedDirectory(allocator, root);
     const tool_results = try std.fmt.allocPrint(allocator, "{s}/tool-results", .{root});
     defer allocator.free(tool_results);
-    try rejectSymlink(allocator, tool_results);
-    try rejectSymlink(allocator, directory);
-    if (builtin.os.tag != .windows) {
-        try requireTrustedDirectory(allocator, root);
-        try requirePrivateDirectory(allocator, tool_results);
-        try requirePrivateDirectory(allocator, directory);
+    for ([_][]const u8{ tool_results, directory }) |path| {
+        const path_z = try allocator.dupeZ(u8, path);
+        defer allocator.free(path_z);
+        const info = pfs.statNoFollow(path_z.ptr) catch |err| return switch (err) {
+            error.NotFound => error.ArtifactNotFound,
+            error.Unavailable => error.ArtifactDirectoryStatFailed,
+        };
+        switch (info.kind) {
+            .symlink => return error.ArtifactPathSymlink,
+            .directory => if (builtin.os.tag != .windows) try requirePrivateDirectory(allocator, path),
+            else => return error.ArtifactDirectoryUnsafe,
+        }
     }
 }
 
