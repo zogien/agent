@@ -1741,7 +1741,7 @@ async function compactableSession(t, summary) {
   const history = [...Array(HISTORY_RUNS - 1).fill(['text', 'answer']), ['text', 'last answer', 60000]];
   const provider = await withProvider(t, [...history, summary, ['text', 'continued']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t), {
-    modelCapabilities: [{ model: 'mock-model', maxInputTokens: 100000 }],
+    modelCapabilities: [{ model: 'mock-model', maxInputTokens: 100000, maxTokens: 4096 }],
   });
   await session.run('A'.repeat(8192));
   for (let i = 1; i < HISTORY_RUNS; i++) await session.run('recent context');
