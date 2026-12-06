@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.20.0-fork.1 — 2026-12-06
+
 ### Added
 
 - Hosts can select Amazon Bedrock. Node and Python accept the `bedrock`
