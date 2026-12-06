@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #if !defined(UINTPTR_MAX) || !defined(UINT64_MAX) || UINTPTR_MAX != UINT64_MAX
-#error "AgentCore ABI v1 revision 30 requires a 64-bit pointer ABI"
+#error "AgentCore ABI v1 revision 31 requires a 64-bit pointer ABI"
 #endif
 
 #ifdef __cplusplus
@@ -13,12 +13,12 @@ extern "C" {
 #endif
 
 /* sdk/zig/types.zig is the normative fixed-layout schema. This header is its
- * Revision 30 C projection; sdk/rust/src/raw.rs is generated from this file.
+ * Revision 31 C projection; sdk/rust/src/raw.rs is generated from this file.
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
 #define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
-#define METASK_AGENTCORE_ABI_REVISION 30u
+#define METASK_AGENTCORE_ABI_REVISION 31u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
 #define METASK_AGENTCORE_STATUS_INVALID_ARGUMENT 1u
@@ -282,6 +282,10 @@ extern "C" {
 #define METASK_AGENTCORE_PROMPT_OP_REMOVE 3u
 #define METASK_AGENTCORE_SKILL_SOURCE_USER 1u
 #define METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE 2u
+#define METASK_AGENTCORE_SKILL_STATE_ON 0u
+#define METASK_AGENTCORE_SKILL_STATE_NAME_ONLY 1u
+#define METASK_AGENTCORE_SKILL_STATE_USER_INVOCABLE_ONLY 2u
+#define METASK_AGENTCORE_SKILL_STATE_OFF 3u
 #define METASK_AGENTCORE_COMPACT_COMPACTED 1u
 #define METASK_AGENTCORE_COMPACT_NO_CHANGE 2u
 #define METASK_AGENTCORE_COMPACT_DEGRADED 3u
@@ -291,6 +295,19 @@ extern "C" {
 #define METASK_AGENTCORE_RUN_CHECKPOINT_BUDGET_EXHAUSTED 2u
 #define METASK_AGENTCORE_RUN_CHECKPOINT_RESOURCE_LIMIT 3u
 #define METASK_AGENTCORE_RUN_RESULT_COMPACTION_RECOMMENDED (1u << 0)
+
+#define METASK_AGENTCORE_TRANSCRIPT_OUTCOME_NONE 0u
+#define METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN 1u
+#define METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED 2u
+
+#define METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE 0u
+#define METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED 1u
+#define METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE 2u
+#define METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_NOT_FOUND 3u
+#define METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_TOO_LONG 4u
+#define METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY 5u
+#define METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY 6u
+#define METASK_AGENTCORE_TRANSCRIPT_ERROR_IO 7u
 
 
 #define METASK_AGENTCORE_MCP_TRANSPORT_STDIO 1u
@@ -714,7 +731,9 @@ typedef struct {
     uint32_t reserved0;
     const metask_agentcore_bytes_view_v1 *granted_skill_ids;
     uint64_t granted_skill_id_count;
-    uint64_t reserved[4];
+    /* NULL, or one METASK_AGENTCORE_SKILL_STATE_* per granted id. */
+    const uint32_t *granted_skill_states;
+    uint64_t reserved[3];
 } metask_agentcore_skill_policy_v1;
 
 typedef struct {
@@ -947,7 +966,8 @@ typedef struct {
     metask_agentcore_bytes_view_v1 source_instance_id;
     int32_t priority;
     uint32_t reserved0;
-    uint64_t reserved[2];
+    /* Empty, or the prefix of every Skill's invocation name: "<namespace>:<name>". */
+    metask_agentcore_bytes_view_v1 skill_namespace;
 } metask_agentcore_skill_source_v1;
 
 /* Resolves one complete Workspace authority. The raw function-table slot keeps
@@ -1040,7 +1060,9 @@ typedef struct {
     uint64_t required_checkpoint_bytes;
     uint32_t input_accepted_count;
     uint32_t input_adopted_count;
-    uint64_t reserved[3];
+    uint32_t transcript_outcome_code;
+    uint32_t transcript_error_code;
+    uint64_t reserved[2];
 } metask_agentcore_run_result_v1;
 
 /* Host input for the active Run (session->submit_input, Revision 20).
@@ -1072,7 +1094,14 @@ typedef struct {
     uint64_t output_tokens;
     uint64_t cache_read_input_tokens;
     uint64_t cache_creation_input_tokens;
-    uint64_t reserved[4];
+    /* Revision 31: the model's input window and the context size a manual
+     * compact acts past (half the window); below it the outcome is
+     * METASK_AGENTCORE_COMPACT_NO_CHANGE with no provider request. */
+    uint64_t window_tokens;
+    uint64_t manual_compact_threshold;
+    uint32_t transcript_outcome_code;
+    uint32_t transcript_error_code;
+    uint64_t reserved[1];
 } metask_agentcore_compact_result_v1;
 
 typedef struct {
@@ -1284,14 +1313,14 @@ typedef uint32_t (*metask_agentcore_goal_clear_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *);
 /* Revision 24 (issue #277). Writes this Session's team as JSON: {"team":null}
  * or {"team":{"name","role","members":[{name,session_id,lease_id,status}],
- * "pending_spawns":[{name,prompt,agent_type,effort}]}}. BUSY like describe
+ * "pending_spawns":[{name,prompt,agent_type,effort,model}]}}. BUSY like describe
  * while a Run, compact, checkpoint or mutation runs. */
 typedef uint32_t (*metask_agentcore_team_describe_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *,
     metask_agentcore_owned_bytes_v1 *);
 /* Revision 24. Takes the lead's pending inbox as the model input for its next
- * Run, marked read: {"input":null} or {"input":"<text>"}. Idle-only; a
- * non-lead or team-less Session writes {"input":null}. */
+ * Run, marked read: {"input":null} or {"input":"<text>"}. From Revision 31 a
+ * member's inbox too. Idle-only; a team-less Session writes {"input":null}. */
 typedef uint32_t (*metask_agentcore_team_poll_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *,
     metask_agentcore_owned_bytes_v1 *);
@@ -1350,7 +1379,7 @@ typedef uint32_t (*metask_agentcore_json_keyed_request_fn_v1)(
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
-/* Function-table order is fixed within Revision 30. No earlier revision layout
+/* Function-table order is fixed within Revision 31. No earlier revision layout
  * is accepted, probed, aliased, or dispatched. */
 typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t struct_size;
@@ -1473,6 +1502,9 @@ typedef struct metask_agentcore_team_api_v1 {
     metask_agentcore_team_poll_fn_v1 poll;
     metask_agentcore_session_json_request_fn_v1 deliver_message;
     metask_agentcore_session_json_request_fn_v1 read_inbox;
+    /* Revision 31: takes the lead's oldest pending spawn request,
+     * {"spawn":null} or {"spawn":{name,prompt,agent_type,effort,model}}. */
+    metask_agentcore_session_json_request_fn_v1 take_spawn;
 } metask_agentcore_team_api_v1;
 
 typedef struct metask_agentcore_auth_api_v1 {
@@ -1522,6 +1554,8 @@ typedef struct metask_agentcore_transcript_api_v1 {
     metask_agentcore_json_request_fn_v1 read_messages;
     metask_agentcore_json_request_fn_v1 resolve_session_id;
     metask_agentcore_json_request_fn_v1 import_session;
+    metask_agentcore_json_request_fn_v1 delete_session;
+    metask_agentcore_json_request_fn_v1 export_session;
 } metask_agentcore_transcript_api_v1;
 
 typedef struct metask_agentcore_jobs_api_v1 {
@@ -1713,6 +1747,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->team->poll != (metask_agentcore_team_poll_fn_v1)0 &&
            api->team->deliver_message != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->team->read_inbox != (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->team->take_spawn != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->auth != (const metask_agentcore_auth_api_v1 *)0 &&
            ((uintptr_t)api->auth % sizeof(void *)) == 0 &&
            api->auth->struct_size == sizeof(*api->auth) &&
@@ -1759,6 +1794,8 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->transcript->read_messages != (metask_agentcore_json_request_fn_v1)0 &&
            api->transcript->resolve_session_id != (metask_agentcore_json_request_fn_v1)0 &&
            api->transcript->import_session != (metask_agentcore_json_request_fn_v1)0 &&
+           api->transcript->delete_session != (metask_agentcore_json_request_fn_v1)0 &&
+           api->transcript->export_session != (metask_agentcore_json_request_fn_v1)0 &&
            api->jobs != (const metask_agentcore_jobs_api_v1 *)0 &&
            ((uintptr_t)api->jobs % sizeof(void *)) == 0 &&
            api->jobs->struct_size == sizeof(*api->jobs) &&
@@ -1821,8 +1858,8 @@ metask_agentcore_owned_bytes_v1_release(
 #define METASK_AGENTCORE_ASSERT_OFFSET(type, field, offset) \
     METASK_AGENTCORE_STATIC_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 30u,
-                               "AgentCore revision 30");
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 31u,
+                               "AgentCore revision 31");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_AUTO == 1u,
                                "MCP auto code");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_MODERN_ONLY == 2u,
@@ -1887,6 +1924,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_result_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_submitted_input_v1, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_input_receipt_v1, 24);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_compact_result_v1, 88);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_compact_result_v1, window_tokens, 56);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_compact_result_v1, manual_compact_threshold, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_limits_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_sink_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_source_v1, 56);
@@ -1909,7 +1948,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, initiali
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 112);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_api_v1, 40);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_api_v1, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_config_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_set_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_update_v1, 64);
@@ -1917,7 +1956,9 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_auth_api_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_provider_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 40);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 56);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, delete_session, 40);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, export_session, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_kg_api_v1, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 40);
@@ -2001,7 +2042,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_catalog_query_v1, default_
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_catalog_query_v1, default_workspace_source_priority, 76);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, priority, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, reserved0, 44);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, reserved, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_source_v1, skill_namespace, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_selector_v1, tool_name, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_input_part_v1, text, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_input_part_v1, media_type, 24);
@@ -2035,6 +2076,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, jobs, 120);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, kg, 128);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, teamwork, 136);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_team_api_v1, read_inbox, 32);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_team_api_v1, take_spawn, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_api_v1, logout, 96);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_api_v1, connect_configured, 104);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_api_v1, set_overrides, 32);
@@ -2050,6 +2092,10 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, durable_usage_byt
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, required_checkpoint_bytes, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, input_accepted_count, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, input_adopted_count, 44);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, transcript_outcome_code, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, transcript_error_code, 52);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_compact_result_v1, transcript_outcome_code, 72);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_compact_result_v1, transcript_error_code, 76);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_submitted_input_v1, input_id, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_submitted_input_v1, text, 16);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_input_receipt_v1, sequence, 4);

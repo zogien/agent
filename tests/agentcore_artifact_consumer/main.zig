@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 30 or
+    if (wire.ABI_REVISION != 31 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -793,7 +793,7 @@ pub fn main(init: std.process.Init) !void {
     try exerciseAuth(a, api, runtime.?, state_dir);
     try exerciseProvider(a, api, runtime.?, state_dir);
     try exerciseManagement(a, api, runtime.?);
-    try exerciseHistory(a, api, runtime.?, workspace);
+    try exerciseHistory(a, init.io, api, runtime.?, workspace);
     var mcp_configuration = std.mem.zeroes(wire.McpConfigurationV1);
     mcp_configuration.struct_size = @sizeOf(wire.McpConfigurationV1);
     mcp_configuration.desired_revision = 1;
@@ -1383,7 +1383,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 31 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1642,7 +1642,7 @@ fn exerciseProvider(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHa
     if (!(try authJson(a, api, &out)).object.get("definition").?.bool) return error.CustomProviderNotRemoved;
 }
 
-fn exerciseHistory(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, workspace: []const u8) !void {
+fn exerciseHistory(a: std.mem.Allocator, io: std.Io, api: sdk.Api, runtime: *wire.RuntimeHandle, workspace: []const u8) !void {
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
     var out = std.mem.zeroes(wire.OwnedBytesV1);
@@ -1653,6 +1653,14 @@ fn exerciseHistory(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHan
     try expectStatus(.ok, api.transcript().listSessions()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
     const sessions = try authJson(a, api, &out);
     if (sessions.object.get("sessions").? != .array) return error.SessionsNotListed;
+    var delete_request: std.Io.Writer.Allocating = .init(a);
+    try delete_request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &delete_request.writer);
+    try delete_request.writer.writeAll(",\"session_id\":\"../escape\"}");
+    try expectStatus(.invalid_argument, api.transcript().deleteSession()(runtime, sdk.bytesView(delete_request.written()), &out, &diagnostic), diagnostic);
+    const delete_missing = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, delete_missing.object.get("error").?.string, "session_not_found")) return error.TranscriptDeleteNotRefused;
+    try exerciseSessionBundle(a, io, api, runtime, workspace);
     try expectStatus(.ok, api.kg().status()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
     const kg = try authJson(a, api, &out);
     if (kg.object.get("ready").? != .bool) return error.KgStatusMissing;
@@ -1690,6 +1698,72 @@ fn exerciseManagement(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.Runtime
     if (!listed) return error.McpServerNotListed;
     try expectStatus(.ok, api.mcp().editConfiguration()(runtime, sdk.bytesView("{\"action\":\"remove\",\"name\":\"consumer-mcp\"}"), &out, &diagnostic), diagnostic);
     api.bufferRelease()(&out);
+}
+
+fn exerciseSessionBundle(a: std.mem.Allocator, io: std.Io, api: sdk.Api, runtime: *wire.RuntimeHandle, workspace: []const u8) !void {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+
+    const report_dir = try std.fs.path.join(a, &.{ workspace, "report-files" });
+    try std.Io.Dir.cwd().createDirPath(io, report_dir);
+    const report_transcript = try std.fs.path.join(a, &.{ report_dir, "transcript.jsonl" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = report_transcript,
+        .data = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"reproduce me\"}]}\n" ++
+            "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"my key is sk-abcdefgh12345678\"}]}\n",
+    });
+    const report_meta = try std.fs.path.join(a, &.{ report_dir, "meta.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = report_meta,
+        .data = "{\"model\":\"reported-model\",\"last_modified_ns\":1,\"message_count\":2,\"title_guess\":\"reproduce me\",\"compact_boundary\":1,\"compact_summary\":\"earlier turns\"}\n",
+    });
+
+    var import_request: std.Io.Writer.Allocating = .init(a);
+    try import_request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &import_request.writer);
+    try import_request.writer.writeAll(",\"source\":\"metacodes\",\"report_id\":\"FB-20261205-CONSUMER\",\"path\":");
+    try std.json.Stringify.value(report_transcript, .{}, &import_request.writer);
+    try import_request.writer.writeAll("}");
+    try expectStatus(.ok, api.transcript().importSession()(runtime, sdk.bytesView(import_request.written()), &out, &diagnostic), diagnostic);
+    const imported = try authJson(a, api, &out);
+    const session_id = imported.object.get("session_id").?.string;
+    if (!std.mem.eql(u8, imported.object.get("title").?.string, "[FB-20261205-CONSUMER] reproduce me")) return error.ImportedTitleMismatch;
+    if (!std.mem.eql(u8, imported.object.get("model").?.string, "reported-model")) return error.ImportedModelMismatch;
+    if (imported.object.get("message_count").?.integer != 2) return error.ImportedCountMismatch;
+
+    var read_request: std.Io.Writer.Allocating = .init(a);
+    try read_request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &read_request.writer);
+    try read_request.writer.print(",\"session_id\":\"{s}\"}}", .{session_id});
+    try expectStatus(.ok, api.transcript().readMessages()(runtime, sdk.bytesView(read_request.written()), &out, &diagnostic), diagnostic);
+    const page = try authJson(a, api, &out);
+    if (page.object.get("compact_boundary").?.integer != 1) return error.ImportedBoundaryMismatch;
+    if (!std.mem.eql(u8, page.object.get("compact_summary").?.string, "earlier turns")) return error.ImportedSummaryMismatch;
+
+    const export_dir = try std.fs.path.join(a, &.{ workspace, "exported-session" });
+    try std.Io.Dir.cwd().createDirPath(io, export_dir);
+    var export_request: std.Io.Writer.Allocating = .init(a);
+    try export_request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &export_request.writer);
+    try export_request.writer.print(",\"session_id\":\"{s}\",\"dest_dir\":", .{session_id});
+    try std.json.Stringify.value(export_dir, .{}, &export_request.writer);
+    try export_request.writer.writeAll("}");
+    try expectStatus(.ok, api.transcript().exportSession()(runtime, sdk.bytesView(export_request.written()), &out, &diagnostic), diagnostic);
+    const exported = try authJson(a, api, &out);
+    const files = exported.object.get("files").?.array.items;
+    if (files.len != 2) return error.ExportedFilesMismatch;
+    if (!std.mem.eql(u8, files[0].object.get("name").?.string, "transcript.jsonl")) return error.ExportedFilesMismatch;
+    if (files[0].object.get("masked_lines").?.integer != 1) return error.ExportedSecretNotMasked;
+    if (!std.mem.eql(u8, files[1].object.get("name").?.string, "meta.json")) return error.ExportedFilesMismatch;
+    const exported_transcript = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ export_dir, "transcript.jsonl" }), a, .limited(1024 * 1024));
+    if (exported_transcript.len != files[0].object.get("bytes").?.integer) return error.ExportedSizeMismatch;
+    if (std.mem.indexOf(u8, exported_transcript, "sk-abcdefgh12345678") != null) return error.ExportedSecretNotMasked;
+    if (std.mem.indexOf(u8, exported_transcript, "reproduce me") == null) return error.ExportedTranscriptMismatch;
+
+    try expectStatus(.invalid_argument, api.transcript().exportSession()(runtime, sdk.bytesView(export_request.written()), &out, &diagnostic), diagnostic);
+    const occupied = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, occupied.object.get("error").?.string, "dest_dir_occupied")) return error.ExportOverwriteNotRefused;
 }
 
 fn expectStatus(expected: sdk.Status, actual_code: u32, diagnostic: wire.OwnedBytesV1) !void {

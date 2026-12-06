@@ -340,6 +340,12 @@ class UiRequest:
     def deny_session(self) -> Dict[str, Any]:
         return self._permission("deny_session")
 
+    def allow_tool(self) -> Dict[str, Any]:
+        return self._permission("allow_tool")
+
+    def deny_tool(self) -> Dict[str, Any]:
+        return self._permission("deny_tool")
+
     def answer(self, *values: Sequence[str]) -> Dict[str, Any]:
         """Answer an ask_question request: one list of chosen labels per question."""
         if self.kind != "ask_question":
@@ -385,6 +391,8 @@ class RunResult:
     durable_usage_bytes: int = 0
     required_checkpoint_bytes: int = 0
     compaction_recommended: bool = False
+    transcript_outcome: str = "none"
+    transcript_error: Optional[str] = None
 
 
 class _RunState:
@@ -666,9 +674,18 @@ class Runtime:
         return self._transcript(self._lib.api.transcript.contents.read_messages, "read_messages",
                                 cwd=_string(cwd), session_id=_string(session_id), offset=offset, limit=limit)
 
-    def import_session(self, cwd: str, source: str, path: str) -> dict:
+    def delete_session(self, cwd: str, session_id: str) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.delete_session, "delete_session",
+                                cwd=_string(cwd), session_id=_string(session_id))
+
+    def export_session(self, cwd: str, session_id: str, dest_dir: str) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.export_session, "export_session",
+                                cwd=_string(cwd), session_id=_string(session_id), dest_dir=_string(dest_dir))
+
+    def import_session(self, cwd: str, source: str, path: str, report_id: Optional[str] = None) -> dict:
+        options = {} if report_id is None else {"report_id": _string(report_id)}
         return self._transcript(self._lib.api.transcript.contents.import_session, "import_session",
-                                cwd=_string(cwd), source=_string(source), path=_string(path))
+                                cwd=_string(cwd), source=_string(source), path=_string(path), **options)
 
     def session(self, model: str, **options: Any) -> "Session":
         """Create a :class:`Session`; see its constructor for ``options``."""
@@ -1318,6 +1335,8 @@ class Session:
             durable_usage_bytes=result.durable_usage_bytes,
             required_checkpoint_bytes=result.required_checkpoint_bytes,
             compaction_recommended=bool(result.result_flags & n.RUN_RESULT_COMPACTION_RECOMMENDED),
+            transcript_outcome=n.TRANSCRIPT_OUTCOMES.get(result.transcript_outcome_code, str(result.transcript_outcome_code)),
+            transcript_error=n.TRANSCRIPT_ERRORS.get(result.transcript_error_code, str(result.transcript_error_code)),
         )
 
     def stream(

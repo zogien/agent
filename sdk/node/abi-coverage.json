@@ -422,7 +422,6 @@
   "skill_policy_v1.reserved0": "Session.bindPolicy",
   "skill_policy_v1.struct_size": "Session.bindPolicy",
   "skill_source_v1.priority": "Runtime.resolveWorkspaceSkillCatalog",
-  "skill_source_v1.reserved": "Runtime.resolveWorkspaceSkillCatalog",
   "skill_source_v1.reserved0": "Runtime.resolveWorkspaceSkillCatalog",
   "skill_source_v1.root": "Runtime.resolveWorkspaceSkillCatalog",
   "skill_source_v1.scope_code": "Runtime.resolveWorkspaceSkillCatalog",
@@ -665,5 +664,78 @@
   "session_initialize_config_v1.restore_transcript": {
     "deferred": "The SDK exposes no host option for this ABI member."
   },
-  "session_initialize_config_v1.struct_size": "SessionOptions.initialGoalJson"
+  "session_initialize_config_v1.struct_size": "SessionOptions.initialGoalJson",
+  "team.take_spawn": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "session_set_run_policy.host_command": {
+    "deferred": "Available through the raw run policy JSON."
+  },
+  "skill_policy_v1.granted_skill_states": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "skill_source_v1.skill_namespace": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "compact_result_v1.window_tokens": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "compact_result_v1.manual_compact_threshold": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "compact_result_v1.transcript_outcome_code": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "compact_result_v1.transcript_error_code": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "SKILL_STATE_ON": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "SKILL_STATE_NAME_ONLY": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "SKILL_STATE_USER_INVOCABLE_ONLY": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "SKILL_STATE_OFF": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_OUTCOME_NONE": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_OUTCOME_WRITTEN": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_OUTCOME_FAILED": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_ERROR_NONE": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_ERROR_PERMISSION_DENIED": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_ERROR_NO_SPACE": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_ERROR_PATH_NOT_FOUND": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_ERROR_PATH_TOO_LONG": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_ERROR_LOCK_BUSY": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_ERROR_OUT_OF_MEMORY": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "TRANSCRIPT_ERROR_IO": {
+    "deferred": "Raw revision 31 ABI available to native hosts."
+  },
+  "transcript.delete_session": "Runtime.deleteSession",
+  "transcript.export_session": "Runtime.exportSession",
+  "run_result_v1.transcript_outcome_code": "RunResult.transcriptOutcome",
+  "run_result_v1.transcript_error_code": "RunResult.transcriptError"
 }

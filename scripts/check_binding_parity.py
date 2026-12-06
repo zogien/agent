@@ -14,10 +14,11 @@ CONFIGS = (
 CONSTANT_GROUPS = (
     "EVENT_", "UI_", "HOST_", "CHECKPOINT_IO_", "MCP_EXCHANGE_", "MCP_NOTIFY_",
     "ABORT_", "PLUGIN_LAYER_", "RUN_CHECKPOINT_", "RUN_RESULT_", "RUN_JOURNAL_",
+    "SKILL_STATE_", "TRANSCRIPT_OUTCOME_", "TRANSCRIPT_ERROR_",
 )
 
 
-REVISION_30_NODE_DEFERRALS = {
+NODE_DEFERRALS = {
     f"{table}.{field}"
     for table, fields in {
         "agents": "list",
@@ -31,7 +32,7 @@ REVISION_30_NODE_DEFERRALS = {
         "session": "request_background run_shell",
         "session_control": "reload_hooks export_state rollback_for_retry set_route set_reasoning_effort set_additional_directories",
         "skill": "set_overrides",
-        "team": "deliver_message read_inbox",
+        "team": "deliver_message read_inbox take_spawn",
         "teamwork": "interview prepare snapshot start",
     }.items()
     for field in fields.split()
@@ -181,6 +182,7 @@ def check(root=ROOT):
     keys = {f"{name}.{field}" for name, fields in {**tables, **configs}.items() for field in fields} | inputs
     required_node = keys
     keys = keys | parameters | constants | {f"{name}.{field}" for name, fields in layouts.items() for field in fields}
+    keys.add("session_set_run_policy.host_command")
     errors = []
     for language in ("zig", "rust"):
         errors.extend(f"{language} missing {key}" for key in typed_binding(root, language, tables, {**configs, **layouts}, inputs | constants))
@@ -198,7 +200,7 @@ def check(root=ROOT):
         for key, target in manifest.items():
             if isinstance(target, dict) and set(target) == {"deferred"}:
                 reason = target["deferred"]
-                if (language == "python" or key not in required_node or key in REVISION_30_NODE_DEFERRALS) and isinstance(reason, str) and reason.strip() and reason != "#14":
+                if (language == "python" or key not in required_node or key in NODE_DEFERRALS) and isinstance(reason, str) and reason.strip() and reason != "#14":
                     continue
             if not isinstance(target, str) or target not in apis:
                 errors.append(f"{language} {key}: unknown API or invalid deferral {target!r}")

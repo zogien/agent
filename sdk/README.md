@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 30.
+C ABI v1 revision 31.
 
 The negotiated Session Control tail provides optional `initialize`, with a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -72,7 +72,7 @@ Host. Enable that wait through `set_run_policy`/`setRunPolicy` with
 - `python/` — the `metacodes` Python package: a ctypes binding over the shared
   library with a high-level Runtime/Session API, Python tools, events and
   permission handling ([python/README.md](python/README.md));
-- `node/` — the `metacodes` Node package: a Node-API addon over the shared
+- `node/` — the `@zogien/agent-sdk` Node package: a Node-API addon over the shared
   library with the same API shape for JavaScript ([node/README.md](node/README.md));
 
 The root [changelog](../CHANGELOG.md) records host-visible changes and
@@ -82,8 +82,8 @@ the upstream provenance of earlier AgentCore releases.
 Do not copy individual files into a release. Consume the complete generated bundle
 and validate its manifest, hashes, target, ABI version, exact 144-byte root, all
 fifteen mandatory typed tables, function slots, and reserved fields. This
-revision 30 snapshot follows upstream commit `08667ccf`. Replace the SDK,
-header and library together when migrating from the 80-byte root in 0.18.0-fork.1.
+revision 31 snapshot follows upstream commit `904317bd`. Replace the SDK,
+header and library together when migrating from revision 30.
 
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
 a Host resolves at startup: log level, module filter, log file and whether the
@@ -187,7 +187,7 @@ table, holds across `set_model` and restore, and `describe` reports the answer
 with its source. An image Run for a model nothing covers is refused as
 `IMAGE_INPUT_CAPABILITY_UNKNOWN` (29), distinct from `IMAGE_INPUT_UNSUPPORTED`
 (28).
-In this fork of revision 30 the optional model `profile` also accepts
+In this fork the optional model `profile` also accepts
 `max_input_tokens` and `max_tokens`. A restored Session uses the current Host's
 limits. See the [model capability layout](../doc/AGENTCORE_BINARY_ABI.md#model-capabilities).
 The `goal` table gives a Session one objective with an optional token budget:
@@ -268,7 +268,7 @@ before closing the Runtime, allowing JS to answer callbacks during join.
 Zig `RequestGateLease` and Rust `RunConstraints::with_request_gate` retain a
 heap/Arc context for background children; release/drop the caller's owner after
 the synchronous entry returns. A raw C context must live until its paired
-release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-31)
 for exact field, validation and thread semantics. Sources and evaluation budget
 accounting remain Host choices; the kernel applies the existing request gate
 and tool ceilings at their original execution boundaries.

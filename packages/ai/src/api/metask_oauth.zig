@@ -19,6 +19,7 @@ const http_connection = @import("http_connection.zig");
 const util_time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
+const sameOrigin = @import("metacodes-base").util.url.sameOrigin;
 const provider_ids = @import("../provider/ids.zig");
 const catalog_fetch = @import("catalog_fetch.zig");
 
@@ -167,10 +168,16 @@ pub fn accountName(allocator: std.mem.Allocator, site: []const u8, access_token:
     };
     thread.detach();
     defer job.release();
-    var waited: u64 = 0;
-    while (waited < wait_ms and job.done.load(.acquire) == 0) : (waited += 50) util_time.sleepMs(50);
+    waitForAnswer(&job.done, wait_ms, util_time.sleepMs);
     if (job.done.load(.acquire) == 0 or job.name_len == 0) return null;
     return allocator.dupe(u8, job.name_buf[0..job.name_len]) catch null;
+}
+
+const answer_poll_ms: u64 = 50;
+
+fn waitForAnswer(answer: *const std.atomic.Value(u8), wait_ms: u64, comptime sleep: fn (u64) void) void {
+    const started = util_time.nowMs();
+    while (answer.load(.acquire) == 0 and util_time.nowMs() - started < wait_ms) sleep(answer_poll_ms);
 }
 
 /// One userinfo request, shared by the caller and its thread; the last one
@@ -376,8 +383,7 @@ pub fn revokeRefreshToken(site: []const u8, refresh_token: []const u8, wait_ms: 
         return .failed;
     };
     thread.detach();
-    var waited: u64 = 0;
-    while (waited < wait_ms and job.result.load(.acquire) == 0) : (waited += 50) util_time.sleepMs(50);
+    waitForAnswer(&job.result, wait_ms, util_time.sleepMs);
     const result = job.result.load(.acquire);
     job.release();
     return switch (result) {
@@ -498,27 +504,6 @@ fn storesRefreshToken(allocator: std.mem.Allocator, token_json: []const u8, refr
     defer arena.deinit();
     const outcome = oauth.parseTokenResponse(arena.allocator(), token_json) catch return true;
     return std.mem.eql(u8, outcome.refresh_token orelse return true, refresh_token);
-}
-
-/// Whether `a` and `b` are the same http(s) origin: the scheme and host
-/// without regard to case, the port with the scheme's default filled in; a
-/// path is ignored.
-pub fn sameOrigin(a: []const u8, b: []const u8) bool {
-    const left = std.Uri.parse(std.mem.trimEnd(u8, a, "/")) catch return false;
-    const right = std.Uri.parse(std.mem.trimEnd(u8, b, "/")) catch return false;
-    if (!std.ascii.eqlIgnoreCase(left.scheme, right.scheme)) return false;
-    var left_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    var right_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const left_host = left.getHost(&left_buf) catch return false;
-    const right_host = right.getHost(&right_buf) catch return false;
-    if (!std.ascii.eqlIgnoreCase(left_host.bytes, right_host.bytes)) return false;
-    return (left.port orelse defaultPort(left.scheme)) == (right.port orelse defaultPort(right.scheme));
-}
-
-fn defaultPort(scheme: []const u8) ?u16 {
-    if (std.ascii.eqlIgnoreCase(scheme, "https")) return 443;
-    if (std.ascii.eqlIgnoreCase(scheme, "http")) return 80;
-    return null;
 }
 
 /// The Metask session a sign-in is about to replace: read before the sign-in
@@ -849,16 +834,6 @@ test "a sign-in sends no revocation when it replaced nothing, stored the same se
     try std.testing.expectEqual(ReplacedOutcome.nothing_replaced, nothing.revoke(testTokenResponse("mrt-new"), site, 1000));
 }
 
-test "the site a replaced session may be revoked at is its gateway's origin (#560)" {
-    try std.testing.expect(sameOrigin("https://www.metask-ai.com", "https://www.metask-ai.com/"));
-    try std.testing.expect(sameOrigin("https://WWW.Metask-AI.com", "https://www.metask-ai.com:443"));
-    try std.testing.expect(sameOrigin("http://127.0.0.1:3000", "http://127.0.0.1:3000/prefix"));
-    try std.testing.expect(!sameOrigin("http://127.0.0.1:3000", "http://127.0.0.1:9000"));
-    try std.testing.expect(!sameOrigin("http://www.metask-ai.com", "https://www.metask-ai.com"));
-    try std.testing.expect(!sameOrigin("https://napi.metask-ai.com", "https://www.metask-ai.com"));
-    try std.testing.expect(!sameOrigin("not a url", "https://www.metask-ai.com"));
-}
-
 test "what a sign-in says about the session it replaced: sign-out's words, a warning unless it was revoked (#560)" {
     try std.testing.expect(replacedNote(.nothing_replaced) == null);
     const revoked = replacedNote(.revoked).?;
@@ -888,6 +863,28 @@ test "Metask device response and poll errors parse" {
     try std.testing.expectEqual(@as(u32, 7), grant.interval);
     try std.testing.expectEqual(error.AuthorizationPending, parsePollError("{\"error\":\"authorization_pending\"}"));
     try std.testing.expectEqual(error.InvalidGrant, parsePollError("{\"error\":\"invalid_grant\"}"));
+}
+
+test "waiting for an answer ends by the clock, however long each sleep takes" {
+    const stretched_ms: u64 = 200;
+    const Stretched = struct {
+        var sleeps: u64 = 0;
+        fn sleep(_: u64) void {
+            sleeps += 1;
+            util_time.sleepMs(stretched_ms);
+        }
+    };
+    var unanswered: std.atomic.Value(u8) = .init(0);
+    const wait_ms: u64 = 300;
+    const started = util_time.nowMs();
+    waitForAnswer(&unanswered, wait_ms, Stretched.sleep);
+    try std.testing.expect(util_time.nowMs() - started >= wait_ms);
+    try std.testing.expect(Stretched.sleeps <= std.math.divCeil(u64, wait_ms, stretched_ms) catch unreachable);
+
+    Stretched.sleeps = 0;
+    var answered: std.atomic.Value(u8) = .init(1);
+    waitForAnswer(&answered, wait_ms, Stretched.sleep);
+    try std.testing.expectEqual(@as(u64, 0), Stretched.sleeps);
 }
 
 test "the device poll wait ends early on abort" {
