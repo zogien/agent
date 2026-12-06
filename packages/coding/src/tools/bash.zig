@@ -185,14 +185,110 @@ fn sha256Hex(bytes: []const u8) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
+extern "kernel32" fn GetACP() callconv(.winapi) u32;
+extern "kernel32" fn GetOEMCP() callconv(.winapi) u32;
+extern "kernel32" fn MultiByteToWideChar(code_page: u32, flags: u32, bytes: [*]const u8, byte_count: c_int, wide: ?[*]u16, wide_count: c_int) callconv(.winapi) c_int;
+
+const Decoded = struct { bytes: []u8, code_page: u32 };
+
+fn decodeCodePage(allocator: std.mem.Allocator, bytes: []const u8, code_page: u32) !?Decoded {
+    const byte_count = std.math.cast(c_int, bytes.len) orelse return null;
+    const MB_ERR_INVALID_CHARS = 0x8;
+    const count = MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes.ptr, byte_count, null, 0);
+    if (count <= 0) return null;
+    const wide = try allocator.alloc(u16, @intCast(count));
+    defer allocator.free(wide);
+    if (MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes.ptr, byte_count, wide.ptr, count) != count) return null;
+    const utf8 = std.unicode.utf16LeToUtf8Alloc(allocator, wide) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return .{ .bytes = utf8, .code_page = code_page };
+}
+
+const CodePages = struct { ansi: u32, oem: u32 };
+threadlocal var test_code_pages: if (@import("builtin").is_test) ?CodePages else void = if (@import("builtin").is_test) null else {};
+
+fn systemCodePages() CodePages {
+    if (@import("builtin").is_test) {
+        if (test_code_pages) |pages| return pages;
+    }
+    return .{ .ansi = GetACP(), .oem = GetOEMCP() };
+}
+
+fn decodeWindowsOutput(allocator: std.mem.Allocator, bytes: []const u8) !?Decoded {
+    if (std.unicode.utf8ValidateSlice(bytes)) return null;
+    const pages = systemCodePages();
+    if (try decodeCodePage(allocator, bytes, pages.ansi)) |decoded| return decoded;
+    return if (pages.oem != pages.ansi) decodeCodePage(allocator, bytes, pages.oem) else null;
+}
+
+fn decodeWindowsSpool(allocator: std.mem.Allocator, path: []const u8) !?Decoded {
+    const snapshot = artifact.inspectFile(allocator, path) catch return null;
+    if (snapshot.bytes == 0) return null;
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (fd < 0) return null;
+    defer _ = pfs.close(fd);
+    try pfs.makeCloseOnExec(fd);
+    const bytes = try allocator.alloc(u8, @intCast(snapshot.bytes));
+    defer allocator.free(bytes);
+    readExactFd(fd, bytes) catch return null;
+    const decoded = try decodeWindowsOutput(allocator, bytes) orelse return null;
+    if (!std.mem.eql(u8, &sha256Hex(bytes), &snapshot.sha256)) {
+        allocator.free(decoded.bytes);
+        return null;
+    }
+    return decoded;
+}
+
+const ChannelSource = union(enum) {
+    memory: []const u8,
+    file: []const u8,
+    decoded: Decoded,
+
+    fn prepare(self: ChannelSource, allocator: std.mem.Allocator) !ChannelSource {
+        if (@import("builtin").os.tag != .windows) return self;
+        const decoded = switch (self) {
+            .decoded => unreachable,
+            .memory => |bytes| try decodeWindowsOutput(allocator, bytes) orelse return self,
+            .file => |path| try decodeWindowsSpool(allocator, path) orelse return self,
+        };
+        return .{ .decoded = decoded };
+    }
+
+    fn deinit(self: ChannelSource, allocator: std.mem.Allocator) void {
+        if (self == .decoded) allocator.free(self.decoded.bytes);
+    }
+
+    fn demand(self: ChannelSource, allocator: std.mem.Allocator, allowance: result_budget.Encoded) result_budget.Encoded {
+        return switch (self) {
+            .memory => |bytes| encodedDemand(bytes),
+            .decoded => |d| encodedDemand(d.bytes),
+            .file => |path| fileEncodedDemand(allocator, path, allowance),
+        };
+    }
+
+    fn append(self: ChannelSource, writer: *std.Io.Writer, allocator: std.mem.Allocator, label: []const u8, artifact_root: []const u8, capture_complete: bool, allowance: result_budget.Encoded, metrics: ?*ResultMetrics, attachments: *tool_result.SealedHandles) !void {
+        const bytes = switch (self) {
+            .memory => |bytes| bytes,
+            .decoded => |d| d.bytes,
+            .file => |path| return appendFileChannel(writer, allocator, label, path, artifact_root, allowance, metrics, attachments),
+        };
+        try appendMemoryChannel(writer, allocator, label, bytes, artifact_root, capture_complete, allowance, metrics, attachments);
+        if (self == .decoded) try writer.print(",\"{s}_source_encoding\":\"cp{d}\"", .{ label, self.decoded.code_page });
+    }
+};
+
 /// Format the model-visible bounded preview while retaining a commitment to
 /// the captured bytes before the 30KB display truncation. The zero-gain
 /// breaker hashes this whole JSON result, so two commands whose warnings share
 /// the same 30KB head but whose diagnostics differ later no longer collide.
 fn formatCompletedOutput(
     allocator: std.mem.Allocator,
-    stdout: []const u8,
-    stderr: []const u8,
+    stdout: ChannelSource,
+    stderr: ChannelSource,
     exit_code: i32,
     artifact_root: []const u8,
     capture_complete: bool,
@@ -200,13 +296,18 @@ fn formatCompletedOutput(
     metrics: ?*ResultMetrics,
     attachments: *tool_result.SealedHandles,
 ) ![]u8 {
-    const allowance = channelAllowances(budget, encodedDemand(stdout), encodedDemand(stderr));
+    const out = try stdout.prepare(allocator);
+    defer out.deinit(allocator);
+    const err = try stderr.prepare(allocator);
+    defer err.deinit(allocator);
+    const payload = budget.payloadAllowance(ENVELOPE_OVERHEAD_BYTES);
+    const allowance = channelAllowances(budget, out.demand(allocator, payload), err.demand(allocator, payload));
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     try aw.writer.writeAll("{\"schema_version\":\"metacodes.bash-result.v2\",");
-    try appendMemoryChannel(&aw.writer, allocator, "stdout", stdout, artifact_root, capture_complete, allowance.first, metrics, attachments);
+    try out.append(&aw.writer, allocator, "stdout", artifact_root, capture_complete, allowance.first, metrics, attachments);
     try aw.writer.writeByte(',');
-    try appendMemoryChannel(&aw.writer, allocator, "stderr", stderr, artifact_root, capture_complete, allowance.second, metrics, attachments);
+    try err.append(&aw.writer, allocator, "stderr", artifact_root, capture_complete, allowance.second, metrics, attachments);
     try aw.writer.print(",\"exit_code\":{d}}}", .{exit_code});
     return try aw.toOwnedSlice();
 }
@@ -390,7 +491,7 @@ fn appendChannel(
         try writer.writeAll(",\"offset\":0,\"limit_max\":32768}");
     } else {
         try writer.writeAll("null");
-        try writer.print(",\"{s}_recoverable\":{s}", .{ label, if (captured_bytes <= shown_source_bytes and capture_complete) "true" else "false" });
+        if (storage_error != null or !capture_complete) try writer.print(",\"{s}_recoverable\":false", .{label});
     }
     // The generic projection envelope has always reported why a publish
     // failed; this family reported only `recoverable:false`, so a full disk
@@ -599,24 +700,7 @@ fn formatCompletedFiles(
     metrics: ?*ResultMetrics,
     attachments: *tool_result.SealedHandles,
 ) ![]u8 {
-    // The split needs real demand: giving each channel a fixed half would
-    // forfeit half the allowance to the empty stderr that most commands
-    // produce, and overstating a small channel takes the difference straight
-    // out of the large one.
-    const payload = budget.payloadAllowance(ENVELOPE_OVERHEAD_BYTES);
-    const allowance = channelAllowances(
-        budget,
-        fileEncodedDemand(allocator, stdout_path, payload),
-        fileEncodedDemand(allocator, stderr_path, payload),
-    );
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    try aw.writer.writeAll("{\"schema_version\":\"metacodes.bash-result.v2\",");
-    try appendFileChannel(&aw.writer, allocator, "stdout", stdout_path, artifact_root, allowance.first, metrics, attachments);
-    try aw.writer.writeByte(',');
-    try appendFileChannel(&aw.writer, allocator, "stderr", stderr_path, artifact_root, allowance.second, metrics, attachments);
-    try aw.writer.print(",\"exit_code\":{d}}}", .{exit_code});
-    return aw.toOwnedSlice();
+    return formatCompletedOutput(allocator, .{ .file = stdout_path }, .{ .file = stderr_path }, exit_code, artifact_root, true, budget, metrics, attachments);
 }
 
 /// Execution-time entry for callers without a batch commit boundary (the
@@ -890,7 +974,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     defer allocator.free(out.stderr);
 
     // 无 JobRegistry 也无 artifact root 的兜底路径:管道捕获后按预算做头尾预览。
-    return try formatCompletedOutput(allocator, out.stdout, out.stderr, out.exit_code, ctx.artifact_root, out.capture_complete, ctx.result_budget, ctx.tool_result_metrics, attachments);
+    return try formatCompletedOutput(allocator, .{ .memory = out.stdout }, .{ .memory = out.stderr }, out.exit_code, ctx.artifact_root, out.capture_complete, ctx.result_budget, ctx.tool_result_metrics, attachments);
 }
 
 /// Bash already redirects stdout/stderr to JobRegistry files before the child
@@ -1068,6 +1152,91 @@ fn readWholeFile(path: []const u8, allocator: std.mem.Allocator, max_bytes: usiz
 
 fn testCtx() ToolContext {
     return ToolContext.simple(std.testing.allocator);
+}
+
+test "executeBody leaves complete binary output inline without a recovery hint" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "output.bin", .data = "\x00\x01" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    var ctx = testCtx();
+    ctx.cwd_abs = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const windows = @import("builtin").os.tag == .windows;
+    if (windows) shell_mod.test_bash_tool_override = .{ .kind = .cmd, .path = "cmd.exe" };
+    defer if (windows) {
+        shell_mod.test_bash_tool_override = null;
+    };
+    var body = try executeBody(&ctx, if (windows) "{\"command\":\"type output.bin\"}" else "{\"command\":\"cat output.bin\"}");
+    defer body.deinit(allocator);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.@"inline".bytes, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("AAE=", obj.get("stdout").?.string);
+    try std.testing.expectEqualStrings("base64", obj.get("stdout_encoding").?.string);
+    try std.testing.expect(obj.get("stdout_source_encoding") == null);
+    try std.testing.expect(obj.get("stdout_recoverable") == null);
+    try std.testing.expect(obj.get("stderr_recoverable") == null);
+}
+
+test "executeBody decodes Windows code pages for pipe and job output" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "output.bin", .data = "\xb1\xb1\xbe\xa9" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    var ctx = testCtx();
+    ctx.cwd_abs = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    shell_mod.test_bash_tool_override = .{ .kind = .cmd, .path = "cmd.exe" };
+    defer shell_mod.test_bash_tool_override = null;
+    defer test_code_pages = null;
+    for ([_]CodePages{ .{ .ansi = 936, .oem = 437 }, .{ .ansi = 65001, .oem = 936 } }, 0..) |pages, i| {
+        test_code_pages = pages;
+        if (i == 1) ctx.artifact_root = ctx.cwd_abs;
+        var body = try executeBody(&ctx, "{\"command\":\"type output.bin\"}");
+        defer body.deinit(allocator);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.@"inline".bytes, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("北京", obj.get("stdout").?.string);
+        try std.testing.expectEqualStrings("utf-8", obj.get("stdout_encoding").?.string);
+        try std.testing.expectEqualStrings("cp936", obj.get("stdout_source_encoding").?.string);
+        try std.testing.expectEqual(6, obj.get("stdout_captured_bytes").?.integer);
+        try std.testing.expectEqualStrings(&sha256Hex("北京"), obj.get("stdout_sha256").?.string);
+        try std.testing.expect(obj.get("stdout_recoverable") == null);
+        try std.testing.expect(obj.get("stderr_source_encoding") == null);
+    }
+    test_code_pages = .{ .ansi = 936, .oem = 936 };
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "output.bin", .data = "\x81" });
+    var binary = try executeBody(&ctx, "{\"command\":\"type output.bin\"}");
+    defer binary.deinit(allocator);
+    const fallback = try std.json.parseFromSlice(std.json.Value, allocator, binary.@"inline".bytes, .{});
+    defer fallback.deinit();
+    try std.testing.expectEqualStrings("gQ==", fallback.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("base64", fallback.value.object.get("stdout_encoding").?.string);
+    try std.testing.expect(fallback.value.object.get("stdout_source_encoding") == null);
+
+    const repeats = 2048;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "output.bin", .data = "\xb1\xb1\xbe\xa9" ** repeats });
+    var spilled = try executeBody(&ctx, "{\"command\":\"type output.bin\"}");
+    defer spilled.deinit(allocator);
+    const envelope = try std.json.parseFromSlice(std.json.Value, allocator, spilled.@"inline".bytes, .{});
+    defer envelope.deinit();
+    const obj = envelope.value.object;
+    try std.testing.expect(obj.get("stdout_truncated").?.bool);
+    try std.testing.expect(obj.get("stdout_recoverable").?.bool);
+    try std.testing.expectEqualStrings("cp936", obj.get("stdout_source_encoding").?.string);
+    try std.testing.expectEqualStrings(&sha256Hex("北京" ** repeats), obj.get("stdout_sha256").?.string);
+    var handles = spilled.takeSealedHandles();
+    try testPublishAttachments(&handles);
+    const args = try std.fmt.allocPrint(allocator, "{{\"artifact_id\":\"{s}\",\"offset\":{d}}}", .{ obj.get("stdout_artifact_id").?.string, (repeats - 1) * "北京".len });
+    defer allocator.free(args);
+    const result = try @import("read_artifact.zig").execute(&ctx, args);
+    defer allocator.free(result);
+    const tail = try std.json.parseFromSlice(std.json.Value, allocator, result, .{});
+    defer tail.deinit();
+    try std.testing.expectEqualStrings("北京", tail.value.object.get("data").?.string);
 }
 
 test "BashTool missing command" {
@@ -1436,9 +1605,13 @@ test "BashTool embedding without JobRegistry still spools from byte zero" {
     try std.testing.expectEqual(@as(usize, 0), try testCountDirectory(allocator, cas));
     var handles = body.takeSealedHandles();
     try testPublishAttachments(&handles);
-    var tail = try artifact.readChunk(allocator, root, artifact_id, 39_990, 32);
-    defer tail.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, tail.bytes, "EMBED_TAIL") != null);
+    const args = try std.fmt.allocPrint(allocator, "{{\"artifact_id\":\"{s}\",\"offset\":40000}}", .{artifact_id});
+    defer allocator.free(args);
+    const tail = try @import("read_artifact.zig").execute(&ctx, args);
+    defer allocator.free(tail);
+    const chunk = try std.json.parseFromSlice(std.json.Value, allocator, tail, .{});
+    defer chunk.deinit();
+    try std.testing.expectEqualStrings("EMBED_TAIL", chunk.value.object.get("data").?.string);
 
     // No staging path reaches the model here either; the artifact id above is
     // the recovery surface for the saved output.
@@ -1706,7 +1879,7 @@ test "a quote-dense channel is budgeted by encoded size, not source length" {
     const budget = result_budget.Budget.fromModel(200_000);
     var envelope_attachments = tool_result.SealedHandles{};
     defer envelope_attachments.discard();
-    const envelope = try formatCompletedOutput(a, noisy, "", 0, "", true, budget, null, &envelope_attachments);
+    const envelope = try formatCompletedOutput(a, .{ .memory = noisy }, .{ .memory = "" }, 0, "", true, budget, null, &envelope_attachments);
     defer a.free(envelope);
     try std.testing.expect(envelope.len <= budget.per_result_bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, envelope, .{});
@@ -1771,7 +1944,7 @@ test "an ordinary stdout/stderr pair that fits is not cut by the split" {
     @memset(err, 'e');
     var envelope_attachments = tool_result.SealedHandles{};
     defer envelope_attachments.discard();
-    const envelope = try formatCompletedOutput(a, out, err, 0, "", true, .floor, null, &envelope_attachments);
+    const envelope = try formatCompletedOutput(a, .{ .memory = out }, .{ .memory = err }, 0, "", true, .floor, null, &envelope_attachments);
     defer a.free(envelope);
     try std.testing.expect(envelope.len <= result_budget.PER_RESULT_MIN_BYTES);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, envelope, .{});
@@ -1797,7 +1970,7 @@ test "the budgeted encoding is the rendered encoding" {
     const budget = result_budget.Budget.fromModel(200_000);
     var envelope_attachments = tool_result.SealedHandles{};
     defer envelope_attachments.discard();
-    const envelope = try formatCompletedOutput(a, noisy, "", 0, "", true, budget, null, &envelope_attachments);
+    const envelope = try formatCompletedOutput(a, .{ .memory = noisy }, .{ .memory = "" }, 0, "", true, budget, null, &envelope_attachments);
     defer a.free(envelope);
     try std.testing.expect(envelope.len <= budget.per_result_bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, envelope, .{});
@@ -1815,7 +1988,7 @@ test "the budgeted encoding is the rendered encoding" {
     @memset(binary, 0x01);
     var binary_envelope_attachments = tool_result.SealedHandles{};
     defer binary_envelope_attachments.discard();
-    const binary_envelope = try formatCompletedOutput(a, binary, "", 0, "", true, budget, null, &binary_envelope_attachments);
+    const binary_envelope = try formatCompletedOutput(a, .{ .memory = binary }, .{ .memory = "" }, 0, "", true, budget, null, &binary_envelope_attachments);
     defer a.free(binary_envelope);
     try std.testing.expect(binary_envelope.len <= budget.per_result_bytes);
     var binary_parsed = try std.json.parseFromSlice(std.json.Value, a, binary_envelope, .{});
@@ -1948,7 +2121,7 @@ test "withdrawAttachmentFromJson and appendChannel agree on the two id sites (#7
     @memset(big, 'y');
     var attachments = tool_result.SealedHandles{};
     defer attachments.discard();
-    const body = try formatCompletedOutput(allocator, big, big, 0, root, true, .floor, null, &attachments);
+    const body = try formatCompletedOutput(allocator, .{ .memory = big }, .{ .memory = big }, 0, root, true, .floor, null, &attachments);
     defer allocator.free(body);
     try std.testing.expectEqual(@as(u8, 2), attachments.len);
     const stdout_id = try allocator.dupe(u8, attachments.items[0].?.spool.receipt().id());
