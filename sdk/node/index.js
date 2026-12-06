@@ -12,6 +12,11 @@ const ABI_REVISION = 30;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
+  'ListMcpResourcesTool', 'ReadMcpResourceTool',
+  'EnterWorktree', 'ExitWorktree',
+  'ToolSearch', 'CallTool',
+  'Agent', 'Task', 'TaskBatch',
+  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
   'WebSearch', 'WebFetch', 'AskUserQuestion', 'ReadArtifact',
 ];
 const DEFAULT_TOOLS = ['Read', 'Glob', 'Grep'];
@@ -21,7 +26,7 @@ const DEFAULT_MAX_TURNS = 400;
 const MAX_TURNS = 1000;
 // Revision 28: RunOptionsV1.stream_retry_budget runs from 0 to this.
 const MAX_STREAM_RETRY_BUDGET = 8;
-const PROVIDERS = { anthropic: 1, openai: 2, gemini: 3 };
+const PROVIDERS = { anthropic: 1, openai: 2, gemini: 3, bedrock: 4 };
 const PERMISSION_MODE_NAMES = { 1: 'default', 2: 'acceptEdits', 3: 'auto', 4: 'dontAsk', 5: 'bypassPermissions' };
 const PERMISSION_MODES = {
   default: 1, acceptEdits: 2, auto: 3, dontAsk: 4, bypassPermissions: 5,
@@ -46,6 +51,7 @@ const API_KEY_ENV = {
   anthropic: ['ANTHROPIC_API_KEY'],
   openai: ['OPENAI_API_KEY'],
   gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  bedrock: ['AWS_BEARER_TOKEN_BEDROCK'],
 };
 const HOST_OK = 0;
 const ABORT_USER_REQUEST = 1;
@@ -222,6 +228,7 @@ function copyTeam(team) {
 }
 
 function copyInput(prompt) {
+  if (prompt?.type === 'continue_history') return { kind: 5 };
   if (prompt?.type === 'goal_continuation') return { kind: 4 };
   if (prompt?.type === 'skill') {
     const { skillId, catalogRevision, values = [] } = prompt;
@@ -586,6 +593,12 @@ class Runtime {
     this._native.runtimeDestroy(this._handle);
     this._handle = null;
   }
+
+  connectConfigured(request) {
+    return JSON.parse(this._native.runtimeConnectConfigured(this._handle, toJson(request, 'configured MCP request')));
+  }
+
+
 }
 
 class Session {
@@ -596,6 +609,11 @@ class Session {
       baseUrl = '',
       workspace = '.',
       workspaceHome = '',
+      newSessionId = '',
+      initialGoalJson = '',
+      diagnosticEvents = false,
+      extendedEvents = false,
+      hasPendingInput,
       tools,
       permissionMode = 'default',
       shell = 'disabled',
@@ -607,6 +625,13 @@ class Session {
       onUiRequest,
       uiTimeoutMs,
     } = options;
+    if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
+      throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
+    }
+    if (hasPendingInput !== undefined && typeof hasPendingInput !== 'function') {
+      throw new TypeError('hasPendingInput must be a function');
+    }
+    this._hasPendingInput = hasPendingInput;
     if (!(provider in PROVIDERS)) throw new Error(`provider must be one of ${Object.keys(PROVIDERS).join(', ')}`);
     const permissionCode = permissionModeCode(permissionMode);
     if (permissionCode === null) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
@@ -638,6 +663,8 @@ class Session {
     this._nextCompactId = 1n;
     this._compact = null;
     this._active = null;
+    this._constraintCallbacks = new Map();
+    this._nextConstraintId = 1;
     this._workspaceHome = path.resolve(workspaceHome || workspace);
     this._exporting = false;
     this.restoreReport = null;
@@ -650,6 +677,9 @@ class Session {
       throw new TypeError('restore uses the checkpoint session');
     const bindSkills = skillCatalog !== undefined || skillPolicy !== undefined;
     const config = {
+      newSessionId, initialGoalJson,
+      callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
+      pendingInputEnabled: hasPendingInput ? 1 : 0,
       hasUiHandler: Boolean(onUiRequest),
       uiTimeoutMs: BigInt(timeoutOption(uiTimeoutMs, 'uiTimeoutMs') ?? 0),
       mcpSelection: options.mcpSelection === undefined ? null : mcp.selection(options.mcpSelection),
@@ -692,7 +722,36 @@ class Session {
   }
 
   _dispatch(kind, a, b, index, runId, sessionId, hasDeadline) {
-    if (kind === 'event') this._event(a);
+    if (kind === 'event') this._event(a, b);
+    else if (kind === 'constraint_release') {
+      this._constraintCallbacks.delete(a);
+    } else if (kind === 'request_gate') {
+      const finish = (status) => this._native.completeCall(this._handle, a, status, '');
+      try {
+        const callback = this._constraintCallbacks.get(b.constraintId);
+        if (!callback) throw new Error('request gate context is unavailable');
+        const allowed = callback(b);
+        if (typeof allowed !== 'boolean') {
+          if (allowed && typeof allowed.then === 'function') Promise.resolve(allowed).catch(() => {});
+          throw new TypeError('requestGate must return a synchronous boolean');
+        }
+        finish(allowed ? 1 : 0, '');
+      } catch (error) {
+        if (this._active && this._active.runId === BigInt(b.runId)) this._active.error = this._active.error || error;
+        else this._idleCallbackError = this._idleCallbackError || error;
+        finish(2, '');
+      }
+    } else if (kind === 'pending_input') {
+      const finish = (status) => this._native.completeCall(this._handle, a, status, '');
+      try {
+        const pending = this._hasPendingInput(b);
+        if (typeof pending !== 'boolean') throw new TypeError('hasPendingInput must return a boolean');
+        finish(pending ? 1 : 0, '');
+      } catch (error) {
+        if (this._active && !this._active.error) this._active.error = error;
+        finish(2, '');
+      }
+    }
     else if (kind === 'timeout') {
       const calls = this._active?.calls;
       if (calls) {
@@ -746,8 +805,8 @@ class Session {
     }
   }
 
-  _event(json) {
-    const active = this._active;
+  _event(json, isRunEvent) {
+    const active = isRunEvent ? this._active : null;
     let event;
     try {
       event = decode(0, json);
@@ -765,8 +824,10 @@ class Session {
       } catch (error) {
         // A broken listener must not poison the Session: stop the Run and
         // reject its Promise once AgentCore has returned.
-        if (active && !active.error) active.error = error;
-        this.abort();
+        if (active) {
+          if (!active.error) active.error = error;
+          this.abort();
+        }
       }
     }
   }
@@ -833,7 +894,15 @@ class Session {
    * `thinking_discarded` event and is announced by `retry_notice`.
    * @returns {Promise<{runId: bigint, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
-  run(prompt, { runId: requestedId, maxTurns, streamRetryBudget = 0, onEvent, contextBlocks = [], timeContext = 'system', utcOffsetMinutes = 0 } = {}) {
+  continueHistory(options) {
+    return this.run({ type: 'continue_history' }, options);
+  }
+
+  run(prompt, { constraints, requestGate, runId: requestedId, maxTurns, streamRetryBudget = 0, onEvent, contextBlocks = [], timeContext = 'system', utcOffsetMinutes = 0 } = {}) {
+    if (this._idleCallbackError) {
+      const error = this._idleCallbackError; this._idleCallbackError = null;
+      return Promise.reject(error);
+    }
     if (!this._handle) return Promise.reject(new Error('session is closed'));
     if (this._exporting) return Promise.reject(new Error('checkpoint export in progress'));
     if (this._compact) return Promise.reject(new Error('compaction in progress'));
@@ -853,11 +922,20 @@ class Session {
       if (runId < this._nextRunId) throw new RangeError('runId must be positive and strictly increasing');
       this._nextRunId = runId + 1n;
       this._active = { runId, nextInputId: 1n, state: new RunState(), onEvent, resolve, reject, error: null, calls: new Map() };
+      let token = 0;
       try {
+        let json;
+        if (constraints != null || requestGate != null) {
+          if (constraints != null && (typeof constraints !== 'object' || Array.isArray(constraints))) throw new TypeError('constraints must be an object');
+          if (requestGate != null && typeof requestGate !== 'function') throw new TypeError('requestGate must be a function');
+          json = JSON.stringify(constraints || {});
+          if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
+        }
         this._native.sessionRun(this._handle, runId, copyInput(prompt), {
-          turns, budget, timeCode, utcOffsetMinutes, blocks: copyContextBlocks(contextBlocks),
+          constraints: json, constraintId: token, turns, budget, timeCode, utcOffsetMinutes, blocks: copyContextBlocks(contextBlocks),
         });
       } catch (error) {
+        if (token) this._constraintCallbacks.delete(token);
         this._active = null;
         reject(error);
       }
@@ -1041,6 +1119,31 @@ class Session {
     }
   }
 
+  setRunPolicy(policy) {
+    return JSON.parse(this._native.sessionSetRunPolicy(this._handle, toJson(policy, 'Run policy')));
+  }
+
+  pollEvents() {
+    this._native.sessionPollEvents(this._handle);
+  }
+
+  appendInput(input) {
+    const value = typeof input === 'string' ? input : input.map((part) => {
+      if (part.kind === 'text') return { kindCode: 1, text: part.text, mediaType: '', data: '' };
+      if (part.kind === 'image') return { kindCode: 2, text: '', mediaType: part.mediaType, data: part.data };
+      throw new TypeError('input part kind must be text or image');
+    });
+    this._native.sessionAppendInput(this._handle, value);
+  }
+
+  stopBackgroundWork() {
+    this._native.sessionStopBackground(this._handle);
+  }
+
+  listTasks() {
+    return JSON.parse(this._native.sessionListTasks(this._handle));
+  }
+
   setModel(model) {
     if (this._compact) throw new Error('compaction in progress');
     if (this._exporting) throw new Error('checkpoint export in progress');
@@ -1074,10 +1177,25 @@ class Session {
     this._native.sessionRewindToUserMessage(this._handle, position);
   }
 
+  async stopBackgroundWorkAsync() {
+    if (!this._handle) return;
+    await this._native.sessionStopBackgroundAsync(this._handle);
+    this._constraintCallbacks.clear();
+  }
+
+  async closeAsync() {
+    if (!this._handle) return;
+    await this._native.sessionDestroyAsync(this._handle);
+    this._handle = null;
+    this._constraintCallbacks.clear();
+    this.runtime.sessions.delete(this);
+  }
+
   close() {
     if (!this._handle) return;
     if (this._exporting) throw new Error('checkpoint export in progress');
     this._native.sessionDestroy(this._handle);
+    this._constraintCallbacks.clear();
     this._handle = null;
     this.runtime.sessions.delete(this);
   }

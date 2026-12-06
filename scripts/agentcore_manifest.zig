@@ -3,6 +3,8 @@ const builtin = @import("builtin");
 const abi_types = @import("metask_agentcore_types");
 const common = @import("manifest_common.zig");
 const binary = @import("agentcore_binary.zig");
+const contract = @import("agentcore_manifest_contract");
+const bundle_sources = @import("agentcore_bundle_sources");
 
 const FileEntry = struct {
     path: []const u8,
@@ -138,11 +140,15 @@ pub fn main(init: std.process.Init) !void {
     const cargo = try renderCargoToml(allocator, version);
     const cargo_lock = try renderCargoLock(allocator, version);
     const rust_link_config = try renderRustLinkConfig(allocator, rust_target, system_libraries, system_frameworks);
-    try common.writeBundleFile(allocator, init.io, bundle_root, "README.md", readme);
-    try common.writeBundleFile(allocator, init.io, bundle_root, "bindings/zig/build.zig.zon", zon);
-    try common.writeBundleFile(allocator, init.io, bundle_root, "bindings/rust/Cargo.toml", cargo);
-    try common.writeBundleFile(allocator, init.io, bundle_root, "bindings/rust/Cargo.lock", cargo_lock);
-    try common.writeBundleFile(allocator, init.io, bundle_root, "bindings/rust/link.cfg", rust_link_config);
+    const generated = std.EnumArray(GeneratedFile, []const u8).init(.{
+        .readme = readme,
+        .zig_package = zon,
+        .cargo_manifest = cargo,
+        .cargo_lock = cargo_lock,
+        .rust_link_config = rust_link_config,
+    });
+    for (std.enums.values(GeneratedFile)) |file|
+        try common.writeBundleFile(allocator, init.io, bundle_root, file.bundlePath(), generated.get(file));
 
     const library_rel = try std.fmt.allocPrint(allocator, "lib/{s}", .{library_file});
     const shared_rel = try std.fmt.allocPrint(allocator, "lib/{s}", .{shared_file});
@@ -153,32 +159,13 @@ pub fn main(init: std.process.Init) !void {
         .limited(1024 * 1024 * 1024),
     );
     const shared_image = try binary.read(allocator, shared_bytes);
-    const relative_paths = [_][]const u8{
-        library_rel,
-        shared_rel,
-        ripgrep_rel,
-        sandbox_helper_rel,
-        "bin/ripgrep-LICENSE-MIT",
-        "licenses/quickjs-LICENSE",
-        "include/metask/agentcore.h",
-        "bindings/zig/build.zig",
-        "bindings/zig/build.zig.zon",
-        "bindings/zig/src/root.zig",
-        "bindings/zig/src/protocol.zig",
-        "bindings/zig/src/types.zig",
-        "bindings/rust/Cargo.toml",
-        "bindings/rust/Cargo.lock",
-        "bindings/rust/link.cfg",
-        "bindings/rust/build.rs",
-        "bindings/rust/src/lib.rs",
-        "bindings/rust/src/raw.rs",
-        "bindings/rust/examples/link_probe.rs",
-        "README.md",
-    };
-
-    var digests: [relative_paths.len][64]u8 = undefined;
-    var files: [relative_paths.len]FileEntry = undefined;
-    for (relative_paths, 0..) |relative_path, index| {
+    const target_paths = [_][]const u8{ library_rel, shared_rel, ripgrep_rel, sandbox_helper_rel };
+    var relative_paths: std.ArrayList([]const u8) = .empty;
+    try relative_paths.appendSlice(allocator, &target_paths);
+    try relative_paths.appendSlice(allocator, &contract.fixed_artifact_files);
+    const digests = try allocator.alloc([64]u8, relative_paths.items.len);
+    const files = try allocator.alloc(FileEntry, relative_paths.items.len);
+    for (relative_paths.items, 0..) |relative_path, index| {
         const installed_path = try std.fs.path.join(allocator, &.{ bundle_root, relative_path });
         digests[index] = std.fmt.bytesToHex(try common.fileSha256(init.io, installed_path), .lower);
         files[index] = .{ .path = relative_path, .sha256 = &digests[index] };
@@ -222,13 +209,31 @@ pub fn main(init: std.process.Init) !void {
             .license = ripgrep_pin.license,
             .role = "bundled workspace search executable",
         }},
-        .files = &files,
+        .files = files,
     };
     const json = try std.json.Stringify.valueAlloc(allocator, manifest, .{ .whitespace = .indent_2 });
     const json_with_newline = try std.fmt.allocPrint(allocator, "{s}\n", .{json});
     const manifest_path = try std.fs.path.join(allocator, &.{ bundle_root, "manifest.json" });
     try common.writeAtomic(init.io, manifest_path, json_with_newline);
 }
+
+const GeneratedFile = enum {
+    readme,
+    zig_package,
+    cargo_manifest,
+    cargo_lock,
+    rust_link_config,
+
+    fn bundlePath(file: GeneratedFile) []const u8 {
+        return switch (file) {
+            .readme => "README.md",
+            .zig_package => "bindings/zig/build.zig.zon",
+            .cargo_manifest => "bindings/rust/Cargo.toml",
+            .cargo_lock => "bindings/rust/Cargo.lock",
+            .rust_link_config => "bindings/rust/link.cfg",
+        };
+    }
+};
 
 fn usage() error{InvalidArguments} {
     std.debug.print(
@@ -602,4 +607,26 @@ test "Linux targets project to glibc Rust targets only" {
         error.UnsupportedAgentCoreTarget,
         rustTarget("aarch64", "linux", "musl"),
     );
+}
+
+test "installed sources and generated files produce exactly the contract's fixed bundle files" {
+    var produced = [_]bool{false} ** contract.fixed_artifact_files.len;
+    for (bundle_sources.installed_files) |file| try markProduced(&produced, file.bundle_path);
+    for (std.enums.values(GeneratedFile)) |file| try markProduced(&produced, file.bundlePath());
+    for (produced, contract.fixed_artifact_files) |present, path| {
+        if (present) continue;
+        std.debug.print("{s} is neither installed nor generated\n", .{path});
+        return error.FixedFileNotProduced;
+    }
+}
+
+fn markProduced(produced: []bool, path: []const u8) !void {
+    for (contract.fixed_artifact_files, 0..) |candidate, index| {
+        if (!std.mem.eql(u8, candidate, path)) continue;
+        if (produced[index]) return error.FixedFileProducedTwice;
+        produced[index] = true;
+        return;
+    }
+    std.debug.print("{s} is not a fixed file of the manifest contract\n", .{path});
+    return error.FileOutsideContract;
 }

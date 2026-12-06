@@ -37,9 +37,7 @@
   "mcp.apply_configuration": {
     "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
   },
-  "mcp.describe": {
-    "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
-  },
+  "mcp.describe": "Runtime.describe_mcp",
   "mcp.refresh": {
     "deferred": "Python needs a ctypes connector that retains connections across callbacks, handles cancellation and streams tool results before it can publish or select an MCP catalog."
   },
@@ -943,11 +941,8 @@
   "session_control.reload_hooks": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
-  "session_control.set_run_policy": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
+  "session_control.set_run_policy": "Session.set_run_policy",
   "session_create_config_v1.persist_transcript": "Session.__init__.persist_transcript",
-  "session_create_config_v1.reserved1": "Session.__init__.persist_transcript",
   "session_create_config_v1.saved_session_id": "Session.__init__.saved_session_id",
   "skill.set_overrides": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
@@ -973,5 +968,58 @@
   "transcript.import_session": "Runtime.import_session",
   "transcript.list_sessions": "Runtime.list_sessions",
   "transcript.read_messages": "Runtime.read_messages",
-  "transcript.resolve_session_id": "Runtime.resolve_session_id"
+  "transcript.resolve_session_id": "Runtime.resolve_session_id",
+  "RUN_INPUT_CONTINUE_HISTORY": "Session.continue_history",
+  "jobs.list_tasks": "Session.list_tasks",
+  "jobs.stop_all": "Session.stop_background_work",
+  "mcp.connect_configured": "Runtime.connect_configured",
+  "request_bound_v1.max_input_tokens": "Session.run.request_gate",
+  "request_bound_v1.max_output_tokens": "Session.run.request_gate",
+  "request_bound_v1.reserved0": "Session.run.request_gate",
+  "request_bound_v1.struct_size": "Session.run.request_gate",
+  "run_constraints_v1.ctx": "Session.run.request_gate",
+  "run_constraints_v1.on_request": "Session.run.request_gate",
+  "run_constraints_v1.policy_json": "Session.run.constraints",
+  "run_constraints_v1.release": "Session.run.request_gate",
+  "run_constraints_v1.reserved": "Session.run.constraints",
+  "run_constraints_v1.reserved0": "Session.run.constraints",
+  "run_constraints_v1.retain": "Session.run.request_gate",
+  "run_constraints_v1.struct_size": "Session.run.constraints",
+  "session.run_input_constrained": "Session.run",
+  "session.run_input_constrained.arg2": "Session.run.run_id",
+  "session_callbacks_v1.flags": "Session.__init__.extended_events",
+  "session_callbacks_v1.on_pending_input": "Session.__init__.has_pending_input",
+  "session_control.append_input": "Session.append_input",
+  "session_control.export_state": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.initialize": "Session.__init__.initial_goal_json",
+  "session_control.poll_events": "Session.poll_events",
+  "session_control.rollback_for_retry": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.set_additional_directories": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.set_reasoning_effort": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.set_route": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_create_config_v1.new_session_id": "Session.__init__.new_session_id",
+  "session_create_config_v1.run_control_flags": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_initialize_config_v1.create_config": "Session.__init__.initial_goal_json",
+  "session_initialize_config_v1.initial_goal_json": "Session.__init__.initial_goal_json",
+  "session_initialize_config_v1.reserved0": "Session.__init__.initial_goal_json",
+  "session_initialize_config_v1.reserved1": "Session.__init__.initial_goal_json",
+  "session_initialize_config_v1.restore_config": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_initialize_config_v1.restore_transcript": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_initialize_config_v1.struct_size": "Session.__init__.initial_goal_json"
 }

@@ -8,6 +8,7 @@ export const DEFAULT_TOOLS: readonly ['Read', 'Glob', 'Grep'];
 
 /** One AgentCore observation event: a single key (the tag) and its payload. */
 export type AgentEvent = Record<string, unknown>;
+export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaType: string; data: string };
 
 export interface ToolContext {
   sessionId: string;
@@ -177,12 +178,17 @@ export interface SessionOptions {
   modelCapabilities?: readonly { model: string; imageInput?: boolean; maxInputTokens?: number; maxTokens?: number }[];
   durableBudget?: DurableBudget;
   runJournalMode?: 'ephemeral' | 'durable_workspace';
-  provider?: 'anthropic' | 'openai' | 'gemini';
+  provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
   /** Full endpoint; empty means the provider's official one. */
   baseUrl?: string;
   workspace?: string;
   workspaceHome?: string;
+  newSessionId?: string;
+  initialGoalJson?: string;
+  diagnosticEvents?: boolean;
+  extendedEvents?: boolean;
+  hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
   shell?: 'disabled' | 'sandboxed' | 'unrestricted';
@@ -195,7 +201,24 @@ export interface SessionOptions {
   uiTimeoutMs?: number;
 }
 
+export interface RunConstraints {
+  policy?: Record<string, unknown> | null;
+  journal?: boolean | null;
+  project_rules?: boolean | null;
+  progress_updates?: boolean | null;
+  allowed_tools?: string[] | null;
+}
+
+export interface RequestBound {
+  sessionId: string;
+  runId: number;
+  maxInputTokens: bigint;
+  maxOutputTokens: bigint;
+}
+
 export interface RunOptions {
+  constraints?: RunConstraints | null;
+  requestGate?: ((bound: RequestBound) => boolean) | null;
   runId?: number | bigint;
   timeContext?: 'system' | 'utc_offset' | 'off';
   utcOffsetMinutes?: number;
@@ -279,6 +302,14 @@ export class Session {
   updatePermissionRules(rules: Pick<SessionOptions, 'allow' | 'ask' | 'deny'>): void;
   compact(options?: { compactId?: number | bigint }): Promise<CompactResult>;
   abortCompact(): Promise<void>;
+  setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
+  listTasks(): Record<string, unknown>;
+  stopBackgroundWork(): void;
+  stopBackgroundWorkAsync(): Promise<void>;
+  closeAsync(): Promise<void>;
+  pollEvents(): void;
+  appendInput(input: string | ({ kind: 'text'; text: string } | { kind: 'image'; mediaType: string; data: string })[]): void;
+  continueHistory(options?: RunOptions): Promise<RunResult>;
   setModel(model: string): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */
@@ -443,6 +474,7 @@ export class Runtime {
   readMessages(request: { cwd: string; sessionId: string; offset?: number; limit?: number }): Promise<TranscriptPage>;
   importSession(request: { cwd: string; source: string; path: string }): Promise<SavedSession>;
   refreshMcp(): Promise<bigint>;
+  connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
   describeMcp(): Promise<McpCatalog>;
   constructor(options?: RuntimeOptions);
   readonly tools: string[];

@@ -585,11 +585,8 @@
   "session_control.reload_hooks": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
-  "session_control.set_run_policy": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
+  "session_control.set_run_policy": "Session.setRunPolicy",
   "session_create_config_v1.persist_transcript": "SessionOptions.persistTranscript",
-  "session_create_config_v1.reserved1": "SessionOptions.persistTranscript",
   "session_create_config_v1.saved_session_id": "SessionOptions.savedSessionId",
   "skill.set_overrides": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
@@ -615,5 +612,58 @@
   "transcript.import_session": "Runtime.importSession",
   "transcript.list_sessions": "Runtime.listSessions",
   "transcript.read_messages": "Runtime.readMessages",
-  "transcript.resolve_session_id": "Runtime.resolveSessionId"
+  "transcript.resolve_session_id": "Runtime.resolveSessionId",
+  "RUN_INPUT_CONTINUE_HISTORY": "Session.continueHistory",
+  "jobs.list_tasks": "Session.listTasks",
+  "jobs.stop_all": "Session.stopBackgroundWorkAsync",
+  "mcp.connect_configured": "Runtime.connectConfigured",
+  "request_bound_v1.max_input_tokens": "RunOptions.requestGate",
+  "request_bound_v1.max_output_tokens": "RunOptions.requestGate",
+  "request_bound_v1.reserved0": "RunOptions.requestGate",
+  "request_bound_v1.struct_size": "RunOptions.requestGate",
+  "run_constraints_v1.ctx": "RunOptions.requestGate",
+  "run_constraints_v1.on_request": "RunOptions.requestGate",
+  "run_constraints_v1.policy_json": "RunOptions.constraints",
+  "run_constraints_v1.release": "RunOptions.requestGate",
+  "run_constraints_v1.reserved": "RunOptions.constraints",
+  "run_constraints_v1.reserved0": "RunOptions.constraints",
+  "run_constraints_v1.retain": "RunOptions.requestGate",
+  "run_constraints_v1.struct_size": "RunOptions.constraints",
+  "session.run_input_constrained": "Session.run",
+  "session.run_input_constrained.arg2": "RunOptions.runId",
+  "session_callbacks_v1.flags": "SessionOptions.extendedEvents",
+  "session_callbacks_v1.on_pending_input": "SessionOptions.hasPendingInput",
+  "session_control.append_input": "Session.appendInput",
+  "session_control.export_state": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.initialize": "SessionOptions.initialGoalJson",
+  "session_control.poll_events": "Session.pollEvents",
+  "session_control.rollback_for_retry": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.set_additional_directories": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.set_reasoning_effort": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.set_route": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_create_config_v1.new_session_id": "SessionOptions.newSessionId",
+  "session_create_config_v1.run_control_flags": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_initialize_config_v1.create_config": "SessionOptions.initialGoalJson",
+  "session_initialize_config_v1.initial_goal_json": "SessionOptions.initialGoalJson",
+  "session_initialize_config_v1.reserved0": "SessionOptions.initialGoalJson",
+  "session_initialize_config_v1.reserved1": "SessionOptions.initialGoalJson",
+  "session_initialize_config_v1.restore_config": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_initialize_config_v1.restore_transcript": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_initialize_config_v1.struct_size": "SessionOptions.initialGoalJson"
 }
