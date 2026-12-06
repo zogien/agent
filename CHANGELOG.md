@@ -12,6 +12,46 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- Hosts can select Amazon Bedrock. Node and Python accept the `bedrock`
+  provider and read its key from `AWS_BEARER_TOKEN_BEDROCK`. OpenAI routes
+  can offer WebSearch through a Messages channel on the same origin.
+- Session run policy accepts `request_overrides`, including sampling, output
+  limits and response format. A route change can specify `auth_scheme` and
+  `dialect`. Metask login completion supports staged store, finish and rollback.
+- Hosts can choose a fresh session ID, initialize a session with a goal,
+  append idle input, continue history and poll events. The extended control
+  table can also export full state and roll history back before a retry.
+- A constrained run can limit tools and consult a host callback at the
+  provider request boundary. Background children retain the callback.
+  Node provides asynchronous stop and close for draining this work.
+- Configured MCP servers can be connected at runtime. Sessions can offer
+  `ListMcpResourcesTool` and `ReadMcpResourceTool` for selected servers.
+  Hosts can list model tasks and stop background work. Job descriptions
+  include the current tool and its input.
+- Node and Python expose the new session ID, initial goal, run policy,
+  constraints, event/input controls, configured MCP and task operations.
+  Full-state export, rollback for retry, initialization from restored state,
+  run-control flags, route, reasoning effort and additional-directory setters
+  remain available through the native ABI. Auth completion actions and the
+  native job descriptions also require a lower-level binding.
+
+### Migration
+
+This fork now uses the officially released AgentCore 0.20.0 layout
+(`agentcore-v0.20.0`, `fb63ed8e`), ABI revision 30. Compared with
+0.18.0-fork.2, the 64-bit session creation config grows from 64 to 80 bytes,
+MCP from 104 to 112 and Jobs from 40 to 56. Default discovery returns a
+72-byte Session table and a 144-byte Session Control table (previously 72
+and 104). Discovery with `METASK_AGENTCORE_ABI_V1_EXTENSIONS` returns 80
+and 168 bytes respectively.
+
+A macOS host compiled with the 0.18.0-fork.2 header obtained a non-null
+revision-30 root from both libraries. Its header compatibility check passed
+with the old library and rejected the new one. Rebuild native hosts with
+the matching header and deploy language bindings with the matching library.
+
 ## 0.18.0-fork.2 — 2026-12-05
 
 ### Added

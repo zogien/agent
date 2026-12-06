@@ -29,13 +29,13 @@ REVISION_30_NODE_DEFERRALS = {
         "provider": "add_custom describe list probe remove_custom set_default",
         "runtime": "lock_process_spawn unlock_process_spawn",
         "session": "request_background run_shell",
-        "session_control": "reload_hooks set_run_policy",
+        "session_control": "reload_hooks export_state rollback_for_retry set_route set_reasoning_effort set_additional_directories",
         "skill": "set_overrides",
         "team": "deliver_message read_inbox",
         "teamwork": "interview prepare snapshot start",
     }.items()
     for field in fields.split()
-}
+} | {"session_create_config_v1.run_control_flags"}
 
 
 def scalar_parameters(table, body, signatures, aggregates):
@@ -118,8 +118,10 @@ def typed_binding(root, language, tables, configs, inputs):
         missing.extend(f"{name}.{field}" for field in fields - declared)
         if name.endswith("_api_v1"):
             prefix = f"pub const {title[:-2]} = struct" if zig else f"impl {title[:-2]}"
-            access = r"self\.raw\.(\w+)\.\?" if zig else r"self\.table\(\)\.(\w+)"
+            access = r"return self\.raw\.(\w+)(?:\.\?)?;" if zig else r"self\.table\(\)\.(\w+)"
             exposed = set(re.findall(access, scoped(wrapper, prefix)))
+            if not zig:
+                exposed.update(re.findall(r"\(\*self\.raw\.as_ptr\(\)\)\.(\w+)", scoped(wrapper, prefix)))
             missing.extend(f"{title[:-2]}.{field}" for field in fields - exposed)
     constants = set(re.findall(r"pub const (?:METASK_AGENTCORE_)?([A-Z][A-Z0-9_]+):", raw))
     return missing + sorted(inputs - constants)

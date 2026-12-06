@@ -163,6 +163,7 @@ test {
     _ = @import("component/weak_model_test.zig");
     _ = @import("component/web_fetch_content_type_test.zig");
     _ = @import("component/web_fetch_encoding_test.zig");
+    _ = @import("component/ephemeral_query_test.zig");
     _ = @import("component/web_search_test.zig");
     _ = @import("component/wire_contract_test.zig");
     _ = @import("integration/agents_e2e_test.zig");
