@@ -406,9 +406,9 @@ test('state initialization preserves Goal usage and a rejected import leaves the
   const updated = events.filter((event) => event.goal_updated).at(-1).goal_updated;
   assert.equal(session.describe().session_id, goal.id);
   assert.equal(updated.id, goal.id);
-  assert.equal(updated.created_at_ms, 1);
-  assert.equal(updated.tokens_used, 10 + result.usage.input_tokens + result.usage.output_tokens - result.usage.cache_read_input_tokens);
-  assert.ok(updated.time_used_ms >= 42);
+  assert.equal(updated.created_at_ms, 1n);
+  assert.equal(updated.tokens_used, 10n + result.usage.input_tokens + result.usage.output_tokens - result.usage.cache_read_input_tokens);
+  assert.ok(updated.time_used_ms >= 42n);
   assert.equal(provider.requests.length, 1);
 });
 
@@ -1247,7 +1247,7 @@ test('idle inputs continue existing history without an extra user message', { sk
   const result = await session.continueHistory();
   assert.equal(result.text, 'answer');
   assert.equal(provider.requests.length, 1);
-  assert.equal(session.describe().conversation.message_count, 3);
+  assert.equal(session.describe().conversation.message_count, 3n);
   assert.equal(result.inputAccepted, 0);
   assert.equal(result.inputAdopted, 0);
   const message = JSON.stringify(provider.requests[0].messages);
