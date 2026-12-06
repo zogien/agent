@@ -40,7 +40,10 @@ must do about it under `### Migration`.
 ### Fixed
 
 - Completed Bash results decode Windows ANSI and OEM text and identify its
-  source code page. Fully inlined channels omit the recovery flag, and
+  source code page. When decoded output contains a C0 control character other
+  than tab, carriage return, or newline, previews, byte counts, SHA-256 digests,
+  and stored artifacts use the original bytes (#45).
+  Fully inlined channels omit the recovery flag, and
   ReadArtifact explains how to recognize a stored artifact when an ID is missing.
 
 ### Migration

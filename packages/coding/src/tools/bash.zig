@@ -255,6 +255,10 @@ const ChannelSource = union(enum) {
             .memory => |bytes| try decodeWindowsOutput(allocator, bytes) orelse return self,
             .file => |path| try decodeWindowsSpool(allocator, path) orelse return self,
         };
+        if (!isInlineUtf8(decoded.bytes)) {
+            allocator.free(decoded.bytes);
+            return self;
+        }
         return .{ .decoded = decoded };
     }
 
@@ -1237,6 +1241,55 @@ test "executeBody decodes Windows code pages for pipe and job output" {
     const tail = try std.json.parseFromSlice(std.json.Value, allocator, result, .{});
     defer tail.deinit();
     try std.testing.expectEqualStrings("北京", tail.value.object.get("data").?.string);
+}
+
+test "executeBody preserves Windows binary output that decodes in the system code page" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const signature = "\x89PNG\r\n\x1a\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "png.bin", .data = signature });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    var ctx = testCtx();
+    ctx.cwd_abs = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    shell_mod.test_bash_tool_override = .{ .kind = .cmd, .path = "cmd.exe" };
+    defer shell_mod.test_bash_tool_override = null;
+    defer test_code_pages = null;
+    for ([_]CodePages{ .{ .ansi = 936, .oem = 936 }, .{ .ansi = 1252, .oem = 850 } }) |pages| {
+        test_code_pages = pages;
+        for ([_][]const u8{ "", ctx.cwd_abs }) |artifact_root| {
+            ctx.artifact_root = artifact_root;
+            var body = try executeBody(&ctx, "{\"command\":\"type png.bin\"}");
+            defer body.deinit(allocator);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.@"inline".bytes, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            try std.testing.expectEqualStrings("iVBORw0KGgo=", obj.get("stdout").?.string);
+            try std.testing.expectEqualStrings("base64", obj.get("stdout_encoding").?.string);
+            try std.testing.expectEqual(8, obj.get("stdout_captured_bytes").?.integer);
+            try std.testing.expectEqualStrings(&sha256Hex(signature), obj.get("stdout_sha256").?.string);
+            try std.testing.expect(obj.get("stdout_source_encoding") == null);
+            try std.testing.expect(!obj.get("stdout_truncated").?.bool);
+        }
+    }
+
+    const payload = signature ++ "x" ** 8192;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "png.bin", .data = payload });
+    test_code_pages = .{ .ansi = 936, .oem = 936 };
+    ctx.artifact_root = ctx.cwd_abs;
+    var spilled = try executeBody(&ctx, "{\"command\":\"type png.bin\"}");
+    defer spilled.deinit(allocator);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, spilled.@"inline".bytes, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("stdout_truncated").?.bool);
+    try std.testing.expectEqualStrings(&sha256Hex(payload), obj.get("stdout_sha256").?.string);
+    var handles = spilled.takeSealedHandles();
+    try testPublishAttachments(&handles);
+    var chunk = try artifact.readChunk(allocator, ctx.artifact_root, obj.get("stdout_artifact_id").?.string, 0, payload.len);
+    defer chunk.deinit();
+    try std.testing.expectEqualSlices(u8, payload, chunk.bytes);
 }
 
 test "BashTool missing command" {
