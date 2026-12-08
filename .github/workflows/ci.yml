@@ -34,7 +34,7 @@ jobs:
             target: x86_64-macos
           - runner: windows-latest
             target: x86_64-windows-msvc
-          - runner: windows-11-arm
+          - runner: windows-latest
             target: aarch64-windows-msvc
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -44,13 +44,15 @@ jobs:
       - name: Build SDK archive
         run: zig build archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
       - run: npm ci --prefix sdk/node --ignore-scripts
-      - name: Build and test the native Node binding
+      - name: Build the native Node binding
+        run: node sdk/node/scripts/build.js --target ${{ matrix.target }} --artifact zig-out/node-addons
+      - name: Test the native Node binding
+        if: matrix.target != 'aarch64-windows-msvc'
         env:
           METACODES_NODE_SDK_REQUIRE_LIB: '1'
-        run: |
-          node sdk/node/scripts/build.js --target ${{ matrix.target }} --artifact zig-out/node-addons
-          node --test sdk/node/test/metacodes.test.js
+        run: node --test sdk/node/test/metacodes.test.js
       - name: Test the Python SDK with the built library
+        if: matrix.target != 'aarch64-windows-msvc'
         shell: python
         env:
           METACODES_PY_SDK_REQUIRE_LIB: '1'
@@ -67,3 +69,33 @@ jobs:
           library = manifest_path.parent / manifest["shared_library"]["path"]
           os.environ["METACODES_AGENTCORE_LIB"] = str(library.resolve(strict=True))
           subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "sdk/python/tests"], check=True)
+      - name: Build the Windows ARM64 test harness
+        if: matrix.target == 'aarch64-windows-msvc'
+        run: zig build test:harness -Dtarget=aarch64-windows-msvc -Doptimize=ReleaseSafe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.target == 'aarch64-windows-msvc'
+        with:
+          name: windows-arm64-bindings
+          path: |
+            sdk/node/prebuilds/win32-arm64/*.node
+            sdk/node/prebuilds/win32-arm64/*.dll
+            sdk/node/prebuilds/win32-arm64/*.exe
+            zig-out/bin/mock_mcp_server.exe
+          if-no-files-found: error
+
+  windows-arm64-tests:
+    needs: sdk
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-arm64-bindings
+      - run: node --test sdk/node/test/metacodes.test.js
+        env:
+          METACODES_NODE_SDK_REQUIRE_LIB: '1'
+      - run: python -m unittest discover -s sdk/python/tests
+        env:
+          METACODES_PY_SDK_REQUIRE_LIB: '1'
+          METACODES_AGENTCORE_LIB: ${{ github.workspace }}/sdk/node/prebuilds/win32-arm64/metask_agentcore.dll
+          PYTHONPATH: sdk/python/src
