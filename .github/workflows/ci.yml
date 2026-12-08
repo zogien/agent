@@ -38,14 +38,28 @@ jobs:
             target: aarch64-windows-msvc
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-tags: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.16.0
+      - name: Tag the runner checkout for release packaging
+        shell: bash
+        run: git tag "fork/v$(node -p "require('./sdk/node/package.json').version")"
       - name: Build SDK archive
         run: zig build archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
       - run: npm ci --prefix sdk/node --ignore-scripts
       - name: Build the native Node binding
-        run: node sdk/node/scripts/build.js --target ${{ matrix.target }} --artifact zig-out/node-addons
+        run: node sdk/node/scripts/build.js --target ${{ matrix.target }} --release --artifact zig-out/node-addons
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-inputs-${{ matrix.target }}
+          path: |
+            zig-out/agentcore-archives/
+            zig-out/node-addons/
+          if-no-files-found: error
+          retention-days: 1
       - name: Test the native Node binding
         if: matrix.target != 'aarch64-windows-msvc'
         env:
@@ -89,13 +103,38 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        id: bindings
         with:
           name: windows-arm64-bindings
       - run: node --test sdk/node/test/metacodes.test.js
         env:
           METACODES_NODE_SDK_REQUIRE_LIB: '1'
-      - run: python -m unittest discover -s sdk/python/tests
+      - run: python -X faulthandler -m unittest discover -s sdk/python/tests
+        if: ${{ !cancelled() && steps.bindings.outcome == 'success' }}
         env:
           METACODES_PY_SDK_REQUIRE_LIB: '1'
           METACODES_AGENTCORE_LIB: ${{ github.workspace }}/sdk/node/prebuilds/win32-arm64/metask_agentcore.dll
           PYTHONPATH: sdk/python/src
+
+  pack-npm:
+    name: Pack and verify seven npm packages
+    needs: sdk
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pack-inputs-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/inputs
+      - name: Pack and install-check npm packages
+        run: |
+          version=$(node -p "require('./sdk/node/package.json').version")
+          node scripts/npm/pack-release.mjs "$RUNNER_TEMP/inputs/agentcore-archives" "fork/v$version" "$GITHUB_SHA" "$RUNNER_TEMP/packages" "$RUNNER_TEMP/inputs/node-addons"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-package-integrities
+          path: ${{ runner.temp }}/packages/release.json
+          if-no-files-found: error
