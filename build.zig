@@ -1002,6 +1002,10 @@ fn addCoreSuiteRun(
     return &run_reporter.step;
 }
 
+pub fn needsCoffTlsDataSections(target: std.Target) bool {
+    return target.os.tag == .windows and target.cpu.arch == .aarch64 and target.abi == .msvc;
+}
+
 pub fn build(b: *std.Build) void {
     validateAggregateTestInventory(b);
     // The System-One advisor is on only where a service is named (#474: the CLI
@@ -1059,6 +1063,7 @@ pub fn build(b: *std.Build) void {
         .name = "metacodes-fs-helper",
         .root_module = sandbox_helper_mod,
     });
+    sandbox_helper_exe.link_data_sections = needsCoffTlsDataSections(target.result);
     const install_sandbox_helper = b.addInstallArtifact(sandbox_helper_exe, .{ .pdb_dir = .disabled });
     g_sandbox_helper_install = &install_sandbox_helper.step;
     g_sandbox_helper_path = b.getInstallPath(.bin, sandbox_helper_exe.out_filename);
@@ -1242,6 +1247,7 @@ pub fn build(b: *std.Build) void {
         .name = "mock_mcp_server",
         .root_module = mock_mcp_mod,
     });
+    mock_mcp_exe.link_data_sections = needsCoffTlsDataSections(target.result);
     const install_mock_mcp = b.addInstallArtifact(mock_mcp_exe, .{});
 
     // selfexe_probe 二进制:相邻产物解析的进程级探针(adjacent_symlink_test 把它复制成

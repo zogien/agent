@@ -75,11 +75,14 @@ if (!fs.existsSync(path.join(nodeInclude, 'node_api.h'))) {
 fs.mkdirSync(out, { recursive: true });
 const codec = path.join(out, 'protocol.o');
 const target = manifest?.target.zig_target || platform.target;
+const dataSections = platform.target === 'aarch64-windows-msvc' ? ['-fdata-sections'] : [];
 execFileSync(zig, ['build-obj', '-O', 'ReleaseSafe', '-target', target, '-fPIC', '-lc',
+  ...dataSections,
   '--dep', 'protocol', '-Mroot=' + path.join(here, 'src/protocol.zig'),
   '-Mprotocol=' + path.join(repo, 'sdk/zig/protocol.zig'), '-femit-bin=' + codec], { stdio: 'inherit' });
 const args = [
   'cc', '-shared', '-target', target, '-O2', '-std=c11',
+  ...dataSections,
   '-Wall', '-Wextra', '-Wno-unused-parameter',
   '-I', nodeInclude,
   '-I', path.join(repo, 'sdk'),

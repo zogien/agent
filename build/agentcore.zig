@@ -262,6 +262,10 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .use_llvm = true,
         .use_lld = target.result.ofmt != .macho,
     });
+    if (root.needsCoffTlsDataSections(target.result)) {
+        agentcore_lib.link_data_sections = true;
+        agentcore_shared_lib.link_data_sections = true;
+    }
     if (target.result.ofmt == .elf)
         agentcore_shared_lib.setVersionScript(b.path("packages/agentcore/shared_exports.map"));
     const agentcore_shared_gate_cmd = b.addRunArtifact(agentcore_symbol_gate_tool);
