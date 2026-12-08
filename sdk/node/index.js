@@ -66,6 +66,7 @@ const HOST_REJECTED = 2;
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
 const UI_CANCELLED = 3;
+const UI_UNRENDERABLE = 4;
 const CHECKPOINT_OUTCOMES = ['none', 'budget_required', 'budget_exhausted', 'resource_limit'];
 
 let native = null;
@@ -865,7 +866,7 @@ class Session {
     try {
       const answer = await this._onUiRequest(request);
       if (signal.aborted) return;
-      if (answer === UI_CANCELLED) return finish(UI_CANCELLED, '');
+      if (answer === UI_CANCELLED || answer === UI_UNRENDERABLE) return finish(answer, '');
       if (answer == null) return finish(UI_UNAVAILABLE, '');
       finish(UI_ANSWERED, encodeAnswer(answer));
     } catch (error) {
@@ -1235,6 +1236,7 @@ module.exports = {
   HOST_FAILED,
   HOST_REJECTED,
   UI_CANCELLED,
+  UI_UNRENDERABLE,
   Runtime,
   Session,
   ToolError,

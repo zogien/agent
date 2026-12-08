@@ -168,7 +168,8 @@ to AgentCore, which reports code `other` to the model. Ordinary errors retain
 their name prefix. Return `UI_CANCELLED` from `onUiRequest` when the user
 closes the prompt.
 A question ends with `InputAborted`. A permission prompt denies that call
-with a recoverable explanation, and the Run continues.
+with a recoverable explanation, and the Run continues. Return `UI_UNRENDERABLE`
+when the connected frontend cannot display the request.
 
 Both `tool` and `streamTool` accept an optional positive integer `timeoutMs`.
 Time starts at native dispatch and includes time waiting for JavaScript.

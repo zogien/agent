@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import re
@@ -443,6 +444,60 @@ class LockedBundleTest(unittest.TestCase):
              "--pattern", archive.name, "--dir", str(self.tmp), "--clobber"],
             check=True,
         )
+
+    def waiting(self, *answers):
+        """Candidates that answer in turn (archives, or an error to raise), and a fake clock."""
+        calls, naps, now = [], [], [0.0]
+
+        def found(pin, work):
+            answer = answers[min(len(calls), len(answers) - 1)]
+            calls.append(answer)
+            if isinstance(answer, Exception):
+                raise answer
+            yield from self.candidates(*answer)(pin, work)
+
+        def sleep(seconds):
+            naps.append(seconds)
+            now[0] += seconds
+        return found, calls, naps, dict(sleep=sleep, clock=lambda: now[0])
+
+    def test_the_uploading_job_waits_for_its_bundle_to_be_listed(self) -> None:
+        refused = release.DownloadRefused("listed but could not be downloaded")
+        found, calls, naps, timing = self.waiting((), refused, (self.archive,))
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            bundle = release.fetch_bundle(self.lock(), self.tmp / "out", found, wait=60, **timing)
+        release_archive.load_bundle(bundle)
+        self.assertEqual((len(calls), naps), (3, [2.0, 4.0]))
+        self.assertIn("nothing was published; asking again in 2s", err.getvalue())
+        self.assertIn("could not be downloaded; asking again in 4s", err.getvalue())
+
+    def test_waiting_is_bounded_and_ends_with_the_original_refusal(self) -> None:
+        found, calls, naps, timing = self.waiting(())
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaisesRegex(common.CutError, "nothing was published"):
+                release.fetch_bundle(self.lock(), self.tmp / "out", found, wait=60, **timing)
+        self.assertEqual((len(calls), naps), (6, [2.0, 4.0, 8.0, 16.0, 30.0]))
+        found, calls, naps, timing = self.waiting(())
+        with self.assertRaisesRegex(common.CutError, "nothing was published"):
+            release.fetch_bundle(self.lock(), self.tmp / "out", found, **timing)
+        self.assertEqual((len(calls), naps), (1, []))
+
+    def test_waiting_never_accepts_other_bytes(self) -> None:
+        rebuilt = self.make_archive(overrides={"lib/libmetask_agentcore.a": "rebuilt\n"})
+        found, calls, naps, timing = self.waiting((rebuilt,), (self.archive,))
+        with self.assertRaisesRegex(common.CutError, f"{re.escape(rebuilt.name)} has "):
+            release.fetch_bundle(self.lock(), self.tmp / "out", found, wait=60, **timing)
+        self.assertEqual((len(calls), naps), (1, []))
+
+        def other_bytes_then_refused(pin, work):
+            calls.append(None)
+            yield from self.candidates(rebuilt)(pin, work)
+            raise release.DownloadRefused("another run could not be downloaded")
+        calls.clear()
+        with self.assertRaisesRegex(common.CutError, f"{re.escape(rebuilt.name)} has .*could not be downloaded") as raised:
+            release.fetch_bundle(self.lock(), self.tmp / "out", other_bytes_then_refused, wait=60, **timing)
+        self.assertNotIsInstance(raised.exception, release.DownloadRefused)
+        self.assertEqual((len(calls), naps), (1, []))
 
     def test_only_the_locked_bytes_are_accepted(self) -> None:
         rebuilt = self.make_archive(overrides={"lib/libmetask_agentcore.a": "rebuilt\n"})

@@ -12,6 +12,21 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- Node and Python UI callbacks can return `UI_UNRENDERABLE` (4) when the
+  connected frontend cannot display a question or permission prompt. The model
+  learns that the user never saw it. Permission provenance records
+  `unavailable`, and the session can continue.
+
+### Fixed
+
+- Sessions using the stored Metask sign-in token on its gateway renew it
+  within two minutes of expiry before model requests, including requests from
+  subagents and tools. A pre-stream 401 reporting an expired or invalid token
+  triggers one refresh and retry. Both initial and updated routes use the
+  renewed credentials and save them to the sign-in store.
+
 ## 0.20.0-fork.1 — 2026-12-06
 
 ### Added

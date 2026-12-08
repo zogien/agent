@@ -51,13 +51,14 @@ export const ABORT_USER_REQUEST: 1;
 export const ABORT_TIMEOUT: 2;
 export const HOST_REJECTED: 2;
 export const UI_CANCELLED: 3;
+export const UI_UNRENDERABLE: 4;
 
 export class ToolError extends Error {
   constructor(text: string, status?: typeof HOST_FAILED | typeof HOST_REJECTED);
   readonly status: typeof HOST_FAILED | typeof HOST_REJECTED;
 }
 
-type UiAnswer = object | typeof UI_CANCELLED | null | undefined;
+type UiAnswer = object | typeof UI_CANCELLED | typeof UI_UNRENDERABLE | null | undefined;
 
 export class UiRequest {
   readonly signal: AbortSignal;

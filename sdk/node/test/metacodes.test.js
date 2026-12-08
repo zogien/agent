@@ -1837,7 +1837,7 @@ test('allowSession is asked once per target', { skip, timeout: TIMEOUT }, async 
     onUiRequest: (request) => { asked.push(request.data.candidate.target); return request.allowSession(); },
   });
   await session.run('write three times');
-  assert.deepEqual(asked.map(value => path.normalize(value)), [path.join(root, 'a.txt'), path.join(root, 'b.txt')]);
+  assert.deepEqual(asked.map((target) => path.resolve(target)), [path.join(root, 'a.txt'), path.join(root, 'b.txt')]);
 });
 
 test('an ask_question answer reaches the model', { skip, timeout: TIMEOUT }, async (t) => {
@@ -1947,6 +1947,19 @@ test('UI cancellation sends a recoverable permission denial or an aborted questi
     } else assert.match(result.text, /InputAborted/);
     assert.equal((await session.run('continue')).text, 'next');
   }
+});
+
+test('an unrenderable permission request reaches the model and leaves the session usable', { skip }, async t => {
+  const root = workspace(t);
+  const provider = await withProvider(t, [
+    ['tool', 'Write', { file_path: 'unshown.txt', content: 'x' }], ['echo'], ['text', 'next'],
+  ]);
+  const { session } = open(t, { tools: ['Write'] }, provider, root, {
+    onUiRequest: () => metacodes.UI_UNRENDERABLE,
+  });
+  assert.match((await session.run('try')).text, /cannot render permission prompts/);
+  assert.equal(fs.existsSync(path.join(root, 'unshown.txt')), false);
+  assert.equal((await session.run('continue')).text, 'next');
 });
 
 // -- providers -----------------------------------------------------------

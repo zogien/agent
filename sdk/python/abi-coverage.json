@@ -216,6 +216,7 @@
   "RUN_RESULT_COMPACTION_RECOMMENDED": "RunResult.compaction_recommended",
   "UI_ANSWERED": "Session.__init__.on_ui_request",
   "UI_CANCELLED": "UI_CANCELLED",
+  "UI_UNRENDERABLE": "UI_UNRENDERABLE",
   "UI_FATAL": {
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
   },

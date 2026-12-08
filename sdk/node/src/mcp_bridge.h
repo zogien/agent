@@ -51,7 +51,7 @@ static void finish_mcp_call(mcp_call_t *call, uint32_t status, uint32_t http_sta
         call->body = body;
         call->end = end;
         call->answered = true;
-        cond_wake(&call->wake);
+        cond_signal(&call->wake);
     } else {
         free(body.ptr);
     }

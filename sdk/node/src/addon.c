@@ -755,7 +755,7 @@ static THREAD_RESULT execute_runtime_job(void *data) {
         napi_status sent = napi_call_threadsafe_function(job->completion, NULL, napi_tsfn_nonblocking);
         if (sent != napi_closing) napi_release_threadsafe_function(job->completion, napi_tsfn_release);
     }
-    cond_wake(&job->wake);
+    cond_signal(&job->wake);
     mutex_unlock(&job->lock);
     return THREAD_DONE;
 }
@@ -865,7 +865,7 @@ static napi_value queue_runtime_job(napi_env env, napi_callback_info info, enum 
         napi_create_promise(env, &job->promise, &promise) == napi_ok &&
         napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, job, finalize_runtime_job,
                                        job, complete_runtime_job, &job->completion) == napi_ok) {
-        if (spawn_thread(execute_runtime_job, job) == 0) {
+        if (spawn_detached_thread(execute_runtime_job, job, 8 * 1024 * 1024) == 0) {
             job->started = true;
             runtime->runtime_jobs++;
             return promise;
@@ -1046,7 +1046,7 @@ static void wake_pending(session_t *session) {
     for (pending_t *p = session->pending; p; p = p->next) {
         if (!p->done) {
             p->done = 1;
-            cond_wake(&p->cond);
+            cond_signal(&p->cond);
         }
     }
 }
@@ -1255,7 +1255,7 @@ static bool answer(session_t *session, uint64_t id, uint32_t status, owned_t tex
             text.ptr = NULL;
             p->status = status;
             p->done = 1;
-            cond_wake(&p->cond);
+            cond_signal(&p->cond);
             break;
         }
     }
@@ -2070,7 +2070,7 @@ static napi_value start_thread(napi_env env, session_t *session, enum message_ki
     session->native_running = 1;
     session->running = 1;
     napi_ref_threadsafe_function(env, session->tsfn);
-    int failed = spawn_thread(session_thread, session);
+    int failed = spawn_detached_thread(session_thread, session, 8 * 1024 * 1024);
     if (failed) {
         free(session->completion);
         session->native_running = 0;
@@ -2794,7 +2794,7 @@ static napi_value write_chunk(napi_env env, napi_callback_info info) {
             if (p->last_write) p->last_write->next_write = write;
             else p->first_write = write;
             p->last_write = write;
-            cond_wake(&p->cond);
+            cond_signal(&p->cond);
             mutex_unlock(&gate);
             return promise;
         }
@@ -2890,10 +2890,11 @@ static napi_value load_locked(napi_env env, napi_callback_info info) {
         napi_throw_type_error(env, NULL, "library path required");
         return NULL;
     }
-    void *library = open_library((const char *)path.ptr);
+    char error[512];
+    library_t library = open_library((const char *)path.ptr, error, sizeof error);
     free(path.ptr);
     if (library == NULL) {
-        napi_throw_error(env, "LOAD_FAILED", library_error());
+        napi_throw_error(env, "LOAD_FAILED", error);
         return NULL;
     }
     const void *(*get_api)(uint32_t) = (const void *(*)(uint32_t))library_symbol(library, "metask_agentcore_get_api");

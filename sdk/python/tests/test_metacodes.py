@@ -406,6 +406,16 @@ class PythonSdkTest(unittest.TestCase):
                 self.assertGreaterEqual(result.durable_usage_bytes, 256)
                 self.assertTrue(result.compaction_recommended)
 
+    def test_unrenderable_permission_reaches_the_model(self):
+        args = {"file_path": "unshown.txt", "content": "x"}
+        with MockProvider([("tool", "Write", args), ("echo",), ("text", "next")]) as provider:
+            with metacodes.Runtime(tools=["Write"]) as runtime:
+                session = self.session(runtime, provider, on_ui_request=lambda _: metacodes.UI_UNRENDERABLE)
+                self.assertEqual(session.run("try").stop_reason, "end_turn")
+                self.assertIn("cannot render permission prompts", last_tool_result(provider.requests[-1]))
+                self.assertFalse((self.root / "unshown.txt").exists())
+                self.assertEqual(session.run("continue").text, "next")
+
     def test_ui_cancel_reaches_the_model(self):
         question = {"question": "Which?", "header": "Colour", "multiSelect": False,
                     "options": [{"label": "Red", "description": "warm"}, {"label": "Blue", "description": "cool"}]}
