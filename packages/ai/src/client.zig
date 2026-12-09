@@ -1065,7 +1065,11 @@ pub const Client = struct {
     }
 
     pub fn resolveMaxInputTokensFor(client: *const Client, model: []const u8) u32 {
-        // precedence:~/.metacode/models.toml 命中 > catalog(/v1/models probe)> 200K 默认。
+        // Precedence: a Host declaration, then models.toml, then the rest of the
+        // catalog and the 200K default.
+        if (client.catalog.entryFor(model)) |entry| {
+            if (entry.max_input_tokens) |limit| return limit;
+        }
         if (client.model_context) |mc| {
             if (mc.windowFor(model)) |w| return w;
         }

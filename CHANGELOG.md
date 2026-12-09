@@ -21,6 +21,13 @@ must do about it under `### Migration`.
 
 ### Fixed
 
+- A Host model profile's `max_input_tokens` again takes precedence over
+  `<state root>/models.toml`. A Runtime writes that file from a bundled
+  window table when it is missing, and the table matches model names by
+  substring. Since 0.20.0-fork.1, a model whose name contained one of its
+  keys, such as `qwen`, `deepseek`, `gpt-5` or `sonnet`, got the table's
+  window instead of the declared one, in `describe`, the compaction
+  thresholds and the inline tool budget.
 - Sessions using the stored Metask sign-in token on its gateway renew it
   within two minutes of expiry before model requests, including requests from
   subagents and tools. A pre-stream 401 reporting an expired or invalid token

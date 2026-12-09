@@ -395,6 +395,23 @@ test "makeProvider:三 kind 各造对应 client + provider() 出中立 vtable" {
     }
 }
 
+test "provider factory: a Host model declaration outranks models.toml for every provider" {
+    const a = std.testing.allocator;
+    var catalog = try @import("catalog.zig").Catalog.fromHost(a, &.{.{ .model = "qwen3-coder-plus", .max_input_tokens = 900_000, .max_tokens = 32_000 }});
+    defer catalog.deinit();
+    var context = @import("model_context.zig").ModelContext.init(a);
+    defer context.deinit();
+    // The bundled table matches by substring, so "qwen" covers both names.
+    context.parse("[models]\n\"qwen\" = 128000\n");
+    const limits = limits_mod.ModelLimitsSource{ .catalog = &catalog, .model_context = &context };
+    for ([_]types.ProviderKind{ .anthropic, .openai, .gemini, .bedrock }) |kind| {
+        var owned = try makeProviderWithOptions(a, kind, .{ .fixed = "test-key" }, "qwen3-coder-plus", null, .chat_completions, .builtin(), .{ .limits = limits });
+        defer owned.deinit();
+        try std.testing.expectEqual(@as(u32, 900_000), owned.provider().maxInputTokensFor("QWEN3-coder-plus"));
+        try std.testing.expectEqual(@as(u32, 128_000), owned.provider().maxInputTokensFor("qwen-max-undeclared"));
+    }
+}
+
 test "provider factory limits inherit and defaults remain provider specific" {
     const a = std.testing.allocator;
     var catalog = @import("catalog.zig").Catalog.init(a);
