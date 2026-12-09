@@ -19,6 +19,15 @@ must do about it under `### Migration`.
   learns that the user never saw it. Permission provenance records
   `unavailable`, and the session can continue.
 
+### Changed
+
+- AgentCore now carries upstream AgentCore 0.21.0 (`68fb9985`). ABI revision
+  31 is unchanged; the header adds only `METASK_AGENTCORE_UI_UNRENDERABLE`.
+- `transcript->delete_session` takes the saved session's Run lease and refuses
+  with `LOGICAL_SESSION_CONFLICT` (`session_open`) while another Runtime or
+  process is running it, removing nothing. It moves the session directory
+  aside before removing it (upstream #1232).
+
 ### Fixed
 
 - A Host model profile's `max_input_tokens` again takes precedence over
@@ -33,6 +42,25 @@ must do about it under `### Migration`.
   subagents and tools. A pre-stream 401 reporting an expired or invalid token
   triggers one refresh and retry. Both initial and updated routes use the
   renewed credentials and save them to the sign-in store.
+- Anthropic streams whose `data:` lines have no space after the colon are
+  read instead of ending the Run as `StreamIncomplete` (upstream #1218).
+- `teamwork_session.prepare` keeps its own copy of the request text, so a Host
+  may release its input buffer when `prepare` returns (upstream #1228).
+- After `set_model` or `set_route` moves to a smaller window, the pending
+  compaction with the previous model survives a Run whose compaction was
+  aborted, refused or failed (upstream #1234).
+- A configured MCP server that announces new tools and never lists them no
+  longer blocks every Run, and a server that changes its tools at every Run no
+  longer keeps old connections alive (upstream #1233, #1236).
+- On Windows, a linked worktree binds the main checkout's Skill catalog
+  whatever the spelling of the drive letter or path (upstream #1235).
+- A child process stopped with TERM gets its whole grace period before KILL
+  (upstream #1029).
+- Windows ARM64 SDK libraries, helpers and the Node addon are linked with
+  per-variable data sections. Zig 0.16's COFF linker otherwise resolves some
+  thread-local references 32 KiB past thread-local storage, and the
+  saved-session tests crashed with an access violation on a Windows ARM64
+  machine.
 
 ## 0.20.0-fork.1 — 2026-12-06
 
