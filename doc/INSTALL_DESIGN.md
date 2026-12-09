@@ -112,7 +112,9 @@ run from an extracted release unit or one staged from source (`release:verify`):
    retried without `--force`. A reinstall or upgrade keeps the existing root
    by default. The same holds for the update source: `--release-base` (a releases mirror) or
    `--checkout` (the checkout that built a development unit) records one, and
-   without either the record keeps what it had;
+   without either the record keeps what it had, except that a stable unit
+   over a checkout source updates from the default release base
+   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
    destination (a damaged unit fails on the first mismatch); when it replaces
    another version, removes the files the old manifest listed and the new one
@@ -134,6 +136,28 @@ run from an extracted release unit or one staged from source (`release:verify`):
 6. runs the installed `bin/metacodes doctor --strict` in an empty environment
    (POSIX) and requires every runtime asset adjacent and the state root to come
    from the install record.
+
+Before it writes anything the installer stops this install's TinyKG service
+(`update.stopServices`, as `metacodes update` does): on Windows `tinykgd.exe`
+keeps running after the last window closes (#1241) and would hold its file.
+A file the installer still cannot replace ends the install with
+`ReplaceRefused` and a plain hint instead of a bare `AccessDenied`: on
+Windows that is a metacodes session still running from the install, or a
+service that would not stop, and the hint asks to close every metacodes
+window and run the installer again.
+
+What it prints depends on who installs. A release install (no `--checkout`
+in its record) is for everyday users: it prints `metacodes <version> is
+installed.` and `run: <command>`, and nothing else on success; a failed
+self-check writes the doctor's report to `metacodes-install-<pid>.log` in the
+temporary directory and names that file. An install from a checkout is for
+developers and keeps every detail: files verified, state root, `.env`
+template, update source, launcher, SDK and `doctor: ok`, and a failing
+doctor's whole report in the terminal. `--verbose` prints the details for a
+release install too, and the doctor's whole report either way. The line that
+says whether an upgrade moved the earlier settings, sign-in and sessions into
+the shared state root, or kept them where they were (below), is printed in
+every mode, and only when there was something to move.
 
 `scripts/install.sh` (macOS/Linux; default prefix `~/.local/opt/metacodes`,
 launcher in `~/.local/bin`) and `scripts/install.ps1` (Windows; default prefix
@@ -168,7 +192,18 @@ existing authenticated home state directory.
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
   `kernel_pins.py`, `release:verify` and `agentcore:archive`, ReleaseSafe as
-  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The install is
+  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The build
+  prints one line a step and writes its output to
+  `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
+  of that log and its path, and `install.sh` exits with the step's exit code.
+  `--verbose` sends the whole build output to the terminal instead, and
+  passes `--verbose` on to a unit whose `install --help` names it
+  (`install.ps1 -Verbose` does the same on Windows). For a published
+  release, `install.sh` prints only `downloading metacodes <version>...`;
+  the target and release base, a missing SDK, the note about a separate
+  state root and other launchers on PATH need `--verbose`. `install.ps1`
+  prints only that a new terminal is needed when it added the install to the
+  user PATH. The install is
   named after the checkout: the main checkout is `metacodes-dev`, a linked
   git worktree `metacodes-dev-<worktree directory>`, so testing a worktree
   never replaces the main checkout's install. Its default prefix follows the
