@@ -247,10 +247,11 @@ pub const OpenAIClient = struct {
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
-        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return w;
+        // A Host declaration outranks models.toml and the bundled window table.
         if (self.catalog) |*catalog| if (catalog.entryFor(model)) |entry| {
             if (entry.max_input_tokens) |limit| return limit;
         };
+        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return w;
         return self.context_window;
     }
     fn pReasoningEffort(ctx: *anyopaque) ?types.ReasoningEffort {
