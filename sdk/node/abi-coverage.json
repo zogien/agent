@@ -634,6 +634,15 @@
   "session_callbacks_v1.flags": "SessionOptions.extendedEvents",
   "session_callbacks_v1.on_pending_input": "SessionOptions.hasPendingInput",
   "session_control.append_input": "Session.appendInput",
+  "session_control.export_increment": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.export_increment.arg4": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
+  "session_control.export_increment.arg5": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
   "session_control.export_state": {
     "deferred": "The SDK exposes no host option for this ABI member."
   },

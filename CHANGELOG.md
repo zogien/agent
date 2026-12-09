@@ -12,6 +12,37 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- The negotiated Session Control table (`METASK_AGENTCORE_ABI_V1_EXTENSIONS`)
+  appends `export_increment` at offset 168. After a first full export it
+  writes only the messages added since the previous save and returns the
+  digest to pass next time; restore streams the result through the existing
+  restore API (upstream #1324). Node and Python do not bind it yet.
+
+### Changed
+
+- AgentCore now carries upstream main `3aeb75e0`, after AgentCore 0.21.1.
+
+### Fixed
+
+- When the images in a request exceed its image budget, delivered images in
+  user messages are cleared oldest first like delivered tool-result images,
+  replaced with a placeholder, and no longer count toward durable usage
+  (upstream #1336).
+- A Host path in the Windows verbatim form (`\\?\C:\work`,
+  `\\?\UNC\srv\share\work`) is used and reported under its plain spelling. A
+  verbatim path with no plain spelling is refused with `INVALID_ARGUMENT`
+  naming the field (upstream #1273).
+
+### Migration
+
+- The negotiated Session Control table grows from 168 to 176 bytes at the
+  same ABI revision 31. A native host built with the 0.21.0-fork.1 header
+  that requests `METASK_AGENTCORE_ABI_V1_EXTENSIONS` rejects the new library
+  at discovery; rebuild it against the new header. The 144-byte default table
+  is unchanged.
+
 ## 0.21.0-fork.1 — 2026-12-09
 
 ### Added

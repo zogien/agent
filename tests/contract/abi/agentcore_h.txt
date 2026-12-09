@@ -1,4 +1,4 @@
-agentcore.h sha256 d2095af695067dd0b87e2af31bcfe0702e648af29373fac65c496ec8a6bcf9a8
+agentcore.h sha256 83d625c22297c7038deef57bb6fc066a914e8faad2eb065c08550cc7c8e7246a
 
 opaque metask_agentcore_runtime
 
@@ -587,6 +587,8 @@ typedef metask_agentcore_session_compact_fn_v1 = ?*const fn (?*metask_agentcore_
 
 typedef metask_agentcore_session_abort_compact_fn_v1 = ?*const fn (?*metask_agentcore_session, u64, [*c]metask_agentcore_owned_bytes_v1) u32
 
+typedef metask_agentcore_session_export_increment_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]const metask_agentcore_checkpoint_export_config_v1, [*c]const metask_agentcore_checkpoint_sink_v1, [*c][32]u8, [*c]u64, [*c]metask_agentcore_checkpoint_export_result_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
 typedef metask_agentcore_session_export_checkpoint_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]const metask_agentcore_checkpoint_export_config_v1, [*c]metask_agentcore_checkpoint_export_result_v1, [*c]metask_agentcore_owned_bytes_v1) u32
 
 typedef metask_agentcore_session_set_prompt_profile_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]const metask_agentcore_prompt_profile_v1, [*c]metask_agentcore_owned_bytes_v1) u32
@@ -692,7 +694,7 @@ struct metask_agentcore_session_api_v1 size 80 align 8
     64   8 request_background: metask_agentcore_session_abort_compact_fn_v1
     72   8 run_input_constrained: metask_agentcore_session_run_input_constrained_fn_v1
 
-struct metask_agentcore_session_control_api_v1 size 168 align 8
+struct metask_agentcore_session_control_api_v1 size 176 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 restore: metask_agentcore_session_restore_fn_v1
@@ -715,6 +717,7 @@ struct metask_agentcore_session_control_api_v1 size 168 align 8
    144   8 initialize: metask_agentcore_session_initialize_fn_v1
    152   8 export_state: metask_agentcore_session_export_checkpoint_fn_v1
    160   8 rollback_for_retry: metask_agentcore_session_json_request_fn_v1
+   168   8 export_increment: metask_agentcore_session_export_increment_fn_v1
 
 struct metask_agentcore_skill_api_v1 size 40 align 8
      0   4 struct_size: u32

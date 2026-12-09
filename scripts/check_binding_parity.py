@@ -30,13 +30,13 @@ NODE_DEFERRALS = {
         "provider": "add_custom describe list probe remove_custom set_default",
         "runtime": "lock_process_spawn unlock_process_spawn",
         "session": "request_background run_shell",
-        "session_control": "reload_hooks export_state rollback_for_retry set_route set_reasoning_effort set_additional_directories",
+        "session_control": "reload_hooks export_state export_increment rollback_for_retry set_route set_reasoning_effort set_additional_directories",
         "skill": "set_overrides",
         "team": "deliver_message read_inbox take_spawn",
         "teamwork": "interview prepare snapshot start",
     }.items()
     for field in fields.split()
-} | {"session_create_config_v1.run_control_flags"}
+} | {"session_create_config_v1.run_control_flags", "session_control.export_increment.arg4", "session_control.export_increment.arg5"}
 
 
 def scalar_parameters(table, body, signatures, aggregates):
