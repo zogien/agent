@@ -20,7 +20,9 @@ jobs:
             target: x86_64-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-linux-gnu
-          - runner: macos-latest
+          # Cross-compile the arm64 macOS SDK on an Intel macOS host. The job
+          # only builds; hosted arm64 macOS runners often cannot be acquired.
+          - runner: macos-15-intel
             target: aarch64-macos
           - runner: macos-15-intel
             target: x86_64-macos
