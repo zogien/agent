@@ -52,6 +52,7 @@ pub const team_mail = @import("team_mail.zig");
 pub const kg_admin = @import("kg.zig");
 pub const run_controls = @import("run_controls.zig");
 pub const session_route = @import("session_route.zig");
+const metask_renewal = @import("metask_renewal.zig");
 pub const teamwork_admin = @import("teamwork_admin.zig");
 pub const teamwork_session = @import("teamwork_session.zig");
 
@@ -2186,6 +2187,23 @@ const AbiSession = struct {
                 );
                 break :blk .unavailable;
             },
+            wire.UI_UNRENDERABLE => blk: {
+                if (response.len != 0) {
+                    self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+                    try self.recordPermissionCallback(
+                        request,
+                        .contract_failure,
+                        null,
+                    );
+                    return error.HostUiFailed;
+                }
+                try self.recordPermissionCallback(
+                    request,
+                    .unavailable,
+                    null,
+                );
+                break :blk .unrenderable;
+            },
             wire.UI_CANCELLED => {
                 if (response.len != 0) {
                     self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
@@ -2374,6 +2392,7 @@ const AbiSession = struct {
         }
         return switch (status) {
             wire.UI_UNAVAILABLE => .unavailable,
+            wire.UI_UNRENDERABLE => .unrenderable,
             wire.UI_CANCELLED => core.protocol.wire.noAnswerError(req, .cancelled),
             wire.UI_ANSWERED => blk: {
                 if (response.len > wire.MAX_UI_RESPONSE_BYTES_V1) {
@@ -7627,6 +7646,7 @@ fn buildAbiSession(
         .api_key = config.api_key,
         .model = config.model,
         .base_url = config.base_url,
+        .token_renewal = metask_renewal.forRoute(config.base_url),
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = workspace,
@@ -10327,6 +10347,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .api_key = route.api_key,
         .model = route.model,
         .base_url = base_url,
+        .token_renewal = metask_renewal.forRoute(base_url),
     }, failure);
     self.core_session.metask_ledger = usesMetaskGateway(base_url);
     self.commitDurableReplacement(projected);
@@ -11619,13 +11640,18 @@ test "Host UI descriptor ownership is independent of callback status" {
         else => unreachable,
     }
 
-    inline for (.{ wire.UI_UNAVAILABLE, wire.UI_FATAL, @as(u32, 0xffff_ffff) }) |status| {
+    inline for (.{ wire.UI_UNAVAILABLE, wire.UI_UNRENDERABLE, wire.UI_FATAL, @as(u32, 0xffff_ffff) }) |status| {
         Probe.status = status;
         Probe.with_buffer = true;
         Probe.releases = 0;
         if (status == wire.UI_UNAVAILABLE) {
             try std.testing.expectEqual(
                 ui_request.RequestOutcome.unavailable,
+                try AbiSession.requestUi(&fake, .{ .session_id = .single, .run_id = 1 }, std.testing.allocator, &request, &response),
+            );
+        } else if (status == wire.UI_UNRENDERABLE) {
+            try std.testing.expectEqual(
+                ui_request.RequestOutcome.unrenderable,
                 try AbiSession.requestUi(&fake, .{ .session_id = .single, .run_id = 1 }, std.testing.allocator, &request, &response),
             );
         } else {
@@ -12344,6 +12370,44 @@ test "Revision 6 AgentCore Permission callback binds grants and preserves typed 
     );
     try std.testing.expectEqualStrings(
         "call-unavailable",
+        last_audit.tool_call_id,
+    );
+
+    Probe.status = wire.UI_UNRENDERABLE;
+    try ToolCall.append(native_session, "call-unrenderable", "Edit", "{}");
+    try std.testing.expect(
+        AbiSession.permissionDecisionOverride(
+            &fake,
+            "Edit",
+            "{}",
+            .undecided,
+        ) == null,
+    );
+    try std.testing.expectEqual(
+        ui_request.RequestOutcome.unrenderable,
+        try AbiSession.requestUi(&fake, .{
+            .session_id = native_session.session_id,
+            .run_id = 5,
+        }, std.testing.allocator, &edit_request, &response),
+    );
+    try std.testing.expectEqual(wire.STATUS_OK, fake.callback_status.load(.acquire));
+    try std.testing.expect(PublishPermission.call(
+        &fake,
+        5,
+        "call-unrenderable",
+        "Edit",
+        false,
+    ));
+    last_audit.deinit(std.testing.allocator);
+    last_audit = (try fake.permission_audit.?.cloneLast(
+        std.testing.allocator,
+    )).?;
+    try std.testing.expectEqual(
+        session_permission.CallbackOutcome.unavailable,
+        last_audit.callback_outcome.?,
+    );
+    try std.testing.expectEqualStrings(
+        "call-unrenderable",
         last_audit.tool_call_id,
     );
 

@@ -6,6 +6,7 @@ test {
     _ = @import("component/agent_background_test.zig");
     _ = @import("component/agent_session_credential_test.zig");
     _ = @import("component/agent_session_host_tools_test.zig");
+    _ = @import("component/handover_breakaway_test.zig");
     _ = @import("component/agent_session_permission_scope_test.zig");
     _ = @import("component/agent_session_runtime_config_test.zig");
     _ = @import("component/agent_session_team_test.zig");

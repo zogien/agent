@@ -280,6 +280,7 @@ session = runtime.session("…", on_ui_request=approve, allow=["Read"], deny=["B
 `ask` and `deny` take rules in the `Tool(specifier)` syntax.
 
 Return `metacodes.UI_CANCELLED` from `on_ui_request` when the user closes a prompt.
+Return `metacodes.UI_UNRENDERABLE` when the connected frontend cannot display that request.
 A question ends with `InputAborted`. A permission prompt denies that call
 with a recoverable explanation, and the Run continues.
 

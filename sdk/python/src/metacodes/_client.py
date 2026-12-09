@@ -921,7 +921,7 @@ class Session:
         ask: Sequence[str] = (),
         deny: Sequence[str] = (),
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
-        on_ui_request: Optional[Callable[[UiRequest], Union[Dict[str, Any], Literal[3], None]]] = None,
+        on_ui_request: Optional[Callable[[UiRequest], Union[Dict[str, Any], Literal[3, 4], None]]] = None,
     ) -> None:
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
             raise TypeError("diagnostic_events and extended_events must be booleans")
@@ -1132,8 +1132,8 @@ class Session:
             else:
                 request = UiRequest("permission", data.get("permission", data))
             answer = self._on_ui_request(request)
-            if type(answer) is int and answer == n.UI_CANCELLED:
-                return n.UI_CANCELLED
+            if type(answer) is int and answer in (n.UI_CANCELLED, n.UI_UNRENDERABLE):
+                return answer
             if answer is None:
                 return n.UI_UNAVAILABLE
             encoded = json.dumps(answer).encode("utf-8")

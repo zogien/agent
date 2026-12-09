@@ -394,6 +394,7 @@ fn stageQuickJsSources(b: *std.Build) std.Build.LazyPath {
     const stage = b.addSystemCommand(&.{ if (@import("builtin").os.tag == .windows) "python" else "python3", "scripts/stage_quickjs_sources.py", "--out" });
     stage.setCwd(b.path("."));
     const out = stage.addOutputDirectoryArg("quickjs");
+    agentcore.isolateStagingHome(stage, "quickjs-stage");
     stage.addFileInput(b.path("scripts/stage_quickjs_sources.py"));
     stage.addFileInput(b.path("vendor/quickjs/manifest.json"));
     for (pinned.files) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));
@@ -1001,6 +1002,10 @@ fn addCoreSuiteRun(
     return &run_reporter.step;
 }
 
+pub fn needsCoffTlsDataSections(target: std.Target) bool {
+    return target.os.tag == .windows and target.cpu.arch == .aarch64 and target.abi == .msvc;
+}
+
 pub fn build(b: *std.Build) void {
     validateAggregateTestInventory(b);
     // The System-One advisor is on only where a service is named (#474: the CLI
@@ -1058,6 +1063,7 @@ pub fn build(b: *std.Build) void {
         .name = "metacodes-fs-helper",
         .root_module = sandbox_helper_mod,
     });
+    sandbox_helper_exe.link_data_sections = needsCoffTlsDataSections(target.result);
     const install_sandbox_helper = b.addInstallArtifact(sandbox_helper_exe, .{ .pdb_dir = .disabled });
     g_sandbox_helper_install = &install_sandbox_helper.step;
     g_sandbox_helper_path = b.getInstallPath(.bin, sandbox_helper_exe.out_filename);
@@ -1103,6 +1109,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
+            agentcore.isolateStagingHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1136,6 +1143,7 @@ pub fn build(b: *std.Build) void {
                 const staged_daemon = daemon_stage.addOutputFileArg(daemon_name);
                 daemon_stage.addArg("--receipt");
                 const staged_daemon_receipt = daemon_stage.addOutputFileArg("tinykgd.provenance.json");
+                agentcore.isolateStagingHome(daemon_stage, "tinykgd-stage");
                 const install_daemon = b.addInstallFileWithDir(staged_daemon, .{ .custom = "vendor/tinykg" }, daemon_name);
                 const install_daemon_receipt = b.addInstallFileWithDir(staged_daemon_receipt, .{ .custom = "vendor/tinykg" }, "tinykgd.provenance.json");
                 // Not part of the default (development) install step; the
@@ -1167,6 +1175,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
+            agentcore.isolateStagingHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1238,6 +1247,7 @@ pub fn build(b: *std.Build) void {
         .name = "mock_mcp_server",
         .root_module = mock_mcp_mod,
     });
+    mock_mcp_exe.link_data_sections = needsCoffTlsDataSections(target.result);
     const install_mock_mcp = b.addInstallArtifact(mock_mcp_exe, .{});
 
     // selfexe_probe 二进制:相邻产物解析的进程级探针(adjacent_symlink_test 把它复制成
@@ -1263,6 +1273,19 @@ pub fn build(b: *std.Build) void {
     });
     const install_selfexe_probe = b.addInstallArtifact(selfexe_probe_exe, .{});
 
+    const handover_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/handover_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, handover_probe_mod);
+    const handover_probe_exe = b.addExecutable(.{
+        .name = "handover_probe",
+        .root_module = handover_probe_mod,
+    });
+    const install_handover_probe = b.addInstallArtifact(handover_probe_exe, .{});
+
     // replay_server 二进制(Stage 7):从 cassette 起 mock,供 e2e replay。测试专用。
     // 三端可编:曾经的三个 Windows blocker 已清(socket server→platform/net、
     // args→iterateAllocator、cassette 文件 IO→pfs)。TTY ui_tools 用例依赖它。
@@ -1287,10 +1310,11 @@ pub fn build(b: *std.Build) void {
         .root_module = replay_mod,
     });
     const install_replay = b.addInstallArtifact(replay_exe, .{});
-    const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server and selfexe_probe");
+    const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe and handover_probe");
     test_harness_step.dependOn(&install_mock_mcp.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
+    test_harness_step.dependOn(&install_handover_probe.step);
 
     // ── metacodes-core 可复用库 module(root=src/lib.zig,UI 图不可达)──────────
     // 供其他 Zig 项目经 build.zig.zon 依赖 `@import("metacodes-core")`。
@@ -1318,6 +1342,7 @@ pub fn build(b: *std.Build) void {
     const http_status_gate_run = b.addRunArtifact(http_status_gate_exe);
     http_status_gate_run.setCwd(b.path("."));
     http_status_gate_run.addArg(".");
+    agentcore.isolateHome(http_status_gate_run, "http-status-boundary-gate");
     const http_status_gate_unit = addRecordedTest(b, .{
         .name = "http-status-boundary-gate-unit",
         .root_module = http_status_gate_mod,
@@ -1327,7 +1352,9 @@ pub fn build(b: *std.Build) void {
         "Enforce the unique HTTP response status boundary",
     );
     http_status_gate_step.dependOn(&http_status_gate_run.step);
-    http_status_gate_step.dependOn(&addTestRunArtifact(b, http_status_gate_unit).step);
+    const http_status_gate_unit_run = addTestRunArtifact(b, http_status_gate_unit);
+    agentcore.isolateHome(http_status_gate_unit_run, "http-status-boundary-gate-unit");
+    http_status_gate_step.dependOn(&http_status_gate_unit_run.step);
 
     const agentcore_outputs = agentcore.add(b, .{
         .target = target,
@@ -1904,6 +1931,7 @@ pub fn build(b: *std.Build) void {
         run_shard.expectExitCode(0);
         run_shard.step.dependOn(&install_mock_mcp.step);
         run_shard.step.dependOn(&install_selfexe_probe.step);
+        run_shard.step.dependOn(&install_handover_probe.step);
         wireTinyKgTestInput(run_shard, staged_tinykg);
         wireTinyKgdTestInput(run_shard, staged_tinykgd);
         wireLeanKernelTestInputs(run_shard, staged_lean_kernels);
@@ -1921,6 +1949,7 @@ pub fn build(b: *std.Build) void {
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", "0");
     integration_monolithic_run.step.dependOn(&install_mock_mcp.step);
     integration_monolithic_run.step.dependOn(&install_selfexe_probe.step);
+    integration_monolithic_run.step.dependOn(&install_handover_probe.step);
     wireTinyKgTestInput(integration_monolithic_run, staged_tinykg);
     wireTinyKgdTestInput(integration_monolithic_run, staged_tinykgd);
     wireLeanKernelTestInputs(integration_monolithic_run, staged_lean_kernels);
@@ -1940,6 +1969,7 @@ pub fn build(b: *std.Build) void {
     const integration_timed_run = addTestRunArtifact(b, integration_timed_test);
     integration_timed_run.step.dependOn(&install_mock_mcp.step);
     integration_timed_run.step.dependOn(&install_selfexe_probe.step);
+    integration_timed_run.step.dependOn(&install_handover_probe.step);
     wireTinyKgTestInput(integration_timed_run, staged_tinykg);
     wireTinyKgdTestInput(integration_timed_run, staged_tinykgd);
     wireLeanKernelTestInputs(integration_timed_run, staged_lean_kernels);
@@ -1972,6 +2002,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const dispatcher_metadata_run = addTestRunArtifact(b, dispatcher_metadata_test);
+    agentcore.isolateHome(dispatcher_metadata_run, "tool-dispatcher-metadata");
     const dispatcher_metadata_step = b.step("test:dispatcher-metadata", "Run the ToolDispatcher metadata acceptance suite");
     dispatcher_metadata_step.dependOn(&dispatcher_metadata_run.step);
     agentcore_package_test_step.dependOn(&dispatcher_metadata_run.step);
@@ -2242,6 +2273,7 @@ pub fn build(b: *std.Build) void {
         .exclude_paths = &.{},
     });
 
+    agentcore.requireIsolatedHomes(b, agentcore_outputs.agentcore_gate_step);
     addLayerCheck(b, gate_static_step, units_test_step);
 }
 

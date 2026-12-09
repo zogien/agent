@@ -8,6 +8,25 @@ const path = require('node:path');
 const here = path.resolve(__dirname, '..');
 const repo = path.resolve(here, '..', '..');
 
+function hostApiHeader(source) {
+  const symbols = [...new Set(Array.from(source.matchAll(/\b(napi_\w+)\s*\(/g), (match) => match[1]))].sort();
+  return [
+    ...symbols.map((name) => `static __typeof__(&${name}) host_${name};`),
+    'static BOOL CALLBACK bind_host_api(PINIT_ONCE once, PVOID parameter, PVOID *context) {',
+    '  HMODULE host = GetModuleHandleW(L"libnode.dll");',
+    '  if (host == NULL) host = GetModuleHandleW(NULL);',
+    ...symbols.map((name) => `  if ((host_${name} = (__typeof__(&${name}))GetProcAddress(host, "${name}")) == NULL) return FALSE;`),
+    '  return TRUE;',
+    '}',
+    'static int load_host_api(void) {',
+    '  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;',
+    '  return InitOnceExecuteOnce(&once, bind_host_api, NULL, NULL);',
+    '}',
+    ...symbols.map((name) => `#define ${name} host_${name}`),
+    '',
+  ].join('\n');
+}
+
 function argument(name) {
   const index = process.argv.indexOf(name);
   return index === -1 ? null : process.argv[index + 1];
@@ -56,11 +75,14 @@ if (!fs.existsSync(path.join(nodeInclude, 'node_api.h'))) {
 fs.mkdirSync(out, { recursive: true });
 const codec = path.join(out, 'protocol.o');
 const target = manifest?.target.zig_target || platform.target;
+const dataSections = platform.target === 'aarch64-windows-msvc' ? ['-fdata-sections'] : [];
 execFileSync(zig, ['build-obj', '-O', 'ReleaseSafe', '-target', target, '-fPIC', '-lc',
+  ...dataSections,
   '--dep', 'protocol', '-Mroot=' + path.join(here, 'src/protocol.zig'),
   '-Mprotocol=' + path.join(repo, 'sdk/zig/protocol.zig'), '-femit-bin=' + codec], { stdio: 'inherit' });
 const args = [
   'cc', '-shared', '-target', target, '-O2', '-std=c11',
+  ...dataSections,
   '-Wall', '-Wextra', '-Wno-unused-parameter',
   '-I', nodeInclude,
   '-I', path.join(repo, 'sdk'),
@@ -70,21 +92,7 @@ const args = [
 ];
 if (platform.os === 'win32') {
   const source = ['addon.c', 'mcp_bridge.h'].map(file => fs.readFileSync(path.join(here, 'src', file), 'utf8')).join('\n');
-  const symbols = [...new Set(Array.from(source.matchAll(/\b(napi_\w+)\s*\(/g), m => m[1]))].sort();
-  fs.writeFileSync(path.join(out, 'host_api.h'), [
-    ...symbols.map(name => `static __typeof__(&${name}) host_${name};`),
-    'static BOOL CALLBACK bind_host_api(PINIT_ONCE once, PVOID arg, PVOID *ctx) {',
-    '  HMODULE host = GetModuleHandleW(L"libnode.dll");',
-    '  if (!host) host = GetModuleHandleW(NULL);',
-    ...symbols.map(name => `  if (!(host_${name} = (__typeof__(&${name}))GetProcAddress(host, "${name}"))) return FALSE;`),
-    '  return TRUE;',
-    '}',
-    'static int load_host_api(void) {',
-    '  static INIT_ONCE once = INIT_ONCE_STATIC_INIT;',
-    '  return InitOnceExecuteOnce(&once, bind_host_api, NULL, NULL);',
-    '}',
-    ...symbols.map(name => `#define ${name} host_${name}`),
-  ].join('\n'));
+  fs.writeFileSync(path.join(out, 'host_api.h'), hostApiHeader(source));
   args.push('-I', out);
 } else {
   args.push('-fPIC', '-pthread');
