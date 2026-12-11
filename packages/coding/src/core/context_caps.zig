@@ -28,7 +28,6 @@
 
 const std = @import("std");
 const Provider = @import("metacodes-ai").api.provider.Provider;
-const Limit = @import("metacodes-ai").api.error_class.ContextWindowNumbers.Limit;
 const builtin = @import("builtin");
 const sync = @import("platform").sync;
 const pfs = @import("platform").fs;
@@ -40,17 +39,23 @@ const model_name = @import("metacodes-base").api.model_name;
 pub const SCHEMA = "metacodes.context-caps/v1";
 pub const ENV_FILE = "METACODES_CONTEXT_CAPS_FILE";
 
-const Reported = struct { limit: Limit, input_cap_at_rejection: u64 };
+pub const Source = enum {
+    /// The server stated its limit in the rejection body.
+    server_message,
+    /// Derived from sizes the server accepted; a lower bound on the wall.
+    observed,
 
-pub const Measurement = union(enum) {
-    server_message: Reported,
-    observed: u64,
+    pub fn label(self: Source) []const u8 {
+        return switch (self) {
+            .server_message => "server_message",
+            .observed => "observed",
+        };
+    }
 
-    pub fn reported(limit: Limit, completion: u64) Measurement {
-        return .{ .server_message = .{
-            .limit = .{ .tokens = limit.tokens, .kind = if (limit.kind == .total) .total else .input },
-            .input_cap_at_rejection = limit.inputCap(completion),
-        } };
+    fn parse(text: []const u8) ?Source {
+        if (std.mem.eql(u8, text, "server_message")) return .server_message;
+        if (std.mem.eql(u8, text, "observed")) return .observed;
+        return null;
     }
 };
 
@@ -58,15 +63,9 @@ pub const LearnOutcome = enum { inserted, replaced, tightened, unchanged, reject
 pub const AcceptOutcome = enum { none, raised, invalidated };
 
 pub const Snapshot = struct {
-    server: ?Reported = null,
-    observed: ?u64 = null,
-    learned_at_ms: i64 = 0,
-
-    fn inputCap(self: Snapshot, completion: u64) ?u64 {
-        const server = self.server orelse return self.observed;
-        const cap = server.limit.inputCap(completion);
-        return @min(cap, self.observed orelse cap);
-    }
+    input_cap: u64,
+    source: Source,
+    learned_at_ms: i64,
 };
 
 const MAX_ENTRIES = 32;
@@ -79,7 +78,9 @@ const Entry = struct {
     endpoint_len: usize = 0,
     model_buf: [MAX_MODEL_BYTES]u8 = undefined,
     model_len: usize = 0,
-    caps: Snapshot = .{},
+    input_cap: u64 = 0,
+    source: Source = .observed,
+    learned_at_ms: i64 = 0,
 
     fn endpoint(self: *const Entry) []const u8 {
         return self.endpoint_buf[0..self.endpoint_len];
@@ -115,23 +116,23 @@ fn unlock() void {
 }
 
 /// The cap learned for this endpoint+model, if any.
-pub fn learnedInputCap(endpoint: []const u8, model: []const u8, completion: u64) ?u64 {
+pub fn learnedInputCap(endpoint: []const u8, model: []const u8) ?u64 {
     const snap = lookup(endpoint, model) orelse return null;
-    return snap.inputCap(completion);
+    return snap.input_cap;
 }
 
-pub fn reportedProfileLimit(provider: Provider, model_override: ?[]const u8) ?Limit {
+pub fn reportedProfileInputCap(provider: Provider, model_override: ?[]const u8) ?u64 {
     const declarations = provider.host_capabilities orelse return null;
     const model = model_override orelse provider.model();
     const declaration = declarations.forModel(model) orelse return null;
     if (!declaration.hasTokenLimits()) return null;
     const learned = lookup(provider.endpointId(), model) orelse return null;
-    return (learned.server orelse return null).limit;
+    return if (learned.source == .server_message) learned.input_cap else null;
 }
 
 pub fn boundedInputTokens(window: u32, provider: Provider, model_override: ?[]const u8) u32 {
-    const limit = reportedProfileLimit(provider, model_override) orelse return window;
-    return @intCast(@min(window, limit.inputCap(provider.maxTokensFor(model_override))));
+    const cap = reportedProfileInputCap(provider, model_override) orelse return window;
+    return @intCast(@min(window, cap));
 }
 
 pub fn lookup(endpoint: []const u8, model: []const u8) ?Snapshot {
@@ -139,59 +140,67 @@ pub fn lookup(endpoint: []const u8, model: []const u8) ?Snapshot {
     defer unlock();
     ensureLoadedLocked();
     const e = findLocked(endpoint, model) orelse return null;
-    return e.caps;
+    return .{ .input_cap = e.input_cap, .source = e.source, .learned_at_ms = e.learned_at_ms };
 }
 
-pub fn learn(endpoint: []const u8, model: []const u8, measurement: Measurement) LearnOutcome {
-    switch (measurement) {
-        .server_message => |s| if (s.limit.tokens == 0) return .unchanged,
-        .observed => |n| if (n == 0) return .unchanged,
-    }
+/// Record a measurement taken from a rejection.
+///   - `.server_message` is authoritative: it replaces whatever was known,
+///     upward or downward (a gateway may have raised its limit);
+///   - `.observed` only ever tightens. A rejection is evidence that the wall
+///     is at or below what was just sent, so an observed bound below an older
+///     server statement wins too: compacting a little early is cheap, hitting
+///     the wall again is not. A later accepted prompt raises it back (see
+///     `noteAccepted`).
+pub fn learnInputCap(endpoint: []const u8, model: []const u8, cap: u64, source: Source) LearnOutcome {
+    if (cap == 0) return .unchanged;
     lock();
     defer unlock();
     ensureLoadedLocked();
-    const existing = findLocked(endpoint, model);
-    const e = existing orelse allocateLocked(endpoint, model) orelse return .rejected_key;
-    switch (measurement) {
-        .server_message => |server| {
-            if (e.caps.server) |old| if (std.meta.eql(old, server)) return .unchanged;
-            e.caps.server = server;
-        },
-        .observed => |cap| {
-            if (e.caps.observed) |old| if (cap >= old) return .unchanged;
-            e.caps.observed = cap;
-        },
+    const now_ms = nowMs();
+    if (findLocked(endpoint, model)) |e| {
+        const outcome: LearnOutcome = switch (source) {
+            .server_message => if (e.input_cap == cap and e.source == .server_message) .unchanged else .replaced,
+            .observed => if (cap < e.input_cap) .tightened else .unchanged,
+        };
+        if (outcome == .unchanged) return .unchanged;
+        e.input_cap = cap;
+        e.source = source;
+        e.learned_at_ms = now_ms;
+        saveLocked();
+        return outcome;
     }
-    e.caps.learned_at_ms = nowMs();
+    const slot = allocateLocked(endpoint, model) orelse return .rejected_key;
+    slot.input_cap = cap;
+    slot.source = source;
+    slot.learned_at_ms = now_ms;
     saveLocked();
-    return if (existing == null) .inserted else if (measurement == .server_message) .replaced else .tightened;
+    return .inserted;
 }
 
 /// The server accepted a prompt of `prompt_tokens`. A stated limit below that
 /// size was wrong (or has since been raised): forget it and let the catalog
 /// take over until the next rejection re-learns. An observed bound below it is
 /// simply raised; it was only ever a lower bound.
-pub fn noteAccepted(endpoint: []const u8, model: []const u8, prompt_tokens: u64, completion: u64) AcceptOutcome {
+pub fn noteAccepted(endpoint: []const u8, model: []const u8, prompt_tokens: u64) AcceptOutcome {
     if (prompt_tokens == 0) return .none;
     lock();
     defer unlock();
     ensureLoadedLocked();
     const e = findLocked(endpoint, model) orelse return .none;
-    var outcome: AcceptOutcome = .none;
-    if (e.caps.observed) |cap| if (prompt_tokens > cap) {
-        e.caps.observed = prompt_tokens;
-        outcome = .raised;
-    };
-    if (e.caps.server) |s| if (prompt_tokens > s.limit.inputCap(completion)) {
-        e.caps.server = null;
-        outcome = .invalidated;
-    };
-    if (outcome != .none) {
-        e.caps.learned_at_ms = nowMs();
-        if (e.caps.server == null and e.caps.observed == null) removeLocked(e);
-        saveLocked();
+    if (prompt_tokens <= e.input_cap) return .none;
+    switch (e.source) {
+        .server_message => {
+            removeLocked(e);
+            saveLocked();
+            return .invalidated;
+        },
+        .observed => {
+            e.input_cap = prompt_tokens;
+            e.learned_at_ms = nowMs();
+            saveLocked();
+            return .raised;
+        },
     }
-    return outcome;
 }
 
 /// Host entry point (apps/cli/src/main.zig): persist learned caps under `root`. Call
@@ -265,7 +274,7 @@ fn allocateLocked(endpoint: []const u8, model: []const u8) ?*Entry {
         // gateways, and the stalest entry is the least likely to be used.
         var oldest: usize = 0;
         for (entries[0..count], 0..) |e, i| {
-            if (e.caps.learned_at_ms < entries[oldest].caps.learned_at_ms) oldest = i;
+            if (e.learned_at_ms < entries[oldest].learned_at_ms) oldest = i;
         }
         removeLocked(&entries[oldest]);
     }
@@ -344,26 +353,13 @@ fn loadLocked() !void {
         const endpoint = stringOf(item.object.get("endpoint")) orelse continue;
         const model = stringOf(item.object.get("model")) orelse continue;
         const cap = uintOf(item.object.get("input_cap")) orelse continue;
-        const source = std.meta.stringToEnum(std.meta.Tag(Measurement), stringOf(item.object.get("source")) orelse "") orelse continue;
-        var caps = Snapshot{ .learned_at_ms = intOf(item.object.get("learned_at_ms")) orelse 0 };
-        switch (source) {
-            .server_message => {
-                const raw = uintOf(item.object.get("server_limit")) orelse cap;
-                if (raw == 0) continue;
-                const kind = stringOf(item.object.get("server_limit_kind")) orelse "input";
-                caps.server = .{
-                    .limit = .{ .tokens = raw, .kind = if (std.mem.eql(u8, kind, "total")) .total else .input },
-                    .input_cap_at_rejection = cap,
-                };
-                caps.observed = uintOf(item.object.get("observed_input_cap"));
-            },
-            .observed => {
-                if (cap == 0) continue;
-                caps.observed = cap;
-            },
-        }
+        const source = Source.parse(stringOf(item.object.get("source")) orelse "") orelse continue;
+        const at = intOf(item.object.get("learned_at_ms")) orelse 0;
+        if (cap == 0) continue;
         const slot = allocateLocked(endpoint, model) orelse continue;
-        slot.caps = caps;
+        slot.input_cap = cap;
+        slot.source = source;
+        slot.learned_at_ms = at;
     }
 }
 
@@ -384,15 +380,7 @@ fn saveLockedInner() !void {
         try util_json.writeJsonString(&aw.writer, e.endpoint());
         try aw.writer.writeAll(",\"model\":");
         try util_json.writeJsonString(&aw.writer, e.model());
-        if (e.caps.server) |s| {
-            try aw.writer.print(",\"input_cap\":{d},\"source\":\"server_message\",\"server_limit\":{d},\"server_limit_kind\":\"{s}\"", .{
-                s.input_cap_at_rejection, s.limit.tokens, @tagName(s.limit.kind),
-            });
-            if (e.caps.observed) |n| try aw.writer.print(",\"observed_input_cap\":{d}", .{n});
-        } else {
-            try aw.writer.print(",\"input_cap\":{d},\"source\":\"observed\"", .{e.caps.observed.?});
-        }
-        try aw.writer.print(",\"learned_at_ms\":{d}}}", .{e.caps.learned_at_ms});
+        try aw.writer.print(",\"input_cap\":{d},\"source\":\"{s}\",\"learned_at_ms\":{d}}}", .{ e.input_cap, e.source.label(), e.learned_at_ms });
     }
     try aw.writer.writeAll("]}\n");
 
@@ -433,7 +421,6 @@ fn uintOf(v: ?std.json.Value) ?u64 {
     const value = v orelse return null;
     return switch (value) {
         .integer => |i| if (i >= 0) @intCast(i) else null,
-        .number_string => |s| std.fmt.parseUnsigned(u64, s, 10) catch null,
         else => null,
     };
 }
@@ -450,35 +437,38 @@ fn intOf(v: ?std.json.Value) ?i64 {
 test "context caps: server statement replaces, observation only tightens" {
     resetForTest();
     defer resetForTest();
-    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://a", "m", 0));
-    try std.testing.expectEqual(LearnOutcome.inserted, learn("https://a", "m", .{ .observed = 900_000 }));
-    try std.testing.expectEqual(LearnOutcome.unchanged, learn("https://a", "m", .{ .observed = 950_000 }));
-    try std.testing.expectEqual(LearnOutcome.tightened, learn("https://a", "M", .{ .observed = 880_000 }));
-    try std.testing.expectEqual(@as(?u64, 880_000), learnedInputCap("https://a", "m", 0));
-    try std.testing.expectEqual(LearnOutcome.replaced, learn("https://a", "m", .reported(.{ .tokens = 883_000, .kind = .input }, 0)));
-    try std.testing.expectEqual(LearnOutcome.unchanged, learn("https://a", "m", .reported(.{ .tokens = 883_000, .kind = .input }, 0)));
-    try std.testing.expectEqual(LearnOutcome.unchanged, learn("https://a", "m", .{ .observed = 890_000 }));
-    try std.testing.expectEqual(@as(?u64, 880_000), learnedInputCap("https://a", "m", 0));
-    try std.testing.expectEqual(LearnOutcome.tightened, learn("https://a", "m", .{ .observed = 870_000 }));
-    try std.testing.expectEqual(@as(?u64, 870_000), learnedInputCap("https://a", "m", 0));
-    try std.testing.expectEqual(@as(u64, 883_000), lookup("https://a", "m").?.server.?.limit.tokens);
+    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://a", "m"));
+    try std.testing.expectEqual(LearnOutcome.inserted, learnInputCap("https://a", "m", 900_000, .observed));
+    try std.testing.expectEqual(LearnOutcome.unchanged, learnInputCap("https://a", "m", 950_000, .observed));
+    try std.testing.expectEqual(LearnOutcome.tightened, learnInputCap("https://a", "M", 880_000, .observed));
+    try std.testing.expectEqual(@as(?u64, 880_000), learnedInputCap("https://a", "m"));
+    // A stated limit wins in either direction.
+    try std.testing.expectEqual(LearnOutcome.replaced, learnInputCap("https://a", "m", 883_000, .server_message));
+    try std.testing.expectEqual(LearnOutcome.unchanged, learnInputCap("https://a", "m", 883_000, .server_message));
+    try std.testing.expectEqual(LearnOutcome.unchanged, learnInputCap("https://a", "m", 890_000, .observed));
+    try std.testing.expectEqual(@as(?u64, 883_000), learnedInputCap("https://a", "m"));
+    // A rejection observed below the statement tightens it: being rejected is
+    // stronger evidence than a claim.
+    try std.testing.expectEqual(LearnOutcome.tightened, learnInputCap("https://a", "m", 870_000, .observed));
+    try std.testing.expectEqual(@as(?u64, 870_000), learnedInputCap("https://a", "m"));
+    try std.testing.expectEqual(Source.observed, lookup("https://a", "m").?.source);
     // Different endpoint, same model: a different wall.
-    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://b", "m", 0));
-    try std.testing.expectEqual(LearnOutcome.unchanged, learn("https://a", "m", .reported(.{ .tokens = 0, .kind = .input }, 0)));
+    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://b", "m"));
+    try std.testing.expectEqual(LearnOutcome.unchanged, learnInputCap("https://a", "m", 0, .server_message));
 }
 
 test "context caps: an accepted prompt above the cap invalidates a claim and raises a bound" {
     resetForTest();
     defer resetForTest();
-    _ = learn("e", "m", .reported(.{ .tokens = 100_000, .kind = .input }, 0));
-    try std.testing.expectEqual(AcceptOutcome.none, noteAccepted("e", "m", 100_000, 0));
-    try std.testing.expectEqual(AcceptOutcome.invalidated, noteAccepted("e", "m", 100_001, 0));
-    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("e", "m", 0));
-    _ = learn("e", "m", .{ .observed = 100_000 });
-    try std.testing.expectEqual(AcceptOutcome.raised, noteAccepted("e", "m", 120_000, 0));
-    try std.testing.expectEqual(@as(?u64, 120_000), learnedInputCap("e", "m", 0));
-    try std.testing.expectEqual(AcceptOutcome.none, noteAccepted("e", "other", 1, 0));
-    try std.testing.expectEqual(AcceptOutcome.none, noteAccepted("e", "m", 0, 0));
+    _ = learnInputCap("e", "m", 100_000, .server_message);
+    try std.testing.expectEqual(AcceptOutcome.none, noteAccepted("e", "m", 100_000));
+    try std.testing.expectEqual(AcceptOutcome.invalidated, noteAccepted("e", "m", 100_001));
+    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("e", "m"));
+    _ = learnInputCap("e", "m", 100_000, .observed);
+    try std.testing.expectEqual(AcceptOutcome.raised, noteAccepted("e", "m", 120_000));
+    try std.testing.expectEqual(@as(?u64, 120_000), learnedInputCap("e", "m"));
+    try std.testing.expectEqual(AcceptOutcome.none, noteAccepted("e", "other", 1));
+    try std.testing.expectEqual(AcceptOutcome.none, noteAccepted("e", "m", 0));
 }
 
 test "context caps: table is bounded and evicts the stalest entry" {
@@ -488,77 +478,18 @@ test "context caps: table is bounded and evicts the stalest entry" {
     while (i < MAX_ENTRIES) : (i += 1) {
         var name_buf: [16]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "m{d}", .{i});
-        try std.testing.expectEqual(LearnOutcome.inserted, learn("e", name, .{ .observed = 1000 + i }));
+        try std.testing.expectEqual(LearnOutcome.inserted, learnInputCap("e", name, 1000 + i, .observed));
         // Make learned_at strictly increasing regardless of clock resolution.
         lock();
-        entries[count - 1].caps.learned_at_ms = @intCast(i);
+        entries[count - 1].learned_at_ms = @intCast(i);
         unlock();
     }
-    try std.testing.expectEqual(LearnOutcome.inserted, learn("e", "overflow", .{ .observed = 5 }));
-    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("e", "m0", 0));
-    try std.testing.expectEqual(@as(?u64, 1001), learnedInputCap("e", "m1", 0));
-    try std.testing.expectEqual(@as(?u64, 5), learnedInputCap("e", "overflow", 0));
+    try std.testing.expectEqual(LearnOutcome.inserted, learnInputCap("e", "overflow", 5, .observed));
+    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("e", "m0"));
+    try std.testing.expectEqual(@as(?u64, 1001), learnedInputCap("e", "m1"));
+    try std.testing.expectEqual(@as(?u64, 5), learnedInputCap("e", "overflow"));
     const long_model = "x" ** (MAX_MODEL_BYTES + 1);
-    try std.testing.expectEqual(LearnOutcome.rejected_key, learn("e", long_model, .{ .observed = 1 }));
-}
-
-test "context caps: legacy rows keep their source after loading" {
-    resetForTest();
-    defer resetForTest();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const data =
-        \\{"schema":"metacodes.context-caps/v1","entries":[
-        \\{"endpoint":"e","model":"a","source":"server_message","input_cap":96000,"learned_at_ms":1},
-        \\{"endpoint":"e","model":"b","source":"observed","input_cap":50000,"learned_at_ms":2}]}
-    ;
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "caps.json", .data = data });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try tmp.dir.realPathFile(std.testing.io, "caps.json", &path_buf)];
-    setPersistPathForTest(path);
-    const a = lookup("e", "a").?;
-    try std.testing.expectEqual(.input, a.server.?.limit.kind);
-    try std.testing.expectEqual(@as(?u64, 96_000), a.inputCap(80_000));
-    try std.testing.expect(a.observed == null);
-    const b = lookup("e", "b").?;
-    try std.testing.expect(b.server == null);
-    try std.testing.expectEqual(@as(?u64, 50_000), b.observed);
-}
-
-test "context caps: typed server limit and independent observation survive reload and acceptance" {
-    resetForTest();
-    defer resetForTest();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/caps.json", .{dir});
-    setPersistPathForTest(path);
-    _ = learn("e", "m", .reported(.{ .tokens = 64_000, .kind = .unspecified }, 32_000));
-    try std.testing.expectEqual(.input, lookup("e", "m").?.server.?.limit.kind);
-    _ = learn("e", "m", .{ .observed = 50_000 });
-    _ = learn("e", "m", .reported(.{ .tokens = 128_000, .kind = .total }, 32_000));
-
-    const bytes = try tmp.dir.readFileAlloc(std.testing.io, "caps.json", std.testing.allocator, .unlimited);
-    defer std.testing.allocator.free(bytes);
-    const file = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
-    defer file.deinit();
-    const row = file.value.object.get("entries").?.array.items[0].object;
-    try std.testing.expectEqualStrings("server_message", row.get("source").?.string);
-    try std.testing.expectEqual(@as(?u64, 96_000), uintOf(row.get("input_cap")));
-
-    setPersistPathForTest(path);
-    try std.testing.expectEqual(@as(?u64, 50_000), learnedInputCap("e", "m", 32_000));
-    try std.testing.expectEqual(@as(?u64, 48_000), learnedInputCap("e", "m", 80_000));
-    try std.testing.expectEqual(@as(?u64, 0), learnedInputCap("e", "m", 130_000));
-    try std.testing.expectEqual(AcceptOutcome.raised, noteAccepted("e", "m", 60_000, 32_000));
-    try std.testing.expectEqual(@as(?u64, 60_000), learnedInputCap("e", "m", 32_000));
-    try std.testing.expectEqual(AcceptOutcome.invalidated, noteAccepted("e", "m", 61_000, 80_000));
-    setPersistPathForTest(path);
-    const caps = lookup("e", "m").?;
-    try std.testing.expect(caps.server == null);
-    try std.testing.expectEqual(@as(?u64, 61_000), caps.observed);
+    try std.testing.expectEqual(LearnOutcome.rejected_key, learnInputCap("e", long_model, 1, .observed));
 }
 
 test "context caps: persistence round-trips through the file and ignores foreign schemas" {
@@ -572,30 +503,32 @@ test "context caps: persistence round-trips through the file and ignores foreign
     const path = try std.fmt.bufPrint(&path_buf, "{s}/caps/context_caps.json", .{dir});
 
     setPersistPathForTest(path);
-    try std.testing.expectEqual(LearnOutcome.inserted, learn("https://napi", "glm-5.3-flash", .reported(.{ .tokens = 883_000, .kind = .input }, 0)));
-    try std.testing.expectEqual(LearnOutcome.inserted, learn("https://other", "m", .{ .observed = 50_000 }));
+    try std.testing.expectEqual(LearnOutcome.inserted, learnInputCap("https://napi", "glm-5.3-flash", 883_000, .server_message));
+    try std.testing.expectEqual(LearnOutcome.inserted, learnInputCap("https://other", "m", 50_000, .observed));
     const long_model = "m" ** MAX_MODEL_BYTES;
-    try std.testing.expectEqual(LearnOutcome.inserted, learn("https://other", long_model, .reported(.{ .tokens = 64_000, .kind = .input }, 0)));
+    try std.testing.expectEqual(LearnOutcome.inserted, learnInputCap("https://other", long_model, 64_000, .server_message));
+    try std.testing.expectEqual(LearnOutcome.inserted, learnInputCap("https://other", long_model[1..], 72_000, .server_message));
 
-    // A fresh registry reading the same file sees both entries.
+    // A fresh registry reading the same file sees every entry.
     setPersistPathForTest(path);
-    try std.testing.expectEqual(@as(?u64, 64_000), learnedInputCap("https://other", long_model, 0));
+    try std.testing.expectEqual(@as(?u64, 64_000), learnedInputCap("https://other", long_model));
+    try std.testing.expectEqual(@as(?u64, 72_000), learnedInputCap("https://other", long_model[1..]));
     const a = lookup("https://napi", "GLM-5.3-FLASH") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u64, 883_000), a.server.?.limit.tokens);
-    try std.testing.expectEqual(.input, a.server.?.limit.kind);
+    try std.testing.expectEqual(@as(u64, 883_000), a.input_cap);
+    try std.testing.expectEqual(Source.server_message, a.source);
     try std.testing.expect(a.learned_at_ms > 0);
     const b = lookup("https://other", "m") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(b.observed != null and b.server == null);
+    try std.testing.expectEqual(Source.observed, b.source);
 
     // Invalidation is persisted too.
-    try std.testing.expectEqual(AcceptOutcome.invalidated, noteAccepted("https://napi", "glm-5.3-flash", 900_000, 0));
+    try std.testing.expectEqual(AcceptOutcome.invalidated, noteAccepted("https://napi", "glm-5.3-flash", 900_000));
     setPersistPathForTest(path);
-    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://napi", "glm-5.3-flash", 0));
-    try std.testing.expectEqual(@as(?u64, 50_000), learnedInputCap("https://other", "m", 0));
+    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://napi", "glm-5.3-flash"));
+    try std.testing.expectEqual(@as(?u64, 50_000), learnedInputCap("https://other", "m"));
 
     // Foreign schema: start empty, do not crash, do not adopt entries.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "caps/context_caps.json", .data = "{\"schema\":\"someone-else/v9\",\"entries\":[{\"endpoint\":\"e\",\"model\":\"m\",\"input_cap\":1,\"source\":\"observed\"}]}" });
     setPersistPathForTest(path);
-    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("e", "m", 0));
-    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://other", "m", 0));
+    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("e", "m"));
+    try std.testing.expectEqual(@as(?u64, null), learnedInputCap("https://other", "m"));
 }

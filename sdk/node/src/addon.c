@@ -76,6 +76,8 @@ static const char *status_name(uint32_t status) {
     case METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE: return "NOT_USER_MESSAGE";
     case METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED: return "MESSAGE_POSITION_COMPACTED";
     case METASK_AGENTCORE_STATUS_CONFIG_CONFLICT: return "CONFIG_CONFLICT";
+    case METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED: return "CHECKPOINT_SUPERSEDED";
+    case METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED: return "TRANSCRIPT_FORMAT_UNSUPPORTED";
     default: return "STATUS_ERROR";
     }
 }
@@ -466,7 +468,9 @@ static int read_settings(napi_env env, napi_value value, metask_agentcore_runtim
         !buffer_view(env, value, "logModules", &settings->log_modules) ||
         !buffer_view(env, value, "logFile", &settings->log_file) ||
         !buffer_view(env, value, "stateDir", &settings->state_dir) ||
-        !buffer_view(env, value, "kgServiceExecutable", &settings->kg_service_executable)) return 0;
+        !buffer_view(env, value, "kgServiceExecutable", &settings->kg_service_executable) ||
+        !buffer_view(env, value, "writerProduct", &settings->writer_product) ||
+        !buffer_view(env, value, "sessionsDir", &settings->sessions_dir)) return 0;
     if (!count) return 1;
     *prices = calloc(count, sizeof(**prices));
     if (!*prices) return 0;
@@ -1463,6 +1467,16 @@ static session_t *session_handle(napi_env env, napi_value value) {
     return session;
 }
 
+static int session_has_run_input_constrained(const metask_agentcore_session_api_v1 *table) {
+    return table->struct_size >= offsetof(metask_agentcore_session_api_v1, run_input_constrained) + sizeof(void *) &&
+           table->run_input_constrained != NULL;
+}
+
+static int session_has_abort_shell(const metask_agentcore_session_api_v1 *table) {
+    return table->struct_size >= offsetof(metask_agentcore_session_api_v1, abort_shell) + sizeof(void *) &&
+           table->abort_shell != NULL;
+}
+
 static session_t *get_session(napi_env env, napi_value value) {
     session_t *session = session_handle(env, value);
     if (session && session->lifecycle_active) {
@@ -2134,7 +2148,7 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     napi_valuetype type;
     napi_typeof(env, policy, &type);
     if (type == napi_string) {
-        if (g_api->session->struct_size < sizeof(*g_api->session) || !g_api->session->run_input_constrained) {
+        if (!session_has_run_input_constrained(g_api->session)) {
             release_input(session);
             napi_throw_error(env, "UNSUPPORTED", "the library has no per-Run constraints extension");
             return NULL;
@@ -2248,6 +2262,58 @@ static napi_value session_abort(napi_env env, napi_callback_info info) {
     }
     g_api->buffer_release(&diagnostic);
     return ids;
+}
+
+static napi_value session_abort_shell(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    int64_t operation_id = 0;
+    if (argc < 2 || napi_get_value_int64(env, argv[1], &operation_id) != napi_ok || operation_id < 0) {
+        napi_throw_type_error(env, NULL, "operationId must be a non-negative integer");
+        return NULL;
+    }
+    if (!session_has_abort_shell(g_api->session)) {
+        napi_throw_error(env, "UNSUPPORTED", "the library has no shell abort extension");
+        return NULL;
+    }
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    uint32_t status = g_api->session->abort_shell(session->handle, (uint64_t)operation_id, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) {
+        throw_status(env, "session.abort_shell", status, &diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
+static napi_value session_table_tails(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (g_api == NULL) {
+        napi_throw_error(env, "NOT_LOADED", "the AgentCore library is not loaded");
+        return NULL;
+    }
+    uint32_t struct_size = 0;
+    bool abort_shell = false;
+    if (argc < 2 || napi_get_value_uint32(env, argv[0], &struct_size) != napi_ok ||
+        napi_get_value_bool(env, argv[1], &abort_shell) != napi_ok) {
+        napi_throw_type_error(env, NULL, "expected (structSize, abortShell)");
+        return NULL;
+    }
+    metask_agentcore_session_api_v1 table = *g_api->session;
+    table.struct_size = struct_size;
+    if (!abort_shell) table.abort_shell = NULL;
+    napi_value result, constrained, shell;
+    napi_create_object(env, &result);
+    napi_get_boolean(env, session_has_run_input_constrained(&table), &constrained);
+    napi_get_boolean(env, session_has_abort_shell(&table), &shell);
+    napi_set_named_property(env, result, "runInputConstrained", constrained);
+    napi_set_named_property(env, result, "abortShell", shell);
+    return result;
 }
 
 /* sessionSubmit(session, runId, inputId, text) -> receipt sequence */
@@ -2984,6 +3050,8 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionCompact", session_compact);
     EXPORT("sessionAbortCompact", session_abort_compact);
     EXPORT("sessionAbort", session_abort);
+    EXPORT("sessionAbortShell", session_abort_shell);
+    EXPORT("sessionTableTails", session_table_tails);
     EXPORT("sessionSubmit", session_submit);
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);

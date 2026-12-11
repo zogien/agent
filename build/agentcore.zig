@@ -637,7 +637,7 @@ const IsolatedHome = struct {
 
 const staging_temporary_dir = "tmp";
 const staging_temporary_variables = [_][]const u8{ "TMPDIR", "TEMP", "TMP" };
-const staging_kept_variables = [_][]const u8{ "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE" };
+const staging_kept_variables = [_][]const u8{ "PATH", "ELAN_HOME", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE" };
 
 pub fn isolateStagingHome(run: *std.Build.Step.Run, name: []const u8) void {
     const b = run.step.owner;

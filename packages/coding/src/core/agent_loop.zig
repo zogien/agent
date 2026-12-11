@@ -575,6 +575,7 @@ pub const Options = struct {
     /// Session directory that owns recoverable tool-result artifacts. The
     /// artifact envelope never exposes this path to the model.
     artifact_root: []const u8 = "",
+    earlier_artifact_root: []const u8 = "",
     /// When set to a Metask protocol name, each accepted gateway stream emits
     /// one billing-ledger record at completion. Null keeps synthetic/providers
     /// and legacy API-key sessions unchanged.
@@ -2499,6 +2500,7 @@ fn runCounted(
     // next optimistic preview. This is run-scoped on purpose: it suppresses
     // immediate retry storms without persisting model-specific estimates into
     // the transcript or across process revisions.
+    var compact_summary_reserve_tokens: usize = 0;
 
     var turn_driver = TurnDriver{
         .conversation = conversation,
@@ -2557,6 +2559,7 @@ fn runCounted(
         .run_cost_usd = &run_cost_usd,
         .cache_detector = &cache_detector,
         .context_warning_emitted = &context_warning_emitted,
+        .compact_summary_reserve_tokens = &compact_summary_reserve_tokens,
     };
     return kernel.drive(
         RunResult,
@@ -2627,8 +2630,7 @@ const TurnDriver = struct {
     run_cost_usd: *f64,
     cache_detector: *@import("cache_break.zig").CacheBreakDetector,
     context_warning_emitted: *bool,
-    compact_history: CompactHistory = .{},
-    reported_window: error_class.ContextWindowNumbers = .{},
+    compact_summary_reserve_tokens: *usize,
 
     fn turnLimit(driver: *@This()) u32 {
         return driver.opts.max_turns +| driver.kg_coverage_borrowed_turns.* +| driver.learning_borrowed_turns.* +| driver.verifier_borrowed_turns.*;
@@ -2713,6 +2715,7 @@ const TurnDriver = struct {
         var kg_coverage_borrowed_turns = driver.kg_coverage_borrowed_turns.*;
         var run_cost_usd = driver.run_cost_usd.*;
         var context_warning_emitted = driver.context_warning_emitted.*;
+        var compact_summary_reserve_tokens = driver.compact_summary_reserve_tokens.*;
         defer {
             driver.tool_defs.* = tool_defs;
             driver.opts.* = opts;
@@ -2736,6 +2739,7 @@ const TurnDriver = struct {
             driver.kg_coverage_borrowed_turns.* = kg_coverage_borrowed_turns;
             driver.run_cost_usd.* = run_cost_usd;
             driver.context_warning_emitted.* = context_warning_emitted;
+            driver.compact_summary_reserve_tokens.* = compact_summary_reserve_tokens;
         }
         // 成本次闸:本 run 累计成本达预算 → 停,交互层询问是否继续(不自动续)。
         if (opts.cost_budget_usd) |budget| {
@@ -3074,16 +3078,17 @@ const TurnDriver = struct {
         // 阈值 null 时 = input context window * 0.8(逼近 context 上限才压缩,留出回复空间)。
         // **必须用 input context window(resolveMaxInputTokens,~200K),不是 output max_tokens(32K)**——
         // 否则正常工具调研刚读几个文件(20K+)就误触发压缩、丢掉原始问题(真机 bug)。
-        // 下限 MIN_AUTO_COMPACT_THRESHOLD:避免异常小值导致每 turn 都 compact。
+        // 下限 MIN_AUTO_COMPACT_THRESHOLD:避免异常小值导致每 turn 都 compact;下限不高于 blocking limit。
         const synthetic_user_input = if (turns == 0) opts.synthetic_user_input else null;
         const model_switch_compact = if (turns == 0) opts.model_switch_compact else null;
+        var previous_model_compact_outcome: AutoCompactOutcome = .not_needed;
         if (fast_action == null) if (model_switch_compact) |msc| {
             if (model_switch.needsCompact(
                 .{ .model = msc.previous_model, .context_window = msc.previous_context_window },
                 .{ .model = provider.model(), .context_window = msc.current_context_window },
                 msc.previous_provider != null,
             )) {
-                const previous_model_compact_outcome = try runAutoCompactControlled(
+                previous_model_compact_outcome = try runAutoCompactControlled(
                     conversation,
                     provider,
                     effective_system_prompt,
@@ -3105,12 +3110,12 @@ const TurnDriver = struct {
                     allocator,
                     opts.tasks,
                     permission_ctx.hooks,
-                    &driver.compact_history,
+                    &compact_summary_reserve_tokens,
                     opts.request_gate,
                     opts.abort,
                     opts.goal_meter,
                     opts.compaction_control,
-                    .automatic,
+                    false,
                 );
                 if (compactStopReason(previous_model_compact_outcome, opts.abort)) |stop_reason| {
                     return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
@@ -3118,7 +3123,40 @@ const TurnDriver = struct {
             }
             msc.settled.* = true;
         };
-        var sampling_checked = false;
+        if (fast_action == null and previous_model_compact_outcome != .skipped_no_savings) {
+            const pre_sampling_compact = try runAutoCompactControlled(
+                conversation,
+                provider,
+                effective_system_prompt,
+                opts.inject_user_context,
+                synthetic_user_input,
+                provider_tool_defs,
+                opts.model_override,
+                null,
+                opts.auto_compact_threshold,
+                opts.auto_compact_keep_recent,
+                "pre_sampling_pending_turn_threshold",
+                false,
+                backend,
+                sess,
+                trace_id,
+                depth,
+                turns + 1,
+                &context_warning_emitted,
+                allocator,
+                opts.tasks,
+                permission_ctx.hooks,
+                &compact_summary_reserve_tokens,
+                opts.request_gate,
+                opts.abort,
+                opts.goal_meter,
+                opts.compaction_control,
+                false,
+            );
+            if (compactStopReason(pre_sampling_compact, opts.abort)) |stop_reason| {
+                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
+            }
+        }
 
         log.info("agent", "turn {d}/{d} starting (msgs={d})", .{ turns + 1, opts.max_turns, conversation.messages.items.len });
 
@@ -3236,8 +3274,7 @@ const TurnDriver = struct {
         // 1+2. 构造当前这一轮的 API 请求并发送。若建连/收头阶段或 SSE error
         // 明确报 context-window-exceeded,按 Rust compact recovery 路径逐步删最老
         // history 后重试。同一 turn 内重试,不把恢复尝试计成新 turn。
-        var context_recovery = ContextRecoveryState{ .cap = @max(conversation.len(), 1), .numbers = driver.reported_window };
-        defer driver.reported_window = context_recovery.numbers;
+        var context_recovery = ContextRecoveryState{ .cap = @max(conversation.len(), 1) };
         if (fast_action == null) model_error.beginRequest();
         // Re-issues of this model request under `STREAM_RETRIES_PER_REQUEST`
         // (#461): a fresh allowance for every request, so an earlier turn's
@@ -3332,9 +3369,6 @@ const TurnDriver = struct {
             // against `model_override`, because a subagent shares its parent's
             // Provider and differs from it only by that field.
             .result_budget = toolResultBudget(provider, opts),
-            .tool_result_metrics = opts.tool_result_metrics,
-            .file_change_journal = opts.file_change_journal,
-            .additional_dirs = opts.additional_dirs,
             .agents = opts.agents,
             .parent_model = opts.parent_model,
             // 本 run 真会命名的模型及其收图能力——Read 的图片门控按 model_override 判,
@@ -3378,61 +3412,23 @@ const TurnDriver = struct {
             if (image_trim.remaining_over_cap > 0) {
                 log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, opts.image_request_bytes_cap });
             }
-            const notes = OptimizationNotes{ .harnessmm = harnessmm_enabled, .rsi = opts.rsi };
             const history_images: HistoryImages = if (provider.imageInput(opts.model_override).supported) .native else .omitted;
-            var api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, notes, history_images);
+            var api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
+                .harnessmm = harnessmm_enabled,
+                .rsi = opts.rsi,
+            }, history_images);
             defer freeApiMessages(&api_messages, allocator);
-            const estimate = try estimateApiRequest(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
-            context_recovery.pending_tokens = estimate.tokens;
-            if (!sampling_checked) {
-                sampling_checked = true;
-                const before_version = conversation.mutation_version;
-                const sampling_compact = try runAutoCompactControlled(
-                    conversation,
+            if (opts.request_gate) |gate| {
+                const max_input_tokens = serializedRequestInputTokenReserve(
+                    allocator,
                     provider,
+                    api_messages.items,
                     effective_system_prompt,
-                    opts.inject_user_context,
-                    synthetic_user_input,
                     provider_tool_defs,
                     opts.model_override,
-                    null,
-                    opts.auto_compact_threshold,
-                    opts.auto_compact_keep_recent,
-                    "pre_sampling_pending_turn_threshold",
-                    false,
-                    backend,
-                    sess,
-                    trace_id,
-                    depth,
-                    turns + 1,
-                    &context_warning_emitted,
-                    allocator,
-                    opts.tasks,
-                    permission_ctx.hooks,
-                    &driver.compact_history,
-                    opts.request_gate,
-                    opts.abort,
-                    opts.goal_meter,
-                    opts.compaction_control,
-                    .{ .pending = .{ .tokens = context_recovery.pending_tokens, .notes = notes } },
-                );
-                if (compactStopReason(sampling_compact, opts.abort)) |stop_reason| {
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
-                }
-                if (conversation.mutation_version != before_version) continue :request_recovery;
-            }
-            const window = context_recovery.admission(provider, opts.model_override);
-            if (checkContextBlockingLimit(window.pressure, opts.abort)) |stop_reason| {
-                if (stop_reason == .api_error) {
-                    const keep = forcedAutoCompactKeep() orelse opts.auto_compact_keep_recent;
-                    const reason: model_error.ContextWindow.Compaction = if (conversation.compactBoundary(keep) <= conversation.compact_boundary) .no_history else .insufficient;
-                    model_error.noteWindowDecision(context_recovery.windowDetail(if (context_recovery.compact_retries == 0) .local else .provider, window, reason));
-                }
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
-            }
-            if (opts.request_gate) |gate| {
+                ) catch std.math.maxInt(u64);
                 if (!gate.allowsRequest(.{
-                    .max_input_tokens = estimate.budget_reserve,
+                    .max_input_tokens = max_input_tokens,
                     // Resolved through the override like the estimate above it:
                     // an admission decision made against the parent's output cap
                     // admits or refuses a child request on the wrong number.
@@ -3576,7 +3572,7 @@ const TurnDriver = struct {
                         .allocator = allocator,
                         .tasks = opts.tasks,
                         .hookset = permission_ctx.hooks,
-                        .compact_history = &driver.compact_history,
+                        .summary_reserve_tokens = &compact_summary_reserve_tokens,
                         .request_gate = opts.request_gate,
                         .abort = opts.abort,
                         .goal_meter = opts.goal_meter,
@@ -3611,7 +3607,7 @@ const TurnDriver = struct {
                             .allocator = allocator,
                             .tasks = opts.tasks,
                             .hookset = permission_ctx.hooks,
-                            .compact_history = &driver.compact_history,
+                            .summary_reserve_tokens = &compact_summary_reserve_tokens,
                             .request_gate = opts.request_gate,
                             .abort = opts.abort,
                             .goal_meter = opts.goal_meter,
@@ -3913,7 +3909,7 @@ const TurnDriver = struct {
                 conversation.setUsageAnchor(@intCast(response_usage.promptTokens()));
                 // An accepted prompt is a measurement too: a stated cap below it
                 // was wrong (forget it), an observed bound below it was low (raise it).
-                switch (context_caps.noteAccepted(provider.endpointId(), opts.model_override orelse provider.model(), response_usage.promptTokens(), provider.maxTokensFor(opts.model_override))) {
+                switch (context_caps.noteAccepted(provider.endpointId(), opts.model_override orelse provider.model(), response_usage.promptTokens())) {
                     .invalidated => log.warnId("agent", rid, "learned context cap invalidated: server accepted {d} prompt tokens above its stated limit", .{response_usage.promptTokens()}),
                     .raised => log.debugId("agent", rid, "learned context cap raised to {d} accepted prompt tokens", .{response_usage.promptTokens()}),
                     .none => {},
@@ -4042,14 +4038,6 @@ const TurnDriver = struct {
                 prefetch.joinAll();
                 draft.clear();
                 visible_model_text_bytes = 0;
-                const window_numbers: error_class.ContextWindowNumbers = if (stream_context_window_exceeded) blk: {
-                    const frame = stream.contextWindowNumbers();
-                    break :blk if (frame.isEmpty()) provider.lastContextWindowNumbers() else frame;
-                } else .{};
-                if (stream_context_window_exceeded and !can_recover_context_error) {
-                    context_recovery.numbers = window_numbers;
-                    model_error.noteWindowDecision(context_recovery.windowDetail(.provider, context_recovery.admission(provider, opts.model_override), .not_evaluated));
-                }
                 if (can_recover_context_error) {
                     if (recoverContextWindowExceeded(.{
                         .conversation = conversation,
@@ -4059,7 +4047,10 @@ const TurnDriver = struct {
                         .synthetic_user_input = synthetic_user_input,
                         .tool_defs = provider_tool_defs,
                         .model_override = opts.model_override,
-                        .numbers = window_numbers,
+                        .numbers = blk: {
+                            const from_frame = stream.contextWindowNumbers();
+                            break :blk if (from_frame.isEmpty()) provider.lastContextWindowNumbers() else from_frame;
+                        },
                         .keep_recent = opts.auto_compact_keep_recent,
                         .backend = backend,
                         .sess = sess,
@@ -4071,7 +4062,7 @@ const TurnDriver = struct {
                         .allocator = allocator,
                         .tasks = opts.tasks,
                         .hookset = permission_ctx.hooks,
-                        .compact_history = &driver.compact_history,
+                        .summary_reserve_tokens = &compact_summary_reserve_tokens,
                         .request_gate = opts.request_gate,
                         .abort = opts.abort,
                         .goal_meter = opts.goal_meter,
@@ -4908,9 +4899,6 @@ const TurnDriver = struct {
             // against the window of the model this run will actually name, not
             // the parent's.
             .result_budget = toolResultBudget(provider, opts),
-            .tool_result_metrics = opts.tool_result_metrics,
-            .file_change_journal = opts.file_change_journal,
-            .additional_dirs = opts.additional_dirs,
             .agents = opts.agents,
             .parent_model = opts.parent_model,
             // 本 run 真会命名的模型及其收图能力——Read 的图片门控按 model_override 判,
@@ -5494,12 +5482,12 @@ const TurnDriver = struct {
             allocator,
             opts.tasks,
             permission_ctx.hooks,
-            &driver.compact_history,
+            &compact_summary_reserve_tokens,
             opts.request_gate,
             opts.abort,
             opts.goal_meter,
             opts.compaction_control,
-            .automatic,
+            false,
         );
         if (compactStopReason(post_tool_compact, opts.abort)) |stop_reason| {
             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls }) };
@@ -5818,7 +5806,7 @@ fn estimateNextRequestTokens(
     // 冷路径(首轮/后端不报 usage/前缀被 compact 改写):序列化真实下一请求做全量估算。
     var api_messages = try buildApiMessages(conversation, allocator, inject_user_context, synthetic_user_input);
     defer freeApiMessages(&api_messages, allocator);
-    return (try estimateApiRequest(allocator, provider, api_messages.items, system_prompt, tool_defs, model_override)).tokens;
+    return estimateApiRequestTokens(allocator, provider, api_messages.items, system_prompt, tool_defs, model_override);
 }
 
 /// 单条消息的 token 估算(usage 锚点后缀用):text/tool_use/tool_result 各 block
@@ -5826,6 +5814,7 @@ fn estimateNextRequestTokens(
 fn estimateMessageTokens(m: msg.Message) usize {
     var total: usize = 8; // message 信封(role/content 括号)
     for (m.blocks) |b| {
+        if (b == .unknown) continue;
         total += 12; // block 信封(type/id 等字段)
         switch (b) {
             .text => |t| total += Conversation.estimateTokens(t),
@@ -5843,6 +5832,7 @@ fn estimateMessageTokens(m: msg.Message) usize {
             // 按密文字节。密文没有可本地推断的 token 数,取保守常量高估——
             // auto-compact 宁可早触发,绝不因低估爆窗口(与图像同一取向)。
             .reasoning_item => total += conversation_mod.REASONING_ITEM_TOKEN_ESTIMATE,
+            .unknown => unreachable,
         }
     }
     return total;
@@ -5940,11 +5930,23 @@ fn serializeForEstimation(
     return .{ .body = body, .image_tokens = image_tokens };
 }
 
-const RequestEstimate = struct {
-    tokens: usize,
-    budget_reserve: u64,
-};
+fn estimateApiRequestTokens(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    messages: []const types.ApiMessage,
+    system_prompt: ?[]const u8,
+    tool_defs: []const json_mod.ToolDefinition,
+    model_override: ?[]const u8,
+) !usize {
+    const est = try serializeForEstimation(allocator, provider, messages, system_prompt, tool_defs, model_override);
+    defer allocator.free(est.body);
+    return Conversation.estimateTokens(est.body) +| @as(usize, @intCast(est.image_tokens));
+}
 
+/// Conservative request-local input reserve used by the paid evaluation gate.
+/// Freeze both independent estimates: twice the calibrated local tokenizer
+/// estimate, or one token per two serialized UTF-8 bytes, whichever is larger.
+/// The fixed margin covers provider-side chat framing absent from the JSON.
 pub fn serializedRequestInputTokenReserve(
     allocator: std.mem.Allocator,
     provider: provider_mod.Provider,
@@ -5953,22 +5955,17 @@ pub fn serializedRequestInputTokenReserve(
     tool_defs: []const json_mod.ToolDefinition,
     model_override: ?[]const u8,
 ) !u64 {
-    return (try estimateApiRequest(allocator, provider, messages, system_prompt, tool_defs, model_override)).budget_reserve;
-}
-
-fn estimateApiRequest(
-    allocator: std.mem.Allocator,
-    provider: provider_mod.Provider,
-    messages: []const types.ApiMessage,
-    system_prompt: ?[]const u8,
-    tool_defs: []const json_mod.ToolDefinition,
-    model_override: ?[]const u8,
-) !RequestEstimate {
+    // 图像经估算投影(serializeForEstimation):按 IMAGE_TOKEN_ESTIMATE 计入 estimated
+    // (随 doubled 一起获得 2x 预留),不按 base64 字节计——否则一张图就把预留推到
+    // ~百万 token,request_gate 必拒。byte_reserve 的 floor 相应基于投影后 body:
+    // provider 按 token 计费(base64 字节不进 tokenizer 语义),图的预留由
+    // IMAGE_TOKEN_ESTIMATE*2(≈2x 缩放上限)承担,不再由 wire 字节 floor 承担。
     const est = try serializeForEstimation(allocator, provider, messages, system_prompt, tool_defs, model_override);
     defer allocator.free(est.body);
-    const tokens = Conversation.estimateTokens(est.body) +| @as(usize, @intCast(est.image_tokens));
+    const estimated = @as(u64, @intCast(Conversation.estimateTokens(est.body))) +| est.image_tokens;
+    const doubled_estimate = estimated *| 2;
     const byte_reserve = (@as(u64, @intCast(est.body.len)) +| 1) / 2;
-    return .{ .tokens = tokens, .budget_reserve = @max(@as(u64, tokens) *| 2, byte_reserve) +| 4096 };
+    return @max(doubled_estimate, byte_reserve) +| 4096;
 }
 
 /// Provider-neutral identity of the exact AgentLoop request IR. Concrete
@@ -6026,11 +6023,6 @@ fn estimateNextRequestTokensOrFallback(
     };
 }
 
-const CompactHistory = struct {
-    reserve: usize = 0,
-    skipped_version: ?u64 = null,
-};
-
 const AutoCompactOutcome = enum {
     not_needed,
     compacted,
@@ -6076,11 +6068,13 @@ fn serializeToolSchemasForCache(
 
 fn toolResultBudget(provider: provider_mod.Provider, opts: Options) result_budget_mod.Budget {
     const window = provider.maxInputTokensFor(opts.model_override);
-    const bounded = context_caps.boundedInputTokens(window, provider, opts.model_override);
-    return result_budget_mod.Budget.fromModel(bounded);
+    return result_budget_mod.Budget.fromModel(context_caps.boundedInputTokens(window, provider, opts.model_override));
 }
 
-/// Compaction pressure includes the input cap learned on this endpoint.
+/// Pressure for the model a request will actually name, bounded by any wall
+/// learned on this endpoint (core.context_caps). Every threshold in this file
+/// must come from here, never from `ContextPressure.fromModel` directly, or a
+/// learned cap silently stops applying to that one check.
 fn pressureFor(
     provider: provider_mod.Provider,
     model_override: ?[]const u8,
@@ -6088,11 +6082,10 @@ fn pressureFor(
     request_tokens: usize,
 ) context_pressure_mod.ContextPressure {
     const model = model_override orelse provider.model();
-    const output = provider.maxTokensFor(model_override);
-    const learned = context_caps.learnedInputCap(provider.endpointId(), model, output);
+    const learned = context_caps.learnedInputCap(provider.endpointId(), model);
     return context_pressure_mod.ContextPressure.fromModelWithCap(
         provider.maxInputTokensFor(model_override),
-        output,
+        provider.maxTokensFor(model_override),
         configured_threshold,
         request_tokens,
         if (learned) |cap| @intCast(@min(cap, @as(u64, std.math.maxInt(usize)))) else null,
@@ -6107,41 +6100,6 @@ const ContextRecoveryState = struct {
     cap: usize,
     /// Compaction retries spent this turn (see CONTEXT_RECOVERY_COMPACT_RETRIES).
     compact_retries: u32 = 0,
-    numbers: error_class.ContextWindowNumbers = .{},
-    pending_tokens: usize = 0,
-
-    const Admission = struct {
-        pressure: context_pressure_mod.ContextPressure,
-        cached_limit: ?model_error.ContextWindow.Limit,
-    };
-
-    fn admission(self: ContextRecoveryState, provider: provider_mod.Provider, model: ?[]const u8) Admission {
-        const output = provider.maxTokensFor(model);
-        const current = self.numbers.inputCap(output);
-        const cached = if (current == null) context_caps.reportedProfileLimit(provider, model) else null;
-        const cap = current orelse if (cached) |limit| limit.inputCap(output) else null;
-        const pressure = context_pressure_mod.ContextPressure.fromModelWithCap(
-            provider.maxInputTokensFor(model),
-            output,
-            null,
-            self.pending_tokens,
-            if (cap) |n| std.math.lossyCast(usize, n) else null,
-        );
-        return .{
-            .pressure = pressure,
-            .cached_limit = if (cap == pressure.effective_context_window) cached else null,
-        };
-    }
-
-    fn windowDetail(self: ContextRecoveryState, origin: model_error.ContextWindow.Origin, decision: Admission, compaction: model_error.ContextWindow.Compaction) model_error.ContextWindow {
-        return .{
-            .origin = origin,
-            .estimated_input_tokens = self.pending_tokens,
-            .blocking_limit = decision.pressure.blocking_limit,
-            .compaction = compaction,
-            .server_limit = self.numbers.serverLimit() orelse if (origin == .local) decision.cached_limit else null,
-        };
-    }
 };
 
 /// How many times one turn may answer a rejection with a summary compaction
@@ -6171,7 +6129,7 @@ const RecoveryArgs = struct {
     allocator: std.mem.Allocator,
     tasks: ?*@import("task_store.zig").TaskStore,
     hookset: ?*const hooks_mod.HookSet,
-    compact_history: ?*CompactHistory,
+    summary_reserve_tokens: ?*usize,
     request_gate: ?request_gate_mod.Gate,
     abort: ?*const AbortSignal,
     goal_meter: ?*@import("metacodes-guard").core.goal.Meter,
@@ -6200,18 +6158,6 @@ const RecoveryArgs = struct {
 /// original task statement dropped with no summary.
 fn recoverContextWindowExceeded(args: RecoveryArgs) ?StopReason {
     const st = args.state;
-    if (!args.numbers.isEmpty()) st.numbers = args.numbers;
-    const recovered = tryRecoverContextWindow(args);
-    if (recovered == .api_error and !(if (args.abort) |signal| signal.isAborted() else false)) {
-        const keep = forcedAutoCompactKeep() orelse args.keep_recent;
-        const reason: model_error.ContextWindow.Compaction = if (args.conversation.compactBoundary(keep) <= args.conversation.compact_boundary) .no_history else if (st.compact_retries > 0) .insufficient else .not_evaluated;
-        model_error.noteWindowDecision(st.windowDetail(.provider, st.admission(args.provider, args.model_override), reason));
-    }
-    return recovered;
-}
-
-fn tryRecoverContextWindow(args: RecoveryArgs) ?StopReason {
-    const st = args.state;
     st.attempts += 1;
     if (st.attempts > st.cap) {
         log.err("agent", "context-window recovery exhausted turn={d} attempts={d}", .{ args.turn_number, st.attempts });
@@ -6225,23 +6171,26 @@ fn tryRecoverContextWindow(args: RecoveryArgs) ?StopReason {
 
     // 1. Measure the wall.
     const anchor_before = conversation.usageAnchor();
-    const local_estimate = st.pending_tokens;
+    const local_estimate = estimateNextRequestTokensOrFallback(args.allocator, provider, conversation, args.system_prompt, args.inject_user_context, args.synthetic_user_input, args.tool_defs, args.model_override);
+    const server_cap = args.numbers.inputCap(assumed_completion);
     const server_actual = args.numbers.inputActual(assumed_completion);
-    const limit = args.numbers.serverLimit();
-    const measurement: context_caps.Measurement = if (limit) |l|
-        .reported(l, args.numbers.completion orelse assumed_completion)
-    else
-        .{ .observed = if (anchor_before) |a| a.context_tokens else local_estimate };
-    const learn = context_caps.learn(endpoint, model, measurement);
+    const input_cap: u64 = server_cap orelse blk: {
+        // No numbers: the last accepted size is a lower bound any backend
+        // provides; a cold session only has its own estimate of what it sent.
+        if (anchor_before) |a| break :blk @intCast(a.context_tokens);
+        break :blk @intCast(local_estimate);
+    };
+    const source: context_caps.Source = if (server_cap != null) .server_message else .observed;
+    const learn = context_caps.learnInputCap(endpoint, model, input_cap, source);
     const pressure = pressureFor(provider, args.model_override, null, local_estimate);
-    log.warn("agent", "context window exceeded turn={d} attempt={d} model={s} server_limit={?d} server_actual={?d} input_cap={?d} cap_source={s} learn={s} anchor={?d} local_estimate={d} catalog_effective={d} effective={d} auto_threshold={d}", .{
+    log.warn("agent", "context window exceeded turn={d} attempt={d} model={s} server_limit={?d} server_actual={?d} input_cap={d} cap_source={s} learn={s} anchor={?d} local_estimate={d} catalog_effective={d} effective={d} auto_threshold={d}", .{
         args.turn_number,
         st.attempts,
         model,
-        if (limit) |l| l.tokens else null,
+        server_cap,
         server_actual,
-        pressure.learned_input_cap,
-        @tagName(measurement),
+        input_cap,
+        source.label(),
         @tagName(learn),
         if (anchor_before) |a| @as(?usize, a.context_tokens) else null,
         local_estimate,
@@ -6250,7 +6199,9 @@ fn tryRecoverContextWindow(args: RecoveryArgs) ?StopReason {
         pressure.auto_compact_threshold,
     });
 
-    if (server_actual) |actual| conversation.setUsageAnchor(@intCast(actual));
+    // 2. Mark full: what was just sent is at least the wall.
+    const rejected_size: usize = @intCast(@max(server_actual orelse 0, input_cap));
+    conversation.setUsageAnchor(@max(rejected_size, 1));
 
     // 3. Summary compaction, once per turn.
     if (st.compact_retries < CONTEXT_RECOVERY_COMPACT_RETRIES) {
@@ -6277,15 +6228,15 @@ fn tryRecoverContextWindow(args: RecoveryArgs) ?StopReason {
             args.allocator,
             args.tasks,
             args.hookset,
-            args.compact_history,
+            args.summary_reserve_tokens,
             args.request_gate,
             args.abort,
             args.goal_meter,
             args.control,
-            .automatic,
+            false,
         ) catch |err| {
             log.err("agent", "context-window recovery compaction failed turn={d}: {s}", .{ args.turn_number, @errorName(err) });
-
+            noteUnrecoveredContextWindow(args.abort);
             return .api_error;
         };
         switch (outcome) {
@@ -6296,6 +6247,7 @@ fn tryRecoverContextWindow(args: RecoveryArgs) ?StopReason {
             .budget => return .budget,
             .refused => return .api_error,
             .api_error => {
+                noteUnrecoveredContextWindow(args.abort);
                 return .api_error;
             },
             // Nothing droppable (active window already ≤ keep_recent) or the
@@ -6308,7 +6260,7 @@ fn tryRecoverContextWindow(args: RecoveryArgs) ?StopReason {
     // The rejection stands, bounded at one compaction per turn (issue #430).
     if (args.control != null) {
         log.err("agent", "context-window recovery exhausted turn={d}: compaction could not make the request fit and trimming is disabled for durable state", .{args.turn_number});
-
+        noteUnrecoveredContextWindow(args.abort);
         return .api_error;
     }
 
@@ -6335,6 +6287,16 @@ fn tryRecoverContextWindow(args: RecoveryArgs) ?StopReason {
         .cause = "context_window_exceeded_trim",
     } });
     return null;
+}
+
+/// The Run is about to stop because the context window still refuses the
+/// request. A recovery summary request may have succeeded in between and
+/// cleared the rejection the Run will report; say what actually stopped it.
+fn noteUnrecoveredContextWindow(abort: ?*const AbortSignal) void {
+    if (abort) |signal| if (signal.isAborted()) return;
+    model_error.noteContextWindowUnrecovered(
+        "The request exceeds the model's context window and automatic compaction could not make it fit.",
+    );
 }
 
 const DurableRecovery = enum {
@@ -6389,12 +6351,12 @@ fn recoverDurableCapacity(args: RecoveryArgs) DurableRecovery {
         args.allocator,
         args.tasks,
         args.hookset,
-        args.compact_history,
+        args.summary_reserve_tokens,
         args.request_gate,
         args.abort,
         args.goal_meter,
         args.control,
-        .durable_recovery,
+        true,
     ) catch |err| {
         log.err("agent", "durable-capacity compaction failed turn={d}: {s}", .{ args.turn_number, @errorName(err) });
         control.abandonDeferred();
@@ -6516,7 +6478,7 @@ fn runAutoCompactIfNeeded(
     allocator: std.mem.Allocator,
     tasks: ?*@import("task_store.zig").TaskStore,
     hookset: ?*const hooks_mod.HookSet,
-    compact_history: ?*CompactHistory,
+    summary_reserve_tokens: ?*usize,
     request_gate: ?request_gate_mod.Gate,
     abort: ?*const AbortSignal,
     goal_meter: ?*@import("metacodes-guard").core.goal.Meter,
@@ -6543,12 +6505,12 @@ fn runAutoCompactIfNeeded(
         allocator,
         tasks,
         hookset,
-        compact_history,
+        summary_reserve_tokens,
         request_gate,
         abort,
         goal_meter,
         null,
-        .automatic,
+        false,
     );
 }
 
@@ -6600,14 +6562,13 @@ fn runAutoCompactControlled(
     allocator: std.mem.Allocator,
     tasks: ?*@import("task_store.zig").TaskStore,
     hookset: ?*const hooks_mod.HookSet,
-    compact_history: ?*CompactHistory,
+    summary_reserve_tokens: ?*usize,
     request_gate: ?request_gate_mod.Gate,
     abort: ?*const AbortSignal,
     goal_meter: ?*@import("metacodes-guard").core.goal.Meter,
     control: ?compaction_control.Control,
-    check: union(enum) { automatic, durable_recovery, pending: struct { tokens: usize, notes: OptimizationNotes } },
+    durable_recovery: bool,
 ) !AutoCompactOutcome {
-    const durable_recovery = check == .durable_recovery;
     var outcome: AutoCompactOutcome = .not_needed;
     // Durable pressure is the owner's to declare: it deferred the pending
     // request (durable_recovery), or it asks at this boundary.
@@ -6621,20 +6582,15 @@ fn runAutoCompactControlled(
     else
         requested_cause;
 
-    var request_tokens_before = if (check == .pending and conversation.usageAnchor() == null)
-        check.pending.tokens
-    else
-        estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
-    if (check == .pending) request_tokens_before = @max(request_tokens_before, check.pending.tokens);
+    var request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
     var pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
     emitContextWarningIfNeeded(backend, sess, pressure, context_warning_emitted);
-    // 正常:auto=max(formula, 32K floor);micro=其下一档。强制旋钮(仅测试/power-user)存在时,
+    // 正常:auto=min(max(formula, 32K floor), blocking limit);micro=其下一档,不高于 auto。强制旋钮(仅测试/power-user)存在时,
     // auto/micro 一起钉到强制值——让短对话也能触发真实 summary 压缩+投影。一次 getenv,不在热路径重复读。
     const forced_threshold = forcedAutoCompactThreshold();
-    const auto_threshold: usize = forced_threshold orelse
-        @max(pressure.auto_compact_threshold, MIN_AUTO_COMPACT_THRESHOLD);
+    const auto_threshold: usize = forced_threshold orelse autoCompactThreshold(pressure);
     const micro_threshold = forced_threshold orelse
-        @max(@min(pressure.warning_threshold, auto_threshold), MIN_AUTO_COMPACT_THRESHOLD);
+        @min(@max(@min(pressure.warning_threshold, auto_threshold), MIN_AUTO_COMPACT_THRESHOLD), auto_threshold);
     // Both tool-result passes rewrite committed history in place. A
     // durable-state owner admits durable changes only through the kernel's
     // guarded commit, so with a control installed they do not run; the
@@ -6663,7 +6619,7 @@ fn runAutoCompactControlled(
         }
     }
 
-    if (forced or durable_pressure or request_tokens_before >= auto_threshold or (check == .pending and pressure.isAtBlockingLimit())) {
+    if (forced or durable_pressure or request_tokens_before >= auto_threshold) {
         // PreCompact hook(压缩前):喂 {trigger, active_msgs, tokens},side-effect(如存盘/记忆快照),非阻塞。
         if (hookset) |hs| if (hs.hasPreCompact()) {
             const pre_json = std.fmt.allocPrint(allocator, "{{\"hook_event_name\":\"PreCompact\",\"trigger\":\"{s}\",\"active_messages\":{d},\"tokens\":{d}}}", .{ trigger_cause, conversation.activeMessages().len, request_tokens_before }) catch null;
@@ -6677,11 +6633,9 @@ fn runAutoCompactControlled(
         const eff_keep_recent = forcedAutoCompactKeep() orelse keep_recent;
         if (conversation.compactBoundary(eff_keep_recent) <= conversation.compact_boundary) {
             if (durable_pressure) if (control) |c| c.settle(.durable_capacity, .nothing_to_compact);
-            return outcome;
+            if (forced or durable_recovery) return outcome;
+            return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
         }
-        if (!durable_pressure) if (compact_history) |history| {
-            if (history.skipped_version == conversation.mutation_version) return .skipped_no_savings;
-        };
         // 任务锚:进行中的任务确定性追加到摘要尾(压缩有损,闭环纪律硬保底)。
         const task_anchor: ?[]u8 = if (tasks) |ts| compact_summary.buildTaskAnchor(allocator, ts) else null;
         defer if (task_anchor) |a| allocator.free(a);
@@ -6713,17 +6667,8 @@ fn runAutoCompactControlled(
             tool_defs: []const json_mod.ToolDefinition,
             model_override: ?[]const u8,
 
-            pending: ?struct { live: *const Conversation, tokens: usize, notes: OptimizationNotes },
-
             fn estimate(raw: *anyopaque, value: *const Conversation) usize {
                 const self: *@This() = @ptrCast(@alignCast(raw));
-                if (self.pending) |pending| {
-                    if (value == pending.live) return pending.tokens;
-                    var messages = buildApiMessagesWithFeatures(value, self.allocator, self.inject_user_context, self.synthetic_user_input, pending.notes, if (self.provider.imageInput(self.model_override).supported) .native else .omitted) catch return std.math.maxInt(usize);
-                    defer freeApiMessages(&messages, self.allocator);
-                    const size = estimateApiRequest(self.allocator, self.provider, messages.items, self.system_prompt, self.tool_defs, self.model_override) catch return std.math.maxInt(usize);
-                    return size.tokens;
-                }
                 return estimateNextRequestTokensOrFallback(
                     self.allocator,
                     self.provider,
@@ -6737,7 +6682,6 @@ fn runAutoCompactControlled(
             }
         };
         var estimate_ctx = EstimateContext{
-            .pending = if (check == .pending) .{ .live = conversation, .tokens = check.pending.tokens, .notes = check.pending.notes } else null,
             .allocator = allocator,
             .provider = provider,
             .system_prompt = system_prompt,
@@ -6753,9 +6697,6 @@ fn runAutoCompactControlled(
             controlled_commit = .{ .control = c };
             c.begin(trigger);
         }
-        var summary_failure: model_error.Capture = .{};
-        const summary_scope = model_error.Scope.enter(&summary_failure);
-        defer summary_scope.exit();
         const report = compact_kernel.run(
             allocator,
             conversation,
@@ -6775,7 +6716,7 @@ fn runAutoCompactControlled(
                 },
                 .minimum_saved_percent = COMPACT_MIN_SAVED_PERCENT,
                 .minimum_summary_reserve_tokens = if (compact_with == null)
-                    if (compact_history) |reserve| reserve.reserve else 0
+                    if (summary_reserve_tokens) |reserve| reserve.* else 0
                 else
                     0,
                 .request_gate = request_gate,
@@ -6827,22 +6768,20 @@ fn runAutoCompactControlled(
                 return .refused;
             },
             .no_change => {
-                if (report.summary_request != null) {
-                    if (compact_history) |history| history.skipped_version = conversation.mutation_version;
-                }
                 if (compact_with == null and report.summary_request != null) {
-                    if (compact_history) |reserve|
-                        reserve.reserve = @max(reserve.reserve, report.summary_overhead_tokens);
+                    if (summary_reserve_tokens) |reserve|
+                        reserve.* = @max(reserve.*, report.summary_overhead_tokens);
                 }
-                const active_reserve = if (compact_history) |reserve| reserve.reserve else 0;
+                const active_reserve = if (summary_reserve_tokens) |reserve| reserve.* else 0;
                 log.warn("agent", "auto-compact skipped: summary savings below {d}% before_tokens={d} after_tokens={d} summary_reserve_tokens={d} paid_request={} cause={s}", .{ COMPACT_MIN_SAVED_PERCENT, report.before_tokens, report.after_tokens, active_reserve, report.summary_request != null, trigger_cause });
-                outcome = .skipped_no_savings;
                 compact_lifecycle_outcome = "no_change";
+                if (forced or durable_recovery) return .skipped_no_savings;
+                return checkContextBlockingLimit(pressure, .skipped_no_savings, trigger_cause, abort);
             },
             .compacted, .degraded => {
                 compact_lifecycle_outcome = if (report.outcome == .compacted) "compacted" else "degraded";
                 if (compact_with == null) {
-                    if (compact_history) |reserve| reserve.reserve = 0;
+                    if (summary_reserve_tokens) |reserve| reserve.* = 0;
                 }
                 // PostCompact hook(压缩后):喂 {trigger, summary},其 additionalContext 拼进投影摘要
                 // → 模型下轮读得到(条目 I 的挂载点:重注入 active skill/MCP)。非阻塞。
@@ -6878,8 +6817,6 @@ fn runAutoCompactControlled(
         }
     }
 
-    if (outcome == .skipped_no_savings) return outcome;
-
     if (pressure.isAtBlockingLimit()) {
         if (in_place_reduction) {
             var reduced = result_projection.microcompactToolResultsByRecentResults(conversation, 0);
@@ -6904,12 +6841,27 @@ fn runAutoCompactControlled(
             }
         }
     }
-    return outcome;
+    // A forced recovery already paid for its compaction; the retry the
+    // caller is about to make is the real test, not this local model
+    // (whose learned cap may be a small observed lower bound).
+    if (forced and outcome == .compacted) return outcome;
+    return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
 }
 
-fn checkContextBlockingLimit(pressure: context_pressure_mod.ContextPressure, abort: ?*const AbortSignal) ?StopReason {
-    if (!pressure.isAtBlockingLimit()) return null;
-    if (abort) |signal| if (signal.isAborted()) return stopReasonForAbort(signal);
+fn autoCompactThreshold(pressure: context_pressure_mod.ContextPressure) usize {
+    return @min(@max(pressure.auto_compact_threshold, MIN_AUTO_COMPACT_THRESHOLD), pressure.blocking_limit);
+}
+
+fn checkContextBlockingLimit(
+    pressure: context_pressure_mod.ContextPressure,
+    outcome: AutoCompactOutcome,
+    cause: []const u8,
+    abort: ?*const AbortSignal,
+) AutoCompactOutcome {
+    if (!pressure.isAtBlockingLimit()) return outcome;
+    if (abort) |signal| if (signal.isAborted()) return .aborted;
+    log.err("agent", "context blocking limit reached: tokens={d} blocking_limit={d} raw_window={d} effective_window={d} cause={s}", .{ pressure.current_context_tokens, pressure.blocking_limit, pressure.raw_context_window, pressure.effective_context_window, cause });
+    model_error.noteContextWindowUnrecovered("The estimated request size reached the local context blocking limit.");
     return .api_error;
 }
 
@@ -7437,14 +7389,14 @@ test "estimateNextRequestTokens serializes the actual next Anthropic request" {
             @as(u64, @intCast(Conversation.estimateTokens(body))) * 2,
             (@as(u64, @intCast(body.len)) + 1) / 2,
         ) + 4096,
-        (try estimateApiRequest(
+        try serializedRequestInputTokenReserve(
             a,
             provider,
             api.items,
             "system prompt text",
             &tool_defs,
             "override-model",
-        )).budget_reserve,
+        ),
     );
     try std.testing.expect(std.mem.indexOf(u8, body, "synthetic steering text") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "override-model") != null);
@@ -7872,7 +7824,7 @@ test "issue #430: with a compaction control no in-place tool-result reduction re
     const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
     const version = c.mutation_version;
     var recorder = compaction_control.Recorder{};
-    const outcome = try runAutoCompactControlled(&c, provider, system_prompt, null, null, &.{}, null, null, null, 2, "post_tool_follow_up_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), .automatic);
+    const outcome = try runAutoCompactControlled(&c, provider, system_prompt, null, null, &.{}, null, null, null, 2, "post_tool_follow_up_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), false);
     // Nothing ran: no clearing, no truncation, no compaction attempt.
     try std.testing.expectEqual(AutoCompactOutcome.not_needed, outcome);
     try std.testing.expectEqual(@as(u32, 0), cap.projections);
@@ -8167,7 +8119,7 @@ test "auto-compact feeds realized summary overhead back into retry preview" {
     };
     var dummy: u8 = 0;
     const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
-    var compact_history: CompactHistory = .{};
+    var summary_reserve_tokens: usize = 0;
 
     const first = try runAutoCompactIfNeeded(
         &c,
@@ -8191,14 +8143,14 @@ test "auto-compact feeds realized summary overhead back into retry preview" {
         a,
         null,
         null,
-        &compact_history,
+        &summary_reserve_tokens,
         null,
         null,
         null,
     );
     try std.testing.expectEqual(AutoCompactOutcome.skipped_no_savings, first);
     try std.testing.expectEqual(@as(u32, 1), provider_state.compact_request_count);
-    try std.testing.expect(compact_history.reserve > 0);
+    try std.testing.expect(summary_reserve_tokens > 0);
 
     const second = try runAutoCompactIfNeeded(
         &c,
@@ -8222,7 +8174,7 @@ test "auto-compact feeds realized summary overhead back into retry preview" {
         a,
         null,
         null,
-        &compact_history,
+        &summary_reserve_tokens,
         null,
         null,
         null,
@@ -8372,7 +8324,7 @@ test "issue #430: a compaction control sees every attempt and its refusal keeps 
         try compactionControlFixture(a, &c);
         var provider_state = TestProviderState{ .allocator = a, .compact_summary_response = "small summary", .max_input_tokens = 200_000, .max_tokens = 32_000 };
         var recorder = compaction_control.Recorder{};
-        const outcome = try runAutoCompactControlled(&c, testProvider(&provider_state), null, null, null, &.{}, null, null, 32_000, 2, "post_tool_follow_up_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), .automatic);
+        const outcome = try runAutoCompactControlled(&c, testProvider(&provider_state), null, null, null, &.{}, null, null, 32_000, 2, "post_tool_follow_up_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), false);
         try std.testing.expectEqual(AutoCompactOutcome.compacted, outcome);
         try std.testing.expectEqual(@as(u32, 1), recorder.begins);
         try std.testing.expectEqual(@as(u32, 1), recorder.allow_calls);
@@ -8388,7 +8340,7 @@ test "issue #430: a compaction control sees every attempt and its refusal keeps 
         const version = c.mutation_version;
         var provider_state = TestProviderState{ .allocator = a, .compact_summary_response = "small summary", .max_input_tokens = 200_000, .max_tokens = 32_000 };
         var recorder = compaction_control.Recorder{ .allow = false };
-        const outcome = try runAutoCompactControlled(&c, testProvider(&provider_state), null, null, null, &.{}, null, null, 32_000, 2, "post_tool_follow_up_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), .automatic);
+        const outcome = try runAutoCompactControlled(&c, testProvider(&provider_state), null, null, null, &.{}, null, null, 32_000, 2, "post_tool_follow_up_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), false);
         // A refusal is the owner's terminal, never reported as a cancellation.
         try std.testing.expectEqual(AutoCompactOutcome.refused, outcome);
         try std.testing.expectEqual(@as(u32, 1), recorder.not_committed);
@@ -8405,7 +8357,7 @@ test "issue #430: a compaction control sees every attempt and its refusal keeps 
         try compactionControlFixture(a, &c);
         var provider_state = TestProviderState{ .allocator = a, .compact_summary_response = "small summary", .max_input_tokens = 2_000_000, .max_tokens = 32_000 };
         var recorder = compaction_control.Recorder{ .wants = true };
-        const outcome = try runAutoCompactControlled(&c, testProvider(&provider_state), null, null, null, &.{}, null, null, null, 2, "pre_sampling_pending_turn_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), .automatic);
+        const outcome = try runAutoCompactControlled(&c, testProvider(&provider_state), null, null, null, &.{}, null, null, null, 2, "pre_sampling_pending_turn_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), false);
         try std.testing.expectEqual(AutoCompactOutcome.compacted, outcome);
         try std.testing.expectEqual(compaction_control.Trigger.durable_capacity, recorder.last_trigger.?);
         try std.testing.expectEqual(@as(u32, 1), recorder.committed);
@@ -8414,7 +8366,7 @@ test "issue #430: a compaction control sees every attempt and its refusal keeps 
         defer small.deinit();
         try small.appendText(.user, "one");
         var nothing = compaction_control.Recorder{ .wants = true };
-        const none = try runAutoCompactControlled(&small, testProvider(&provider_state), null, null, null, &.{}, null, null, null, 2, "pre_sampling_pending_turn_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, nothing.control(), .automatic);
+        const none = try runAutoCompactControlled(&small, testProvider(&provider_state), null, null, null, &.{}, null, null, null, 2, "pre_sampling_pending_turn_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, nothing.control(), false);
         try std.testing.expectEqual(AutoCompactOutcome.not_needed, none);
         try std.testing.expectEqual(@as(u32, 0), nothing.begins);
         try std.testing.expectEqual(@as(u32, 1), nothing.nothing);
@@ -8455,7 +8407,7 @@ test "issue #430: a refused replacement and an abandoned deferral end the Run as
                 .allocator = alloc,
                 .tasks = null,
                 .hookset = null,
-                .compact_history = null,
+                .summary_reserve_tokens = null,
                 .request_gate = null,
                 .abort = null,
                 .goal_meter = null,
@@ -8790,79 +8742,6 @@ const ContextRecoveryFixture = struct {
     };
 };
 
-test "context-window admission blocks the exact threshold and reserves output only for total limits" {
-    var fake = ContextRecoveryFixture.FakeProvider{ .allocator = std.testing.allocator };
-    const provider = fake.provider();
-    var state = ContextRecoveryState{ .cap = 1, .pending_tokens = 164_999 };
-    try std.testing.expect(!state.admission(provider, null).pressure.isAtBlockingLimit());
-    state.pending_tokens += 1;
-    try std.testing.expect(state.admission(provider, null).pressure.isAtBlockingLimit());
-    state.numbers = .{ .total_limit = 100_000 };
-    try std.testing.expectEqual(@as(usize, 65_000), state.admission(provider, null).pressure.blocking_limit);
-    state.numbers = .{ .input_limit = 100_000 };
-    try std.testing.expectEqual(@as(usize, 97_000), state.admission(provider, null).pressure.blocking_limit);
-}
-
-test "context-window admission checks the pending request after skipped or successful compaction" {
-    const a = std.testing.allocator;
-    const large = try a.alloc(u8, 800 * 1024);
-    defer a.free(large);
-    @memset(large, 'x');
-    const Case = enum { retained, fixed, fits, recoverable, warm };
-    for ([_]Case{ .retained, .fixed, .fits, .recoverable, .warm }) |case| {
-        var c = Conversation.init(a);
-        defer c.deinit();
-        if (case == .fixed or case == .recoverable or case == .warm) {
-            for (0..15) |i| {
-                const content = if (i != 1) "ok" else switch (case) {
-                    .recoverable => large,
-                    .warm => large[0..20_000],
-                    else => "ok",
-                };
-                try c.appendText(if (i % 2 == 0) .user else .assistant, content);
-            }
-        } else try c.appendText(.user, if (case == .fits) large[0..630_000] else large);
-        c.setUsageAnchor(if (case == .warm) 160_000 else 32);
-        var fp = ContextRecoveryFixture.FakeProvider{ .allocator = a, .reject_first = false };
-        if (case == .fits) {
-            fp.endpoint = "https://observed-window.test";
-            _ = context_caps.learn(fp.endpoint, "fake", .{ .observed = 40_000 });
-        }
-        defer if (case == .fits) context_caps.resetForTest();
-        var cap = ContextRecoveryFixture.Capture{ .allocator = a };
-        defer cap.text.deinit(a);
-        const backend = UiBackend{ .ctx = &cap, .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
-        const perm = permission_mod.createContext(.bypass_permissions, a);
-        var failure: ?model_error.Detail = null;
-        const result = try run(&c, fp.provider(), &.{}, &perm, .{
-            .system_prompt = if (case == .fixed) large else null,
-            .max_turns = 2,
-            .model_error_out = &failure,
-        }, &backend, a);
-        switch (case) {
-            .retained, .fixed => {
-                try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
-                try std.testing.expectEqual(@as(u32, 0), fp.sends);
-                const detail = failure orelse return error.MissingFailure;
-                try std.testing.expectEqual(model_error.Category.context_window, detail.category);
-                try std.testing.expectEqual(@as(u32, 1), detail.attempts);
-                try std.testing.expectEqual(@as(?u16, null), detail.http_status);
-                const window = detail.context_window orelse return error.MissingWindow;
-                try std.testing.expectEqual(model_error.ContextWindow.Origin.local, window.origin);
-                try std.testing.expectEqual(@as(u64, 165_000), window.blocking_limit);
-                try std.testing.expect(window.estimated_input_tokens >= window.blocking_limit);
-                try std.testing.expectEqual(if (case == .retained) model_error.ContextWindow.Compaction.no_history else .insufficient, window.compaction);
-            },
-            .fits, .recoverable, .warm => {
-                try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
-                try std.testing.expect(failure == null);
-                try std.testing.expectEqual(@as(u32, 1), fp.sends - fp.summary_sends);
-            },
-        }
-        try std.testing.expectEqual(@as(u32, if (case == .recoverable or case == .warm) 1 else 0), fp.summary_sends);
-    }
-}
-
 test "pre-send context limit with no eligible history" {
     try expectSkippedCompactAdmission(false, 164_999);
     try expectSkippedCompactAdmission(false, 165_000);
@@ -8872,7 +8751,7 @@ test "pre-send context limit preserves cancellation" {
     var signal = AbortSignal.init();
     signal.abort(.user_interrupt);
     const pressure = context_pressure_mod.ContextPressure.fromModel(200_000, 32_000, null, 165_000);
-    try std.testing.expectEqual(@as(?StopReason, stopReasonForAbort(&signal)), checkContextBlockingLimit(pressure, &signal));
+    try std.testing.expectEqual(.aborted, checkContextBlockingLimit(pressure, .not_needed, "pre_sampling_pending_turn_threshold", &signal));
 }
 
 test "pre-send context limit with insufficient savings preserves committed tool results" {
@@ -8965,8 +8844,8 @@ test "context-window rejection with nothing to compact trims the oldest pair and
     try std.testing.expectEqualStrings("oldest context", c.messages.items[0].blocks[0].text);
     // No numbers in the rejection: the wall is recorded from the local size, as an observation.
     const learned = context_caps.lookup("https://fake.endpoint", "fake") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(learned.server == null);
-    try std.testing.expect(learned.observed.? > 0);
+    try std.testing.expectEqual(context_caps.Source.observed, learned.source);
+    try std.testing.expect(learned.input_cap > 0);
 }
 
 test "context-window rejection forces a summary compaction, keeps the first request verbatim, then retries" {
@@ -9036,10 +8915,10 @@ test "context-window rejection with server numbers learns the stated cap for the
     try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
 
     const learned = context_caps.lookup("https://gateway.example/v1", "fake") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u64, 150_000), learned.server.?.limit.tokens);
-    try std.testing.expectEqual(.input, learned.server.?.limit.kind);
+    try std.testing.expectEqual(@as(u64, 150_000), learned.input_cap);
+    try std.testing.expectEqual(context_caps.Source.server_message, learned.source);
     // The same model on another endpoint learned nothing.
-    try std.testing.expectEqual(@as(?u64, null), context_caps.learnedInputCap("https://other.example", "fake", 0));
+    try std.testing.expectEqual(@as(?u64, null), context_caps.learnedInputCap("https://other.example", "fake"));
     // With the wall learned, the pressure model now sits inside it.
     const p = pressureFor(fp.provider(), null, null, 0);
     try std.testing.expectEqual(@as(?usize, 150_000), p.learned_input_cap);
@@ -9225,6 +9104,30 @@ test "auto-compact 阈值用 input context window 而非 output max_tokens(防�
     try std.testing.expect(MIN_AUTO_COMPACT_THRESHOLD >= 32_000);
 }
 
+test "auto-compact threshold: the 32K floor never passes the blocking limit, so every window compacts before it stops" {
+    const Case = struct { window: usize, max_output: usize, threshold: usize };
+    for ([_]Case{
+        .{ .window = 200_000, .max_output = 32_000, .threshold = 155_000 },
+        .{ .window = 65_536, .max_output = 8_192, .threshold = 32_536 },
+        .{ .window = 60_000, .max_output = 8_192, .threshold = 32_000 },
+        .{ .window = 49_152, .max_output = 8_192, .threshold = 26_152 },
+        .{ .window = 32_768, .max_output = 4_096, .threshold = 13_384 },
+        .{ .window = 24_576, .max_output = 4_096, .threshold = 9_288 },
+        .{ .window = 20_000, .max_output = 4_096, .threshold = 7_000 },
+        .{ .window = 16_384, .max_output = 4_096, .threshold = 5_192 },
+    }) |case| {
+        const pressure = context_pressure_mod.ContextPressure.fromModel(case.window, case.max_output, null, 0);
+        const threshold = autoCompactThreshold(pressure);
+        try std.testing.expectEqual(case.threshold, threshold);
+        try std.testing.expect(threshold > 0);
+        try std.testing.expect(threshold <= pressure.blocking_limit);
+    }
+    const configured = context_pressure_mod.ContextPressure.fromModel(200_000, 32_000, 10_000, 0);
+    try std.testing.expectEqual(MIN_AUTO_COMPACT_THRESHOLD, autoCompactThreshold(configured));
+    const learned = context_pressure_mod.ContextPressure.fromModelWithCap(200_000, 32_000, null, 0, 20_000);
+    try std.testing.expectEqual(@as(usize, 17_000), autoCompactThreshold(learned));
+}
+
 test "微压缩两趟都接线:clear 与 truncate 必须同时在生产路径上" {
     // 回归守卫:`truncateLargeToolResults` 曾经零生产调用者——全仓每一个调用点
     // 都在 test 块内,而下面这条日志行一直打印 `truncated={d}`,该字段结构性
@@ -9279,7 +9182,7 @@ test "估算投影:image 按 IMAGE_TOKEN_ESTIMATE 计,不按 base64 字节(防�
     // catch maxInt → 预算门必拒)。
     var api = try buildApiMessages(&c, a, null, null);
     defer freeApiMessages(&api, a);
-    const reserve = (try estimateApiRequest(a, provider, api.items, null, &.{}, null)).budget_reserve;
+    const reserve = try serializedRequestInputTokenReserve(a, provider, api.items, null, &.{}, null);
     try std.testing.expect(reserve < 100_000);
     try std.testing.expect(reserve >= 2 * @as(u64, conversation_mod.IMAGE_TOKEN_ESTIMATE));
 }
@@ -9328,7 +9231,7 @@ test "估算投影覆盖 tool_result 图像形态(Read 截图不爆表)" {
     // 端到端:估算不按 base64 字节计。
     var state = TestProviderState{ .model = "gpt-4o", .max_tokens = 777, .reasoning_effort = null };
     const provider = testProvider(&state);
-    const estimated = (try estimateApiRequest(a, provider, &messages, null, &.{}, null)).tokens;
+    const estimated = try estimateApiRequestTokens(a, provider, &messages, null, &.{}, null);
     try std.testing.expect(estimated < 50_000);
 }
 

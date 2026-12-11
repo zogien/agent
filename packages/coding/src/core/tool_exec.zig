@@ -1705,41 +1705,6 @@ test "executeOne:成功路径返回 done+content(与 executeSlots 同一入口)"
     }
 }
 
-test "executeOne ReadArtifact distinguishes an empty store from an invalid store" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [std.fs.max_path_bytes]u8 = undefined;
-    const root = path[0..try tmp.dir.realPath(std.testing.io, &path)];
-    const ctx = ToolContext{ .allocator = a, .artifact_root = root };
-    const id = "sha256:" ++ "a" ** 64;
-    const args = "{\"artifact_id\":\"" ++ id ++ "\"}";
-    const missing = "No artifact was stored for ID " ++ id ++ ". For Bash output, use only an ID supplied in <channel>_artifact_id. Complete inline output is already in the original result. Do not retry this ID.";
-    try expectReadArtifactDetail(&ctx, args, missing);
-    if (@import("builtin").os.tag != .windows and platform.paths.uid() != 0) {
-        const root_z = try a.dupeZ(u8, root);
-        defer a.free(root_z);
-        try std.testing.expectEqual(0, pfs.chmod(root_z.ptr, 0o600));
-        defer _ = pfs.chmod(root_z.ptr, 0o700);
-        try expectReadArtifactDetail(&ctx, args, "ReadArtifact failed with ArtifactDirectoryStatFailed");
-    }
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tool-results", .data = "not a directory" });
-    try expectReadArtifactDetail(&ctx, args, "ReadArtifact failed with ArtifactDirectoryUnsafe");
-}
-
-fn expectReadArtifactDetail(ctx: *const ToolContext, args: []const u8, expected: []const u8) !void {
-    const a = std.testing.allocator;
-    const result = try executeOne(ctx, "ReadArtifact", args, "read", a, .{ .bytes = [_]u8{'0'} ** 12 });
-    defer result.freeFileChanges(a);
-    try std.testing.expect(result == .done);
-    const content = result.done.content.?;
-    defer a.free(content);
-    try std.testing.expect(result.done.is_error);
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, content, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings(expected, parsed.value.object.get("error").?.object.get("detail").?.string);
-}
-
 test "executeOne: built-in Write emits a created file reference without a gate" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

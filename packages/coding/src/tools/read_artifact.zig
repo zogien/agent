@@ -59,8 +59,14 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const requested_limit = (try parseOptionalU64(args, "limit")) orelse read_limit.raw();
     if (requested_limit == 0 or requested_limit > artifact.MAX_READ_BYTES) return error.InvalidReadLimit;
     const limit = @min(requested_limit, read_limit.raw());
-    var chunk = artifact.readChunk(ctx.allocator, ctx.artifact_root, artifact_id, offset, @intCast(limit)) catch |err| {
-        if (err == error.ArtifactNotFound) common.setErrorDetail(ctx.error_detail, ctx.allocator, "No artifact was stored for ID {s}. For Bash output, use only an ID supplied in <channel>_artifact_id. Complete inline output is already in the original result. Do not retry this ID.", .{artifact_id});
+    var chunk = artifact.readChunk(ctx.allocator, ctx.artifact_root, artifact_id, offset, @intCast(limit)) catch |err| blk: {
+        if (err == error.ArtifactNotFound and ctx.earlier_artifact_root.len != 0) {
+            break :blk artifact.readChunk(ctx.allocator, ctx.earlier_artifact_root, artifact_id, offset, @intCast(limit)) catch |earlier_err| {
+                _ = explainStoreFailure(ctx, artifact_id, earlier_err);
+                return earlier_err;
+            };
+        }
+        _ = explainStoreFailure(ctx, artifact_id, err);
         return err;
     };
     defer chunk.deinit();
@@ -103,6 +109,22 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     }
     try writer.writeAll("}");
     return out.toOwnedSlice();
+}
+
+const STORE_UNREADABLE_DETAIL = "The artifact store could not be read ({s}), so it is unknown whether {s} is stored. This is a storage fault, not a missing artifact. Retry once; if it fails again, use the preview in the original result or run the tool that produced it again.";
+const STORE_UNTRUSTED_DETAIL = "The artifact store failed a safety check ({s}), so {s} was not read and it is unknown whether it is stored. This is a storage fault, not a missing artifact. Do not retry; use the preview in the original result and tell the user the artifact store needs attention.";
+const ARTIFACT_DAMAGED_DETAIL = "The stored copy of {s} is damaged ({s}), so none of it was returned. The artifact is stored, not missing, but its bytes cannot be trusted. Do not retry this ID; use the preview in the original result or run the tool that produced it again.";
+
+pub fn explainStoreFailure(ctx: *const ToolContext, artifact_id: []const u8, err: artifact.ReadError) bool {
+    const failure = artifact.ReadFailure.of(err) orelse return false;
+    const cause = @errorName(err);
+    switch (failure) {
+        .not_stored => return false,
+        .unreadable => common.setErrorDetail(ctx.error_detail, ctx.allocator, STORE_UNREADABLE_DETAIL, .{ cause, artifact_id }),
+        .untrusted => common.setErrorDetail(ctx.error_detail, ctx.allocator, STORE_UNTRUSTED_DETAIL, .{ cause, artifact_id }),
+        .damaged => common.setErrorDetail(ctx.error_detail, ctx.allocator, ARTIFACT_DAMAGED_DETAIL, .{ artifact_id, cause }),
+    }
+    return true;
 }
 
 fn parseOptionalU64(args: []const u8, key: []const u8) !?u64 {
@@ -151,23 +173,6 @@ test "ReadArtifact rejects malformed and negative ranges instead of defaulting" 
     const ctx = ToolContext{ .allocator = std.testing.allocator };
     try std.testing.expectError(error.InvalidArtifactArgs, execute(&ctx, "{\"artifact_id\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"offset\":"));
     try std.testing.expectError(error.InvalidArtifactArgs, execute(&ctx, "{\"artifact_id\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"offset\":-1}"));
-}
-
-test "ReadArtifact explains a missing stored id" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [std.fs.max_path_bytes]u8 = undefined;
-    const root = path[0..try tmp.dir.realPath(std.testing.io, &path)];
-    _ = try artifact.persist(allocator, root, "existing");
-    var detail: ?[]const u8 = null;
-    defer if (detail) |s| allocator.free(s);
-    const ctx = ToolContext{ .allocator = allocator, .artifact_root = root, .error_detail = &detail };
-    const id = "sha256:" ++ "a" ** 64;
-    try std.testing.expectError(error.ArtifactNotFound, execute(&ctx, "{\"artifact_id\":\"" ++ id ++ "\"}"));
-    for ([_][]const u8{ "No artifact was stored for ID " ++ id, "<channel>_artifact_id", "original result", "Do not retry" }) |expected| {
-        try std.testing.expect(std.mem.indexOf(u8, detail.?, expected) != null);
-    }
 }
 
 test "a recovery read never costs more than one ReadArtifact call may return" {

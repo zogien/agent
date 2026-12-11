@@ -48,6 +48,8 @@ test {
     _ = @import("component/grep_option_injection_test.zig");
     _ = @import("component/harnessmm_test.zig");
     _ = @import("component/http_bodyless_answer_test.zig");
+    _ = @import("component/metask_listing_deadline_test.zig");
+    _ = @import("component/stalled_name_lookup_test.zig");
     _ = @import("component/http_error_test.zig");
     _ = @import("component/http_send_failure_test.zig");
     _ = @import("component/inline_threshold_test.zig");
@@ -101,6 +103,7 @@ test {
     _ = @import("component/provider_vtable_test.zig");
     _ = @import("component/read_state_test.zig");
     _ = @import("component/recovery_allowance_test.zig");
+    _ = @import("component/read_artifact_failure_test.zig");
     _ = @import("component/redirect_credential_test.zig");
     _ = @import("component/request_attempt_span_test.zig");
     _ = @import("component/request_body_transport_test.zig");
@@ -115,6 +118,7 @@ test {
     _ = @import("component/session_host_requests_test.zig");
     _ = @import("component/session_host_submission_test.zig");
     _ = @import("component/session_host_test.zig");
+    _ = @import("component/session_lock_test.zig");
     _ = @import("component/skill_fileref_test.zig");
     _ = @import("component/skill_fork_test.zig");
     _ = @import("component/stall_gate_test.zig");

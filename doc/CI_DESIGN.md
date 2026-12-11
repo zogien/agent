@@ -18,15 +18,11 @@ fallback (§6).
 
 The `Protect main` ruleset requires `Gates (Linux)`, `Gates (macOS)`,
 `Gates (Windows)` and `TTY (Linux)`. Each is a result job over that
-platform's legs or shards (§4). The legs and shards always run and report
-under their own names, and so do the result jobs. Work is skipped by step
-conditions, never by skipping a job, for two reasons:
-
-- A matrix job skipped by a job-level `if` reports under its unexpanded name
-  (`Gates (Linux) / ${{ matrix.leg }}`), and a skipped result job would count
-  as a passing required check.
-- A workflow `paths` filter leaves the check pending the same way, which is
-  how doc-only PRs were blocked in #134.
+platform's legs or shards (§4). The workflow starts on every PR. The scope
+decision can skip a test matrix before runner allocation. Each required result
+job has a fixed name and runs under `always()` to verify which jobs succeeded
+or skipped. A workflow-level path filter would leave required checks pending
+on unrelated PRs, as happened in #134.
 
 The switches below decide which steps run. Each one fails open: an empty value,
 meaning its decision job failed, runs the step.
@@ -79,8 +75,7 @@ run on main is a full run on all three platforms that saves the caches (§5).
 
 On a narrowed package run confined to the terminal UI (`apps/cli/src/repl/tui/`),
 its package tests (`apps/cli/tests/`) and documentation, the product leg runs
-`test:product-runtime`. This keeps the installed CLI and daemon smokes, including
-the interactive Bench smoke. Changes to the evaluation harness, shared inputs or
+`test:product-runtime`. This keeps the installed CLI and daemon smokes. Changes to the evaluation harness, shared inputs or
 core runtime keep the complete offline evaluation. The nightly run and a migration
 test-ID comparison include it too.
 
@@ -129,7 +124,7 @@ package. With `layer_baseline.zon` empty and `test:base`, `test:ai`,
 `test:facade`, `test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
 product package above `base` narrows to its affected closure under the
 `packages` scope; a change touching `base` affects every product package and
-stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
+takes the `products` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
 and ReleaseSafe core gate continue to run.
 
 ### CI files
@@ -143,7 +138,10 @@ scope decision; a CI file whose effect is not known takes the full scope.
   `agentcore.zig` units, release, SDK bindings and TTY (its native-target
   outputs control `windows:tty`); `checks.zig` (source
   guards and script suites) and `docs.zig` units; `eval.zig` product;
-  `release.zig` units and release. A file not listed, a removed one and
+  `release.zig` units and release; `spawn_serial.zig` (every child process
+  the build starts, §4) every gate leg, SDK bindings and TTY, and its test
+  and the child that test spawns (`spawn_serial_test.zig`,
+  `spawn_serial_child.zig`) units. A file not listed, a removed one and
   `build.zig` itself take the full scope.
 - **`.github/workflows/ci.yml`.** The job blocks of the base and candidate
   are compared, without comments and blank lines. A changed step of a gate
@@ -326,12 +324,10 @@ The decision considers every changed path; the table displays at most 200.
 A path's narrow scope does not override a wider scope required by another
 path or by unavailable attribution inputs. This is a plan, not test-result evidence.
 
-`agentcore-windows.yml` keeps its native-gate path filter for pull requests
+`agentcore-windows.yml` evaluates its native-gate path filter on Linux before allocating a Windows runner for pull requests
 and legacy merge groups, including `build.zig` and every file under `build/`.
 Documentation-only and evaluation-only changes still skip the native build.
-Required jobs
-continue reporting under their existing names; a missing scope output runs
-the expensive steps.
+The required native gate keeps its existing name and fails if the scope is missing.
 
 The document checks have separate boundaries:
 
@@ -487,11 +483,12 @@ The rules that keep the split from dropping coverage:
   environment the single job had. `scripts/tests/test_ci_scope.py` checks
   that every flag a step reads on a platform is set by one of its legs, and
   that both POSIX jobs run one step list (a YAML alias).
-- **A result job passes only when every leg did.** `Gates (Linux)` and the
-  other result jobs need their leg job, run under `always()` so that they
-  are never skipped, and pass only if every need's result is `success`. A
-  failed, cancelled or skipped leg fails the check. `TTY (Windows)` is not
-  required, but it reports the same way so that it can become required.
+- **Required results validate the selected jobs.** The result jobs use
+  `always()` and keep their ruleset names. Gates (Linux) checks the
+  gate legs and test-ID result. A failed or
+  cancelled matrix, unexpected skip, or missing selection fails the gate.
+  Full PR evidence requires the Core and
+  terminal results. Scheduled and dispatched runs exercise all three platforms.
 - **The TTY shards partition the cases.** `tests/tty/domains.json` groups every
   `tests/tty/cases/test_*.py` module into domains (`smoke`, `runner`, `mcp`,
   `kg`, `teamwork`, `provider`, `tui`, `e2e`). `run_tty_tests.py --domains`
@@ -524,6 +521,35 @@ The rules that keep the split from dropping coverage:
   test's namespace is the same whichever root compiled it. The
   `scripts/tests` suites and the evaluation shards record too. The legs
   upload the records as `test-ids-raw-<leg>`; no test runs twice for it.
+- **The build spawns one child process at a time.** `build.zig` replaces
+  `b.graph.io` with the wrapper of `build/spawn_serial.zig`, which holds a
+  lock across every `processSpawn`. Zig 0.16's `std.Io.Threaded` lets a
+  child inherit the pipe ends of another child spawned at the same moment:
+  on Windows every inheritable handle crosses `CreateProcessW`, and macOS
+  has no `pipe2`, so a `fork` on another thread can land between `pipe` and
+  the `fcntl` that marks its ends close-on-exec (Linux has `pipe2`). The
+  build runner waits for a test binary's stdout and stderr to end after its
+  last test. While a longer-lived child, such as a five-minute ReleaseSmall
+  compilation, holds a copy of them, that end does not come, and the step
+  fails with `test runner failed to respond for 5m` and no test name
+  although every test passed (#1231). A step whose duration in the Build
+  Summary equals an unrelated longer step's is the same thing, ended in
+  time. `zig build test:spawn-serial`, part of `test:units`, spawns children
+  side by side through the wrapper and fails when a finished child's output
+  does not end, and fails when the graph's `Io` is not the wrapper. The lock
+  covers the children of this build's runner; a test that leaves a process
+  of its own running with the binary's stderr still fails this way.
+- **A test binary can record its protocol steps.** With
+  `METACODES_TEST_RUNNER_TRACE=<directory>` (or `--trace-dir=<directory>`),
+  every binary that runs `scripts/recording_test_runner.zig` under the
+  build runner writes each step to a file of its own there: startup, the
+  metadata answer, every command it waits for, each test's start and
+  result, and the exit (`<binary>.log`, then `<binary>.2.log` when the
+  build runner restarts it or a second binary has the name). The Windows
+  units leg sets it, and its `Test runner events` step prints the last
+  lines of every file when the suite fails. A binary whose last line is
+  `exiting` finished and something else kept its output open; any other
+  last line is where the runner stopped.
   `Test IDs (Linux)` waits for every Linux leg to pass, merges the records
   into the `test-ids` artifact (kept 90 days) and, on a pull request,
   compares it with the IDs recorded on the base's tree. The comparison goes

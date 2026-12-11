@@ -34,7 +34,7 @@ provider's official one.
 Preview features default to disabled. `new Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
-`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 31.
+`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 34.
 
 Set `new Runtime({ progressUpdates: true })` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -49,6 +49,9 @@ Supply an absolute state directory in `settings.stateDir`, or set
 `METACODES_HOME` before creating the Runtime. Settings apply process-wide.
 Pass them on the first Runtime. Later Runtimes can omit them or pass equal
 settings. Different settings raise `AgentCoreError` with code `INVALID_ARGUMENT`.
+`settings.sessionsDir`, or `new Runtime({ sessionsDir })`, keeps saved sessions
+apart from the state directory; `settings.writerProduct` names the product
+recorded in each saved session.
 
 ```js
 async function continueConversation(cwd, stateDir, model) {
