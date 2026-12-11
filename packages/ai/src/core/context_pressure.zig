@@ -68,7 +68,7 @@ pub const ContextPressure = struct {
         current_context_tokens: usize,
         learned_input_cap: ?usize,
     ) ContextPressure {
-        // 输出按实际请求的 max_tokens 全额预留。额外余量通常为 20K，小窗口最多用一半作余量。
+        // 输出预留必须按实际请求的 max_tokens **全额**预留(下限 20K 作余量,窗口不足 40K 时下限取窗口的一半):
         // 服务端普遍校验 input + max_tokens ≤ context window(Anthropic "prompt is
         // 服务端普遍校验 input + max_tokens ≤ context window（Anthropic 报 "prompt is
         // too long"；glm-5.2/metask 在 2026-07-06 曾实测 198758 input + 64000 completion
@@ -123,6 +123,26 @@ test "ContextPressure keeps small model windows usable while reserving the actua
     const limited = ContextPressure.fromModelWithCap(200_000, 32_000, null, 10, 100);
     try std.testing.expect(!limited.isAtBlockingLimit());
     try std.testing.expect(limited.blocking_limit <= 100);
+}
+
+test "ContextPressure leaves input room in every window the output request fits in" {
+    const Case = struct { window: usize, max_output: usize, effective: usize, blocking_limit: usize };
+    for ([_]Case{
+        .{ .window = 16_384, .max_output = 4_096, .effective = 8_192, .blocking_limit = 5_192 },
+        .{ .window = 20_000, .max_output = 4_096, .effective = 10_000, .blocking_limit = 7_000 },
+        .{ .window = 24_576, .max_output = 4_096, .effective = 12_288, .blocking_limit = 9_288 },
+        .{ .window = 32_768, .max_output = 4_096, .effective = 16_384, .blocking_limit = 13_384 },
+        .{ .window = 49_152, .max_output = 8_192, .effective = 29_152, .blocking_limit = 26_152 },
+        .{ .window = 65_536, .max_output = 8_192, .effective = 45_536, .blocking_limit = 42_536 },
+        .{ .window = 4_096, .max_output = 2_048, .effective = 2_048, .blocking_limit = 1_024 },
+    }) |case| {
+        const p = ContextPressure.fromModel(case.window, case.max_output, null, 0);
+        try std.testing.expectEqual(case.effective, p.effective_context_window);
+        try std.testing.expectEqual(case.blocking_limit, p.blocking_limit);
+        try std.testing.expect(p.effective_context_window + case.max_output <= case.window);
+        try std.testing.expect(p.auto_compact_threshold <= p.blocking_limit);
+        try std.testing.expect(!p.isAtBlockingLimit());
+    }
 }
 
 test "ContextPressure reserves full max_output_tokens" {

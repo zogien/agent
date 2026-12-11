@@ -93,13 +93,6 @@ export interface ModelError {
   retry_after_ms: bigint | null;
   attempts: number;
   truncated: boolean;
-  context_window: {
-    origin: 'local' | 'provider';
-    estimated_input_tokens: bigint;
-    blocking_limit: bigint;
-    compaction: 'no_history' | 'insufficient' | 'not_evaluated';
-    server_limit: { tokens: bigint; kind: 'input' | 'total' | 'unspecified' } | null;
-  } | null;
 }
 
 export interface RunResult {
@@ -174,6 +167,13 @@ export interface CompactResult {
   usage: RunResult['usage'];
 }
 
+export interface ModelCapability {
+  model: string;
+  imageInput?: boolean;
+  maxInputTokens?: number;
+  maxTokens?: number;
+}
+
 export interface SessionOptions {
   mcpSelection?: readonly McpSelector[];
   team?: TeamConfig;
@@ -193,6 +193,7 @@ export interface SessionOptions {
   workspaceHome?: string;
   newSessionId?: string;
   initialGoalJson?: string;
+  persistTranscript?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
@@ -203,6 +204,7 @@ export interface SessionOptions {
   allow?: string[];
   ask?: string[];
   deny?: string[];
+  modelCapabilities?: readonly ModelCapability[];
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
   uiTimeoutMs?: number;
@@ -301,6 +303,7 @@ export class Session {
   clearGoal(): void;
   stream(prompt: RunInput, options?: Omit<RunOptions, 'onEvent'>): EventStream;
   abort(reason?: number): Promise<CancelResult>;
+  abortShell(operationId: number): void;
   submit(text: string, options?: { inputId?: number | bigint }): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
@@ -334,6 +337,8 @@ export interface RuntimeSettings {
   signalPolicy?: 'default' | 'sigpipe_ignored';
   telemetry?: 'off' | 'on';
   kgServiceExecutable?: string;
+  writerProduct?: string;
+  sessionsDir?: string;
   modelPrices?: readonly {
     model: string;
     inputPerMtok?: number;
@@ -380,6 +385,7 @@ export interface RuntimeOptions {
   hostTools?: (Tool<any> | StreamTool<any>)[];
   library?: string;
   preview?: boolean;
+  sessionsDir?: string;
 }
 
 export type TeamConfig = { role: 'lead'; teamName?: string } | {

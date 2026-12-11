@@ -7,6 +7,7 @@ pub const manifest = @import("build.zig.zon");
 const agentcore = @import("build/agentcore.zig");
 const release = @import("build/release.zig");
 const docs = @import("build/docs.zig");
+const spawn_serial = @import("build/spawn_serial.zig");
 const checks = @import("build/checks.zig");
 
 comptime {
@@ -284,8 +285,10 @@ const BundleTableEntry = struct {
 /// markers, which must stay on their own lines.
 // tinykg-bundle-table:begin
 const tinykg_bundle_table = [_]BundleTableEntry{
-    .{ .key = "macos-universal", .role = "cli", .path = "vendor/tinykg/bin/tinykg-macos-universal", .sha256 = "dd53db2aa5219e899daac3caac2332648ac392550fa6f431b5900a1d495688e1", .targets = &.{ "aarch64-macos", "x86_64-macos" } },
-    .{ .key = "macos-universal-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-macos-universal", .sha256 = "f1dd9f9a472bb58fa7dcd749a2a4df1a03d63c6dc7093054096beeb3b205722f", .targets = &.{ "aarch64-macos", "x86_64-macos" } },
+    .{ .key = "macos-aarch64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-macos-aarch64", .sha256 = "f9edb69425b653478f86198769e63e038bc1514d32c31cd9fd32abe1b84a420f", .targets = &.{"aarch64-macos"} },
+    .{ .key = "macos-aarch64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-macos-aarch64", .sha256 = "6ed68eb49a7c93081d7f2df1fce61600444f495e81647dea9a14c866f5e3b140", .targets = &.{"aarch64-macos"} },
+    .{ .key = "macos-x86_64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-macos-x86_64", .sha256 = "5daa5476991c40d8dfeb37dff809dbd060d147367e94cffc2146d6606fd928ea", .targets = &.{"x86_64-macos"} },
+    .{ .key = "macos-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-macos-x86_64", .sha256 = "1244fdd7f14a67f1078b50f482542919f0c7699155eccfd4e8151ab114b51a6b", .targets = &.{"x86_64-macos"} },
     .{ .key = "linux-x86_64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-linux-x86_64", .sha256 = "6ff8346aa0c5e9a9cf10cfa3357bfa2767699bf4735c8fd2e12d39cc12ee1521", .targets = &.{"x86_64-linux"} },
     .{ .key = "linux-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-linux-x86_64", .sha256 = "5d8f11e3bfe96a3845aa6d1166ac9341a59b622f355dc5de1c27675f0c5e5614", .targets = &.{"x86_64-linux"} },
     .{ .key = "linux-aarch64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-linux-aarch64", .sha256 = "2f601a8d27eba6956f61e87da84f83ad3a247db111233de0d74031bbff87fca0", .targets = &.{"aarch64-linux"} },
@@ -467,7 +470,7 @@ fn wireTinyKgdTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKgd) void {
 /// `auto` does so whenever a native Lean toolchain (`lake`) is found, so a
 /// machine with elan runs every kernel-gated test with no configuration; `on`
 /// fails the build instead of skipping when it is not; `off` never builds them.
-const LeanKernelsMode = enum { auto, on, off };
+pub const LeanKernelsMode = enum { auto, on, off };
 
 const StagedLeanKernel = struct {
     install_step: *std.Build.Step,
@@ -478,9 +481,19 @@ const StagedLeanKernel = struct {
     path_variable: []const u8,
 };
 
-const StagedLeanKernels = struct {
+pub const StagedLeanKernelArtifacts = struct {
+    formal_bin: std.Build.LazyPath,
+    formal_provenance: std.Build.LazyPath,
+    formal_receipt: std.Build.LazyPath,
+    project_bin: std.Build.LazyPath,
+    project_provenance: std.Build.LazyPath,
+};
+
+pub const StagedLeanKernels = struct {
     formal: ?StagedLeanKernel = null,
     project: ?StagedLeanKernel = null,
+    artifacts: ?StagedLeanKernelArtifacts = null,
+    unavailable_reason: ?[]const u8 = null,
 };
 
 fn wireLeanKernelTestInputs(run: *std.Build.Step.Run, staged: StagedLeanKernels) void {
@@ -566,14 +579,18 @@ fn findBash(b: *std.Build) ?[]const u8 {
 /// stdin: the elan `lake` proxy failed with "The handle is invalid (os error
 /// 6)" or "The request is not supported (os error 50)", and MSYS tools with
 /// EBADF (#180).
-fn addKernelScript(b: *std.Build, bash: []const u8, name: []const u8, script: []const u8, lake: []const u8) *std.Build.Step.Run {
+fn addKernelScript(b: *std.Build, bash: []const u8, name: []const u8, home_name: []const u8, script: []const u8, lake: []const u8) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{bash});
     run.setName(name);
     run.setStdIn(.{ .bytes = "" });
+    agentcore.isolateStagingHome(run, home_name);
+    const env = &b.graph.environ_map;
+    if (env.get("ELAN_HOME")) |elan_home| {
+        if (elan_home.len != 0) run.setEnvironmentVariable("ELAN_HOME", elan_home);
+    } else if (env.get("HOME") orelse (if (b.graph.host.result.os.tag == .windows) env.get("USERPROFILE") else null)) |user_home| {
+        if (user_home.len != 0) run.setEnvironmentVariable("ELAN_HOME", b.pathJoin(&.{ user_home, ".elan" }));
+    }
     run.addFileArg(b.path(script));
-    // An argument, not setEnvironmentVariable: setting one variable copies the
-    // whole environment into the cache key, and the kernels (with their
-    // timestamped receipt) would rebuild whenever any variable changed.
     run.addArgs(&.{ "--lake", lake });
     return run;
 }
@@ -616,7 +633,7 @@ fn stageLeanKernels(
 ) StagedLeanKernels {
     if (mode == .off) {
         stage_step.dependOn(&b.addFail("kernels:stage is disabled by -Dlean-kernels=off").step);
-        return .{};
+        return .{ .unavailable_reason = "disabled by -Dlean-kernels=off" };
     }
     const host = b.graph.host.result;
     const unavailable: ?[]const u8 = if (target.result.os.tag != host.os.tag or target.result.cpu.arch != host.cpu.arch)
@@ -630,7 +647,7 @@ fn stageLeanKernels(
     if (unavailable) |reason| {
         const fail = &b.addFail(b.fmt("kernels:stage: {s}", .{reason})).step;
         stage_step.dependOn(fail);
-        if (mode == .auto) return .{};
+        if (mode == .auto) return .{ .unavailable_reason = reason };
         // -Dlean-kernels=on: every wired test run that would have needed a
         // staged kernel inherits the failure instead of skipping.
         const env = &b.graph.environ_map;
@@ -645,6 +662,7 @@ fn stageLeanKernels(
                 .installed_path = "",
                 .path_variable = "METACODES_TEST_PROJECT_KERNEL_PATH",
             },
+            .unavailable_reason = reason,
         };
     }
     const lake = findLake(b).?;
@@ -656,13 +674,13 @@ fn stageLeanKernels(
     const formal_name = b.fmt("metacodes-formal-kernel{s}", .{exe_suffix});
     const project_name = b.fmt("metacodes-project-kernel{s}", .{exe_suffix});
 
-    const formal = addKernelScript(b, bash, "build formal kernel", "scripts/build-formal-kernel.sh", lake);
+    const formal = addKernelScript(b, bash, "build formal kernel", "lean-formal-kernel", "scripts/build-formal-kernel.sh", lake);
     const formal_bin = formal.addOutputFileArg(formal_name);
     const formal_provenance = formal.addOutputFileArg(b.fmt("{s}.provenance.json", .{formal_name}));
     const formal_receipt = formal.addOutputFileArg(b.fmt("{s}.build-receipt.json", .{formal_name}));
     addLeanSourceInputs(b, formal);
 
-    const project = addKernelScript(b, bash, "build project kernel", "scripts/build-project-harness-kernel.sh", lake);
+    const project = addKernelScript(b, bash, "build project kernel", "lean-project-kernel", "scripts/build-project-harness-kernel.sh", lake);
     const project_bin = project.addOutputFileArg(project_name);
     const project_provenance = project.addOutputFileArg(b.fmt("{s}.provenance.json", .{project_name}));
     addLeanSourceInputs(b, project);
@@ -691,6 +709,13 @@ fn stageLeanKernels(
             .install_step = &install_project.step,
             .installed_path = b.getInstallPath(dir, project_name),
             .path_variable = "METACODES_TEST_PROJECT_KERNEL_PATH",
+        },
+        .artifacts = .{
+            .formal_bin = formal_bin,
+            .formal_provenance = formal_provenance,
+            .formal_receipt = formal_receipt,
+            .project_bin = project_bin,
+            .project_provenance = project_provenance,
         },
     };
 }
@@ -1007,6 +1032,7 @@ pub fn needsCoffTlsDataSections(target: std.Target) bool {
 }
 
 pub fn build(b: *std.Build) void {
+    b.graph.io = spawn_serial.serialized(b.graph.io);
     validateAggregateTestInventory(b);
     // The System-One advisor is on only where a service is named (#474: the CLI
     // no longer takes a built-in one), and a developer's shell may name one.
@@ -2086,6 +2112,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/prompt_override_test.zig",
         "tests/component/protected_skill_inject_test.zig",
         "tests/component/provider_vtable_test.zig",
+        "tests/component/read_artifact_failure_test.zig",
         "tests/component/read_state_test.zig",
         "tests/component/recovery_allowance_test.zig",
         "tests/component/rule_author_test.zig",

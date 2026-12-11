@@ -568,7 +568,6 @@
   "runtime_settings_v1.log_stderr_code": "RuntimeOptions.settings",
   "runtime_settings_v1.model_price_count": "RuntimeOptions.settings",
   "runtime_settings_v1.model_prices": "RuntimeOptions.settings",
-  "runtime_settings_v1.reserved": "RuntimeOptions.settings",
   "runtime_settings_v1.signal_policy_code": "RuntimeOptions.settings",
   "runtime_settings_v1.state_dir": "RuntimeOptions.settings",
   "runtime_settings_v1.struct_size": "RuntimeOptions.settings",
@@ -747,5 +746,16 @@
   "transcript.delete_session": "Runtime.deleteSession",
   "transcript.export_session": "Runtime.exportSession",
   "run_result_v1.transcript_outcome_code": "RunResult.transcriptOutcome",
-  "run_result_v1.transcript_error_code": "RunResult.transcriptError"
+  "run_result_v1.transcript_error_code": "RunResult.transcriptError",
+  "TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT": "RunResult.transcriptError",
+  "runtime_settings_v1.sessions_dir": "RuntimeOptions.settings",
+  "runtime_settings_v1.writer_product": "RuntimeOptions.settings",
+  "session.abort_shell": "Session.abortShell",
+  "session.abort_shell.arg2": "Session.abortShell",
+  "session_restore_config_v1.reserved1": {
+    "deferred": "Revision 32 restore run controls are not bound yet; a restore keeps the default run controls."
+  },
+  "session_restore_config_v1.run_control_flags": {
+    "deferred": "Revision 32 restore run controls are not bound yet; a restore keeps the default run controls."
+  }
 }

@@ -45,6 +45,8 @@ class RuntimeSettings(TypedDict, total=False):
     signal_policy: Literal["default", "sigpipe_ignored"]
     telemetry: Literal["off", "on"]
     kg_service_executable: str
+    writer_product: str
+    sessions_dir: str
 
 
 class SessionDescription(TypedDict, total=False):
@@ -74,7 +76,7 @@ class SessionDescription(TypedDict, total=False):
 
 
 DEFAULT_TOOLS = ("Read", "Glob", "Grep")
-# The CLI agent loop's own default (src/core/agent_loop.zig Options.max_turns).
+# The CLI agent loop's own default (packages/coding/src/core/agent_loop.zig Options.max_turns).
 DEFAULT_MAX_TURNS = 400
 
 # The AgentCore handles of the Sessions whose callbacks (event, UI request,
@@ -372,7 +374,6 @@ class ModelError:
     request_id: Optional[str] = None
     retry_after_ms: Optional[int] = None
     truncated: bool = False
-    context_window: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -440,7 +441,6 @@ class _RunState:
                 request_id=payload.get("request_id"),
                 retry_after_ms=payload.get("retry_after_ms"),
                 truncated=bool(payload.get("truncated", False)),
-                context_window=payload.get("context_window"),
             )
         elif tag == "usage" and isinstance(payload, dict):
             for key in self.usage:
@@ -451,7 +451,7 @@ def _runtime_settings(arena: n.ViewArena, settings: RuntimeSettings):
     if not isinstance(settings, dict):
         raise TypeError("settings must be a dictionary")
     native = n.RuntimeSettings(struct_size=ctypes.sizeof(n.RuntimeSettings))
-    for key in ("log_modules", "log_file", "state_dir", "kg_service_executable"):
+    for key in ("log_modules", "log_file", "state_dir", "kg_service_executable", "writer_product", "sessions_dir"):
         setattr(native, key, arena.view(_string(settings.get(key, ""))))
     choices = {
         "log_level": ("from_environment", "debug", "info", "warn", "error"),
@@ -501,11 +501,21 @@ class Runtime:
         process_plugins: Sequence[dict] = (),
         progress_updates: bool = False,
         settings: Optional[RuntimeSettings] = None,
+        sessions_dir: Optional[Union[str, os.PathLike[str]]] = None,
     ) -> None:
         if not isinstance(preview, bool):
             raise TypeError("preview must be a boolean")
         if type(progress_updates) is not bool:
             raise TypeError("progress_updates must be a boolean")
+        if sessions_dir is not None:
+            if isinstance(sessions_dir, os.PathLike):
+                sessions_dir = os.fspath(sessions_dir)
+            if not isinstance(sessions_dir, str):
+                raise TypeError("sessions_dir must be a string or path")
+            if sessions_dir:
+                if settings is not None and not isinstance(settings, dict):
+                    raise TypeError("settings must be a dictionary")
+                settings = {**(settings or {}), "sessions_dir": str(Path(sessions_dir).resolve())}
         tools = tuple(dict.fromkeys((*tools, "ExecuteCode"))) if preview else tools
         unknown = [name for name in tools if name not in n.BUILTIN_TOOLS]
         if unknown:
@@ -876,6 +886,35 @@ class _ConstraintBridge:
             return 2
 
 
+def _model_capabilities(arena: n.ViewArena, entries: Sequence[ModelCapability]):
+    if len(entries) > n.MAX_MODEL_CAPABILITIES:
+        raise ValueError("model_capabilities allows up to %d models" % n.MAX_MODEL_CAPABILITIES)
+    models = arena.keep((n.ModelCapability * len(entries))())
+    for target, source in zip(models, entries):
+        model = source.get("model")
+        if not isinstance(model, str) or not model:
+            raise TypeError("model must be a non-empty string")
+        target.struct_size = ctypes.sizeof(n.ModelCapability)
+        target.model = arena.view(model)
+        if "image_input" in source:
+            if type(source["image_input"]) is not bool:
+                raise TypeError("image_input must be a bool")
+            target.image_input_code = n.CAPABILITY_SUPPORTED if source["image_input"] else n.CAPABILITY_UNSUPPORTED
+        input_limit = source.get("max_input_tokens", 0)
+        output_limit = source.get("max_tokens", 0)
+        for limit in (input_limit, output_limit):
+            if type(limit) is not int or not 0 <= limit < (1 << 32):
+                raise ValueError("model token limits must be unsigned 32-bit integers")
+        if input_limit or output_limit:
+            profile = n.ModelProfile(
+                struct_size=ctypes.sizeof(n.ModelProfile), max_input_tokens=input_limit, max_tokens=output_limit
+            )
+            target.profile = ctypes.pointer(arena.keep(profile))
+        elif not target.image_input_code:
+            raise ValueError("model capability requires image_input or a nonzero token limit")
+    return models, len(models)
+
+
 class Session:
     """One agent conversation. Runs are synchronous and one at a time.
 
@@ -995,29 +1034,8 @@ class Session:
             for key in ("team_name", "member_name", "lead_session_id", "member_lease"):
                 setattr(membership, key, arena.view(_string(team.get(key, ""))))
             host.team = ctypes.pointer(arena.keep(membership))
-        if len(model_capabilities) > 256:
-            raise ValueError("model_capabilities allows up to 256 models")
         if model_capabilities:
-            models = arena.keep((n.ModelCapability * len(model_capabilities))())
-            for target, source in zip(models, model_capabilities):
-                target.struct_size = ctypes.sizeof(n.ModelCapability)
-                target.model = arena.view(_string(source["model"]))
-                if "image_input" in source:
-                    if type(source["image_input"]) is not bool:
-                        raise TypeError("image_input must be a bool")
-                    target.image_input_code = 1 if source["image_input"] else 2
-                input_limit = source.get("max_input_tokens", 0)
-                output_limit = source.get("max_tokens", 0)
-                for limit in (input_limit, output_limit):
-                    if type(limit) is not int or not 0 <= limit < (1 << 32):
-                        raise ValueError("model token limits must be unsigned 32-bit integers")
-                if input_limit or output_limit:
-                    profile = n.ModelProfile(struct_size=ctypes.sizeof(n.ModelProfile),
-                                             max_input_tokens=input_limit, max_tokens=output_limit)
-                    target.profile = ctypes.pointer(arena.keep(profile))
-                elif not target.image_input_code:
-                    raise ValueError("model capability requires image_input or a nonzero token limit")
-            host.model_capabilities, host.model_capability_count = models, len(models)
+            host.model_capabilities, host.model_capability_count = _model_capabilities(arena, model_capabilities)
         if durable_budget is not None:
             budget = n.DurableBudget(struct_size=ctypes.sizeof(n.DurableBudget))
             for key in n.BUDGET_FIELDS:
@@ -1258,7 +1276,7 @@ class Session:
             bridge = None
             if constraints is not None or request_gate is not None:
                 table = self._lib.api.session.contents
-                if table.struct_size < ctypes.sizeof(n.SessionApi) or not table.run_input_constrained:
+                if table.struct_size < 80 or not table.run_input_constrained:
                     raise RuntimeError("the AgentCore library has no per-Run constraints extension")
                 if constraints is not None and not isinstance(constraints, dict):
                     raise TypeError("constraints must be a dict")
@@ -1356,6 +1374,14 @@ class Session:
     def abort(self, reason: int = n.ABORT_USER_REQUEST) -> None:
         """Ask the active Run to stop; it returns with stop_reason 'aborted'."""
         self._abort_active(reason)
+
+    def abort_shell(self, operation_id: int) -> None:
+        table = self._lib.api.session.contents
+        if table.struct_size < 88 or not table.abort_shell:
+            raise RuntimeError("the AgentCore library has no shell abort extension")
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.session.contents.abort_shell(self._handle, int(operation_id), ctypes.byref(diagnostic))
+        self._lib.check("session.abort_shell", status, diagnostic)
 
     def submit(self, text: str, *, input_id: Optional[int] = None) -> int:
         """Hand the active Run more user text; returns its acceptance sequence."""

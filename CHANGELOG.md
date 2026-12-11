@@ -12,6 +12,117 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- ABI revision 34: `RuntimeSettingsV1.sessions_dir` (offset 120) keeps saved
+  sessions, with their locks, journals and tool-result artifacts, apart from
+  the state root. Empty resolves `METACODES_SESSIONS_DIR`, then the state
+  root. Node takes `settings.sessionsDir` or `new Runtime({ sessionsDir })`,
+  Python `settings["sessions_dir"]` or `Runtime(sessions_dir=...)`
+  (upstream #1404).
+- ABI revision 33: saved sessions follow a cross-version contract
+  ([doc/SAVED_SESSION_CONTRACT.md](doc/SAVED_SESSION_CONTRACT.md)).
+  `meta.json` records `format_version`, `writer_product` and
+  `kernel_version`, and `list_sessions` and `resolve_session_id` return them.
+  `RuntimeSettingsV1.writer_product` (offset 104, at most 128 bytes) names the
+  writer; Node takes `settings.writerProduct`, Python
+  `settings["writer_product"]`. Unknown fields, origins and block types are
+  kept verbatim. A session with a newer `format_version` can still be listed,
+  read and exported, but opening it for writing or importing it is
+  `TRANSCRIPT_FORMAT_UNSUPPORTED` (36), or transcript error
+  `unsupported_format` (8) (upstream #1381).
+- ABI revision 32: `SessionRestoreConfigV1.run_control_flags` (offset 32)
+  chooses a restored Session's run controls, under the rules of
+  `SessionCreateConfigV1`. Node and Python restore with the defaults
+  (upstream #1240).
+- ABI revision 32: the extension-profile Session table appends
+  `abort_shell` (offset 80), which stops a `run_shell` that carries an
+  `operation_id`; its result then answers `"interrupted":true`. Node
+  `session.abortShell(operationId)`, Python `session.abort_shell(operation_id)`
+  (upstream #1243).
+- ABI revision 32: `models->list_offers` takes `metask` to read a Metask
+  session's or key's model list, and every offer carries `start_candidate`
+  (upstream #1276).
+- A saved session is held by one writer at a time across processes
+  (`session.lock`). Opening it for writing elsewhere answers
+  `LOGICAL_SESSION_CONFLICT` naming the holder; read-only listing, reading and
+  export are unaffected (upstream #1344).
+
+### Changed
+
+- AgentCore now carries upstream main `5c571c08`, after AgentCore 0.21.1.
+- `ModelCapabilityV1.profile` and `ModelProfileV1` are now upstream revision
+  32. The layout, the zero meaning and the precedence over `models.toml` are
+  those of this fork's extension, so a Host that already sets `profile` keeps
+  its code (upstream #1300).
+- A recording restore no longer replaces a saved `transcript.jsonl` with an
+  older checkpoint's conversation: it is refused with
+  `CHECKPOINT_SUPERSEDED` (35) and writes nothing (upstream #1240).
+- The bundled `rg` is ripgrep 16.0.0. The `aarch64-windows` bundle carries
+  ripgrep's native ARM64 `rg.exe`, which needs no Visual C++ Redistributable,
+  instead of the x86_64 one under emulation (upstream #1376).
+- Windows code-page decoding of Bash output is upstream's: `BashOutput` and
+  the auto-background snapshot decode too, and a fully inline channel again
+  carries `<channel>_recoverable` (upstream #1338).
+- `ReadArtifact` and `Grep` tell an unreadable, untrusted or damaged artifact
+  store from a missing artifact, with upstream's wording. A missing ID no
+  longer carries this fork's longer explanation (upstream #1349).
+- Context-window handling is upstream's. Automatic compaction runs at the
+  latest when a request reaches the local blocking limit, and a Run stops
+  only when compaction cannot bring the request under it. A
+  `context_window` model error no longer carries a `context_window` object;
+  Node's `ModelError` and Python's `ModelError.context_window` drop it.
+  `Input exceeds the context limit (N tokens)` is learned as N less the
+  request's output limit, and a learned limit no longer follows a later
+  Session's output limit (upstream #1295, #1296).
+
+### Fixed
+
+- An MCP call that fails in a way the Run cannot recover from
+  (`instance_unavailable`, `indeterminate`, `auth_error`, `child_exit`) reaches
+  the model as `recoverable: false` and counts toward the environment-fault
+  stop: the third one ends the Run with `tool_loop` (upstream #1347).
+- On Linux and macOS a short-lived child run through the capture path (hooks,
+  plugin processes, sandbox probes) no longer waits about 100 ms after it
+  exits, and a spooled Grep, Glob or WebFetch command is collected as soon as
+  it exits (upstream #1374, #1388).
+- A model or key listing, OAuth refresh or `/v1/models` page ends at its
+  deadline on macOS and Windows when name resolution hangs (upstream #1367).
+
+### Migration
+
+- The library is ABI revision 34; 0.21.1-fork.1 was revision 31. A Host built
+  against the 0.21.1-fork.1 header is rejected at discovery. Rebuild against
+  the new header, SDK and library together.
+- `RuntimeSettingsV1` grows from 120 to 136 bytes: `writer_product` replaces
+  the reserved words at offset 104 and `sessions_dir` is appended at 120. Set
+  `struct_size` to `sizeof(metask_agentcore_runtime_settings_v1)`; zero-filled
+  fields keep today's behavior.
+- `SessionRestoreConfigV1` replaces `reserved[0]` with `run_control_flags`
+  (u32, offset 32) and `reserved1` (u32, offset 36); `reserved` is three words
+  at offset 40. A Host that zero-fills it keeps today's run controls.
+- The extension-profile Session table is 88 bytes with `abort_shell` at
+  offset 80; discovery argument 1 still returns 72 bytes. Check each optional
+  slot against its own end offset and treat a null slot as unavailable.
+- Handle `CHECKPOINT_SUPERSEDED` (35) from a recording restore (open the saved
+  session instead, or restore without recording) and
+  `TRANSCRIPT_FORMAT_UNSUPPORTED` (36) when opening or importing a session a
+  newer kernel wrote. A recording restore can also answer `BUSY` or
+  `LOGICAL_SESSION_CONFLICT` while another process holds the session.
+- A connector that answers `MCP_EXCHANGE_AUTH_ERROR`, `CHILD_EXIT`,
+  `INDETERMINATE` or `FATAL` for a condition that clears by itself now ends
+  the Run after the third answer. Answer `MCP_EXCHANGE_TIMEOUT`,
+  `NETWORK_ERROR` or `SERVER_ERROR` for a transient failure.
+- A Host that starts with no chosen model binds the first offer whose
+  `start_candidate` is true, and reads a missing field as true.
+- A Host that read `model_error.context_window` reads `category` instead,
+  and takes the pressure figures (`current_tokens`, `auto_compact_threshold`,
+  `blocking_limit`) from the `context_warning` event, sent with
+  `CALLBACK_FLAG_EXTENDED_EVENTS` (Node `extendedEvents`, Python
+  `extended_events`). A context limit learned by an earlier version stays
+  until a later rejection replaces it; deleting
+  `<state root>/context_caps.json` clears it.
+
 ## 0.21.1-fork.1 — 2026-12-09
 
 ### Added

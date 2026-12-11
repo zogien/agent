@@ -922,7 +922,6 @@
   "runtime_settings_v1.log_stderr_code": "Runtime.__init__.settings",
   "runtime_settings_v1.model_price_count": "Runtime.__init__.settings",
   "runtime_settings_v1.model_prices": "Runtime.__init__.settings",
-  "runtime_settings_v1.reserved": "Runtime.__init__.settings",
   "runtime_settings_v1.signal_policy_code": "Runtime.__init__.settings",
   "runtime_settings_v1.state_dir": "Runtime.__init__.settings",
   "runtime_settings_v1.struct_size": "Runtime.__init__.settings",
@@ -1101,5 +1100,16 @@
   "transcript.delete_session": "Runtime.delete_session",
   "transcript.export_session": "Runtime.export_session",
   "run_result_v1.transcript_outcome_code": "RunResult.transcript_outcome",
-  "run_result_v1.transcript_error_code": "RunResult.transcript_error"
+  "run_result_v1.transcript_error_code": "RunResult.transcript_error",
+  "TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT": "RunResult.transcript_error",
+  "runtime_settings_v1.sessions_dir": "Runtime.__init__.settings",
+  "runtime_settings_v1.writer_product": "Runtime.__init__.settings",
+  "session.abort_shell": "Session.abort_shell",
+  "session.abort_shell.arg2": "Session.abort_shell",
+  "session_restore_config_v1.reserved1": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  },
+  "session_restore_config_v1.run_control_flags": {
+    "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
+  }
 }

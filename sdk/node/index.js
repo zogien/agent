@@ -8,7 +8,7 @@ const { exportSnapshot, restoreSnapshot } = require('./checkpoint');
 const { addonPath, candidateLibraryPaths } = require('./location');
 const path = require('node:path');
 
-const ABI_REVISION = 31;
+const ABI_REVISION = 34;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -42,6 +42,9 @@ function permissionModeCode(name) {
 }
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
+const CAPABILITY_SUPPORTED = 1;
+const CAPABILITY_UNSUPPORTED = 2;
+const MAX_MODEL_CAPABILITIES = 256;
 const STOP_REASONS = {
   1: 'end_turn', 2: 'max_turns', 3: 'aborted', 4: 'tool_error', 5: 'api_error',
   6: 'tool_loop', 7: 'checkpoint_budget_exhausted', 8: 'checkpoint_resource_limit',
@@ -51,6 +54,7 @@ const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
   0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
   4: 'path_too_long', 5: 'lock_busy', 6: 'out_of_memory', 7: 'io_error',
+  8: 'unsupported_format',
 };
 const API_KEY_ENV = {
   anthropic: ['ANTHROPIC_API_KEY'],
@@ -160,7 +164,7 @@ function copySettings(settings) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings))
     throw new TypeError('settings must be an object');
   const result = {};
-  for (const key of ['stateDir', 'logModules', 'logFile', 'kgServiceExecutable'])
+  for (const key of ['stateDir', 'logModules', 'logFile', 'kgServiceExecutable', 'writerProduct', 'sessionsDir'])
     result[key] = Buffer.from(stringField(settings[key] === undefined ? '' : settings[key], key));
   const choices = {
     logLevel: ['from_environment', 'debug', 'info', 'warn', 'error'],
@@ -189,7 +193,8 @@ function copySettings(settings) {
 }
 
 function copyCapabilities(entries = []) {
-  if (!Array.isArray(entries) || entries.length > 256) throw new RangeError('modelCapabilities allows up to 256 models');
+  if (!Array.isArray(entries) || entries.length > MAX_MODEL_CAPABILITIES)
+    throw new RangeError(`modelCapabilities allows up to ${MAX_MODEL_CAPABILITIES} models`);
   return Array.from(entries, ({ model, imageInput, maxInputTokens = 0, maxTokens = 0 }) => {
     if (typeof model !== 'string' || (imageInput !== undefined && typeof imageInput !== 'boolean'))
       throw new TypeError('invalid model capability');
@@ -199,7 +204,7 @@ function copyCapabilities(entries = []) {
     }
     if (imageInput === undefined && !maxInputTokens && !maxTokens)
       throw new TypeError('model capability requires imageInput or a nonzero token limit');
-    const imageCode = imageInput === undefined ? 0 : (imageInput ? 1 : 2);
+    const imageCode = imageInput === undefined ? 0 : (imageInput ? CAPABILITY_SUPPORTED : CAPABILITY_UNSUPPORTED);
     return { model: Buffer.from(model), imageInput: imageCode, maxInputTokens, maxTokens };
   });
 }
@@ -440,9 +445,15 @@ class Runtime {
   #catalogs = new Map();
 
   constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, progressUpdates = false,
-    enableTeams = false, mcpServers = [], mcpCatalogLimits, processPlugins = [], settings } = {}) {
+    enableTeams = false, mcpServers = [], mcpCatalogLimits, processPlugins = [], settings, sessionsDir } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
     if (typeof progressUpdates !== 'boolean') throw new TypeError('progressUpdates must be a boolean');
+    if (sessionsDir !== undefined && typeof sessionsDir !== 'string') throw new TypeError('sessionsDir must be a string');
+    if (sessionsDir) {
+      if (settings !== undefined && (!settings || typeof settings !== 'object' || Array.isArray(settings)))
+        throw new TypeError('settings must be an object');
+      settings = { ...settings, sessionsDir: path.resolve(sessionsDir) };
+    }
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
     if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
@@ -1014,6 +1025,10 @@ class Session {
     active.cancel = new Promise(resolve => { active.finishCancel = resolve; });
     abortCalls(active.calls, pendingIds);
     return active.cancel;
+  }
+
+  abortShell(operationId) {
+    this._native.sessionAbortShell(this._handle, operationId);
   }
 
   /** Hand the active Run more user text; returns its acceptance sequence. */

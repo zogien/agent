@@ -75,8 +75,13 @@ Per-Run host policy uses the optional Session table tail
 `run_input_constrained`. Its owned descriptor overlays process gates and tool
 ceilings for one Run, and carries a retained callback at the real request
 boundary. It preserves the old RunOptions/callback layouts and Session state.
-See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-31)
+See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-32)
 for inheritance, background ownership and the four SDK adapters.
+
+A running `run_shell` that carries `"operation_id"` is stopped by the second
+optional Session table tail, `abort_shell` at offset 80 of the 88-byte
+extension table; the `run_shell` result then carries `"interrupted":true`.
+See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 
 ## Compatibility matrix
 
@@ -84,7 +89,7 @@ for inheritance, background ownership and the four SDK adapters.
 |---|---|---|---|
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 31 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 34 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('@zogien/agent-sdk')` ([Node SDK](../sdk/node/README.md)) | Node and Electron main, Windows/macOS/GNU Linux x64 and ARM64 | platform package pairs the prebuilt Node-API 8 addon with its exact AgentCore ABI revision |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -101,12 +106,9 @@ Use [SessionHost](#sessionhost-a-multi-session-service-for-network-hosts)
 behind your own transport, or use the [AgentCore SDK](#agentcore-binary-embedding)
 to embed sessions in an application.
 
-A Run that reaches its local input blocking threshold attempts automatic
-compaction when eligible. If its pending request still reaches the threshold,
-it ends with `STOP_API_ERROR` and a `context_window` model error whose
-`context_window.origin` is `local`: no sampling request was sent. The error
-includes the estimated input, blocking threshold, compaction outcome and any
-limit the server reported.
+A Run that reaches its local input blocking threshold compacts first. If the
+request still reaches the threshold, it ends with `STOP_API_ERROR` and a
+`context_window` model error, and no sampling request is sent.
 
 Node and Python hosts can configure process-wide runtime settings, persist a
 Session across Runs, and reopen it by ID. Both SDKs list saved sessions,
@@ -189,7 +191,7 @@ Preview features default to disabled, and each has its own switch:
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 31 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 34 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
@@ -445,9 +447,13 @@ answers the new token with 401 or 403, and a browser that does not come back
 within `METACODES_LOGIN_CALLBACK_TIMEOUT_MS`; nothing is stored then), and 2
 for a usage error
 ([SKILLS_AND_MCP.md](SKILLS_AND_MCP.md#authorization-oauth)).
-The flag surface is fail-closed: an unknown flag or positional argument exits with code
-2 and names the offender — nothing is silently ignored, because evaluation
-harnesses pass treatment configuration through this surface. Headless
+The flag surface is fail-closed: an unknown flag or a positional argument
+exits with code 2 and names the offender, and so do `--model`, `--base-url`,
+`--api-key`, `--settings`, `--allowedTools`/`--allowed-tools`,
+`--disallowedTools`/`--disallowed-tools` and `--add-dir` given without a
+value (`error: missing value for <flag>`). No unknown argument is silently
+ignored, because evaluation harnesses pass treatment configuration through
+this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
 Two independent preview features default to off and are selected only by
@@ -639,7 +645,16 @@ queryable as `Capability.image_input` or, with its source, as
 image in user input with `error.ImageInputUnsupported` before any network
 I/O — an image in user input is never silently dropped, OCR'd, or replaced
 with placeholder text (an image *tool result* that cannot be sent becomes an
-explicit placeholder; see below). The truth has three layers, resolved in each
+explicit placeholder; see below). The same declaration can carry the model's
+input window and output limit (`Declaration.max_input_tokens` and
+`max_tokens`, or `ModelProfileV1` over the ABI); they outrank
+`models.toml`, the catalog (read on the Messages route only) and the defaults.
+On the Messages and Bedrock routes the run policy's
+`request_overrides.max_tokens` outranks the declared output limit; the
+OpenAI-compatible and Gemini routes send no output limit and do not apply that
+override
+([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#model-token-limits)). The
+image-input truth has three layers, resolved in each
 client's `dialectFor` (Anthropic, OpenAI and Gemini alike) through
 `Dialect.declareImageInput`: a Host declaration
 (`SessionConfig.model_capabilities`, or `SessionHostConfigV1.model_capabilities`
@@ -826,6 +841,23 @@ the same reason.
 
 `ReadArtifact` returns bounded byte ranges from a stored result. The model receives the artifact ID and offset.
 
+A read that fails tells the model which of four things happened, and says an
+artifact is not stored only when the store says so:
+
+| What the store found | What the model receives (`error.detail`) |
+|---|---|
+| The ID is not in the store, or the Session has stored nothing yet (no store directory) | `ReadArtifact failed with ArtifactNotFound` |
+| The store could not be read: a directory or entry that denies access, a failed stat, read or seek, an entry that changed during the read | A storage fault naming the cause (`ArtifactOpenFailed`, `ArtifactDirectoryStatFailed`, ...): whether the ID is stored is unknown; retry once, then use the preview in the original result or run the producing tool again |
+| The store failed a safety check: a symlink in the store path or in place of the entry, a store path that is not a directory, group- or world-accessible permissions, a hard-linked entry | A storage fault naming the cause (`ArtifactPathSymlink`, `ArtifactDirectoryUnsafe`, `ArtifactUnsafeFile`): whether the ID is stored is unknown; do not retry, tell the user |
+| The entry is there but its bytes no longer hash to the ID | The stored copy is damaged (`ArtifactHashMismatch`): no bytes are returned; do not retry this ID |
+
+`Grep` with `artifact_id` checks the entry's bytes against the ID before it
+searches them, and reports the same storage faults and the same damaged
+copy; an ID the store does not hold stays
+`artifact '<id>' is not searchable: ArtifactNotFound`.
+`tool_result_artifact.ReadFailure.of` gives the same four classes to Zig
+callers of `readChunk` and `resolveSearchPath`.
+
 `ReadArtifact` remains exempt from result projection, but its recovery cost is
 bounded per turn. Before the batch executes, the agent loop walks the turn's
 tool calls in slot order and charges each `ReadArtifact` call its upper bound,
@@ -841,6 +873,40 @@ exceed the turn budget with nothing projection could trim. The decision is made
 in slot order at the upper bound before any thread runs, so which call is
 deferred never depends on scheduling and provider-visible bytes stay a pure
 function of the request.
+
+On Windows, Bash output that is not valid UTF-8 is decoded from the system
+code pages before it is budgeted. Two code pages are tried, in this order:
+the ANSI code page (`GetACP()`), then the OEM code page (`GetOEMCP()`) when it
+differs; UTF-8 (65001) is never one of them. `MultiByteToWideChar` runs with
+`MB_ERR_INVALID_CHARS`, so a code page that meets a byte sequence it does not
+define is skipped. ANSI goes first because a single-byte OEM page such as 437
+or 850 accepts every byte and would leave nothing to fall back to; on Chinese,
+Japanese and Korean Windows both are the same page (936, 932, 949, 950). This
+applies to a completed result's channels, to the `partial_stdout` and
+`partial_stderr` of an auto-backgrounded snapshot, and to each `BashOutput`
+page. Text that decodes reaches the model as UTF-8 (`<channel>_encoding:
+"utf-8"` on a completed result and in `BashOutput`), with
+`<channel>_source_encoding` naming the code page (`"cp936"`). On a completed
+result the preview, byte counts, SHA-256 and stored artifact are the decoded
+text; in a snapshot and in `BashOutput`, `*_next_offset` and the remembered
+cursor stay byte offsets into the original spool. While more output can follow
+(the job is running, or the page stops before the end of the spool), up to
+three trailing bytes that do not complete a character are left for the next
+read instead of being shown as base64 or as a wrong character. The bytes after
+them decide what they are: a lead byte such as `D6` is a GBK lead when `D0`
+follows and a UTF-8 lead when a continuation byte follows, so a character
+split at the end of a running job's output waits for the next read under
+either reading. A `BashOutput` page always makes progress: when not even one
+whole decoded character fits `max_bytes` or the page's share of the budget,
+the page returns that one character anyway, exceeding the limit by at most
+one character (two bytes in a double-byte code page), and `*_next_offset`
+moves past it. `until: "pattern"` matches the pattern's bytes against the raw
+spool bytes, not the decoded text, so a non-ASCII pattern does not match
+output in a code page other than UTF-8. Output that no
+code page decodes, or that decodes to a C0 control character other than tab,
+carriage return or newline, keeps its original bytes and stays `base64`. Valid
+UTF-8 is never converted, a completed spool larger than 16 MiB is not decoded,
+and other platforms do not decode (#1292).
 
 No staging path is model-visible from Bash at all - not on a completed
 channel, not in the auto-backgrounded snapshot, and not on the explicit
@@ -991,12 +1057,17 @@ When a restore reads its conversation from mutable storage, Zig hosts can supply
 `RestoredSessionState.read_after_register`. The callback loads the caller-owned
 conversation once the runtime holds its ID, before team membership is published.
 It returns `RestoredSessionState.ReadError`: `OutOfMemory`, `TranscriptNotFound`,
+`SessionAlreadyOpen`, `SessionLockFailed`,
 what reading a transcript can fail with, and SessionHost's
 `SuspendedPermissionModeMismatch` and `SuspendedModelMismatch`. A read error
 releases the ID and fails the open. SessionHost's `open(.resume)` reads this way
-so that an ID another Session of the runtime has open is `SessionAlreadyOpen`
-before anything is read: no read races the transcript and `ui_requests.json`
-that Session is writing, and no mismatch is reported from them. A team member
+and acquires `<session_dir>/session.lock` exclusively before reading persisted
+state, so that an ID another Session in the same runtime, another runtime, or
+another process holds open (including while idle between turns) fails
+immediately with `SessionAlreadyOpen` before anything is read: no read races
+the transcript and `ui_requests.json` that Session is writing, and no mismatch
+is reported from them. Read-only transcript inspection and copy/fork to a new
+session ID remain allowed while the original session is occupied. A team member
 whose suspended request refuses the reopen fails before it joins its team's
 roster, so a refused member is never listed there.
 
@@ -1024,7 +1095,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 31 does not carry them.
+AgentCore revision 34 does not carry them.
 
 ### Permission modes the settings disable
 
@@ -1539,7 +1610,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 31,
+table tails with fallback to the original profile. Both require ABI revision 34,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
@@ -1554,6 +1625,11 @@ identity and usage, and can bind restored committed history to transcript record
 Its optional `export_state` companion saves raw history and compact positions as
 opaque schema-2 bytes; the old exporter retains its bounded model projection.
 The original restore config remains 64 bytes and its default still writes no files.
+From revision 32 its `run_control_flags` (offset 32) chooses a restored
+Session's run controls for `restore` and `initialize` alike (#1240), and a
+recording restore whose saved transcript is neither the checkpoint's
+conversation nor a complete prefix of it is refused with
+`CHECKPOINT_SUPERSEDED` (35) and writes nothing.
 What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, stopping and joining background
 work while retaining the readable Session (`jobs->stop_all`), independent

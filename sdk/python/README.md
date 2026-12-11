@@ -33,7 +33,7 @@ provider's official one. An OpenAI-compatible server is addressed with
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
-with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 31.
+with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 34.
 
 Set `metacodes.Runtime(progress_updates=True)` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -48,6 +48,9 @@ Supply an absolute state directory in `settings["state_dir"]`, or set
 `METACODES_HOME` before creating the Runtime. Settings apply process-wide.
 Pass them on the first Runtime. Later Runtimes can omit them or pass equal
 settings. Different settings raise `AgentCoreError` with status name `INVALID_ARGUMENT`.
+`settings["sessions_dir"]`, or `Runtime(sessions_dir=...)`, keeps saved sessions
+apart from the state directory; `settings["writer_product"]` names the product
+recorded in each saved session.
 
 ```python
 def continue_conversation(cwd, state_dir, model):

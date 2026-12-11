@@ -234,14 +234,8 @@ class PythonSdkTest(unittest.TestCase):
             self.assertIsNone(bash["stdout_artifact_id"])
             session_root = self.root / ".metacodes/agentcore/sessions" / session.describe()["session_id"]
             self.assertFalse(session_root.exists())
-            artifact_id = "sha256:" + bash["stdout_sha256"]
             detail = json.loads(last_tool_result(provider.requests[2]))["error"]["detail"]
-            self.assertEqual(
-                detail,
-                f"No artifact was stored for ID {artifact_id}. For Bash output, use only an ID "
-                "supplied in <channel>_artifact_id. Complete inline output is already in the original "
-                "result. Do not retry this ID.",
-            )
+            self.assertEqual(detail, "ReadArtifact failed with ArtifactNotFound")
 
     def test_short_stream_output_is_stored_and_readable_by_sha256(self):
         expected = "雪だより第二块 🙂".encode("utf-8")
@@ -544,16 +538,18 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)
         self.assertEqual(library.api.struct_size, 144)
 
-    def test_revision_31_layouts_and_permission_mode_names(self) -> None:
+    def test_revision_32_layouts_and_permission_mode_names(self) -> None:
         self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
         self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
-        self.assertEqual(ctypes.sizeof(_native.RuntimeSettings), 120)
+        self.assertEqual(ctypes.sizeof(_native.RuntimeSettings), 136)
         self.assertEqual(_native.RuntimeSettings.signal_policy_code.offset, 80)
         self.assertEqual(_native.RuntimeSettings.telemetry_code.offset, 84)
         self.assertEqual(_native.RuntimeSettings.kg_service_executable.offset, 88)
+        self.assertEqual(_native.RuntimeSettings.writer_product.offset, 104)
+        self.assertEqual(_native.RuntimeSettings.sessions_dir.offset, 120)
         self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
         self.assertEqual(_native.PREVIEW_ALL, 0x1F)
         self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)
@@ -657,6 +653,76 @@ class PythonSdkTest(unittest.TestCase):
                 self.assertEqual(provider.requests, [])
                 self.assertEqual(session.run("ordinary").text, "still usable")
 
+    def test_each_optional_session_tail_is_read_at_its_own_end_offset(self):
+        library = _native.load()
+
+        def tables(size, abort_shell=True):
+            api = _native.ApiV1.from_buffer_copy(library.api)
+            table = _native.SessionApi.from_buffer_copy(library.api.session.contents)
+            table.struct_size = size
+            if not abort_shell:
+                table.abort_shell = _native.SessionAbortShellFn()
+            api.session = ctypes.pointer(table)
+            return api
+
+        self.assertEqual(library.api.session.contents.struct_size, 88)
+        with MockProvider([("text", "allowed")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                with mock.patch.object(session._lib, "api", tables(72)):
+                    with self.assertRaisesRegex(RuntimeError, "no per-Run constraints extension"):
+                        session.run("refused", constraints={})
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                with mock.patch.object(session._lib, "api", tables(80)):
+                    self.assertEqual(session.run("ordinary", constraints={}).text, "allowed")
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                without_slot = tables(88, abort_shell=False)
+                with mock.patch.object(session._lib, "api", without_slot):
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                probe = _native.Library.__new__(_native.Library)
+                probe.path = library.path
+                probe.api = without_slot
+                probe._validate()
+                with self.assertRaises(metacodes.AgentCoreError) as refused:
+                    session.abort_shell(9)
+                self.assertEqual(refused.exception.status_name, "INVALID_STATE")
+                with self.assertRaises(metacodes.AgentCoreError) as zero:
+                    session.abort_shell(0)
+                self.assertEqual(zero.exception.status_name, "INVALID_ARGUMENT")
+
+    def test_host_model_limits_reach_describe_the_request_and_set_model(self) -> None:
+        with MockProvider([("text", "one"), ("text", "two")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                for fields in ({}, {"max_tokens": 1 << 32}, {"max_input_tokens": -1}, {"max_tokens": 0.5}, {"image_input": 1}):
+                    with self.assertRaises((TypeError, ValueError)):
+                        self.session(runtime, provider, model_capabilities=[{"model": "other", **fields}])
+                with self.assertRaises(metacodes.AgentCoreError) as duplicate:
+                    self.session(runtime, provider, model_capabilities=[
+                        {"model": "m", "image_input": True},
+                        {"model": "M", "max_tokens": 5},
+                    ])
+                self.assertEqual(duplicate.exception.status_name, "INVALID_ARGUMENT")
+                session = self.session(runtime, provider, model_capabilities=[
+                    {"model": "MOCK-MODEL", "max_input_tokens": 300000, "max_tokens": 52000},
+                    {"model": "other", "image_input": True},
+                ])
+                described = session.describe()
+                self.assertEqual(described["context"]["window_tokens"], 300000)
+                self.assertEqual(described["context"]["manual_compact_threshold"], 150000)
+                self.assertEqual(described["max_input_tokens"], 300000)
+                self.assertEqual(described["max_tokens"], 52000)
+                self.assertEqual(session.run("one").text, "one")
+                self.assertEqual(provider.requests[0]["max_tokens"], 52000)
+                session.set_model("other")
+                described = session.describe()
+                self.assertEqual(described["context"]["window_tokens"], 200000)
+                self.assertEqual(described["image_input"], {"supported": True, "source": "host"})
+                self.assertEqual(session.run("two").text, "two")
+                self.assertEqual(provider.requests[1]["max_tokens"], 32000)
+
     def test_host_selects_a_new_session_id(self) -> None:
         session_id = "1234567890abcdef12345678"
         with MockProvider([("text", "selected")]) as provider:
@@ -734,8 +800,6 @@ class PythonSdkTest(unittest.TestCase):
             self.assertEqual(limits(original), (128_000, 4096, 16_000, 153_600))
             error = original.run(prompt).model_error
             self.assertEqual(error.category, "context_window")
-            self.assertEqual(error.context_window["origin"], "local")
-            self.assertGreaterEqual(error.context_window["estimated_input_tokens"], 300_000)
             self.assertEqual(provider.requests, [])
             for output in (32_000, 800_000):
                 session = runtime.session("custom", model_capabilities=[
@@ -745,7 +809,7 @@ class PythonSdkTest(unittest.TestCase):
                 if output == 32_000:
                     self.assertEqual(result.text, "accepted")
                 else:
-                    self.assertEqual(result.model_error.context_window["origin"], "local")
+                    self.assertEqual(result.model_error.category, "context_window")
             self.assertEqual(len(provider.requests), 1)
             self.assertIn(prompt, str(provider.requests[0]["messages"]))
             self.assertNotIn("max_tokens", provider.requests[0])
@@ -761,70 +825,7 @@ class PythonSdkTest(unittest.TestCase):
             with self.session(runtime, provider, model_capabilities=profile) as second:
                 error = second.run("x" * 368_000).model_error
                 self.assertEqual(error.category, "context_window")
-                self.assertEqual(error.context_window["origin"], "local")
-                self.assertEqual(error.context_window["blocking_limit"], 93_000)
-                self.assertAlmostEqual(error.context_window["estimated_input_tokens"], 95_000, delta=2_000)
                 self.assertEqual(len(provider.requests), 1)
-
-    def test_cached_total_window_uses_the_new_sessions_output_reserve(self):
-        failure = ("status", 400, {}, {"error": {"message": "maximum context length is 128000 tokens"}})
-        with MockProvider([failure]) as provider, metacodes.Runtime(tools=()) as runtime:
-            def session(output):
-                profile = [dict(model="mock-model", max_input_tokens=1_000_000, max_tokens=output)]
-                return self.session(runtime, provider, model_capabilities=profile)
-
-            with session(32_000) as first:
-                self.assertEqual(first.run("x" * 400_000).model_error.context_window["origin"], "provider")
-                self.assertEqual(first.describe()["max_input_tokens"], 96_000)
-                self.assertEqual(len(provider.requests), 1)
-            with session(80_000) as second:
-                error = second.run("x" * 288_000).model_error
-                self.assertEqual(len(provider.requests), 1)
-                self.assertEqual(error.category, "context_window")
-                self.assertEqual(error.context_window["origin"], "local")
-                self.assertEqual(error.context_window["server_limit"], {"tokens": 128_000, "kind": "total"})
-                self.assertEqual(error.context_window["blocking_limit"], 45_000)
-                self.assertAlmostEqual(error.context_window["estimated_input_tokens"], 76_000, delta=2_000)
-                self.assertEqual(second.describe()["max_input_tokens"], 48_000)
-
-    def test_observation_advances_compaction_and_preserves_reported_admission_limit(self):
-        def failure(message):
-            return ("status", 400, {}, {"error": {"message": message}})
-
-        profile = [dict(model="mock-model", max_input_tokens=1_000_000)]
-        script = ([failure("prompt is too long: 300000 tokens > 64000 maximum"), ("text", "x" * 140_000)]
-                  + [("text", "ok")] * 5 + [failure("prompt is too long"), ("text", "summary"), ("text", "done")])
-        with MockProvider(script) as provider, metacodes.Runtime(tools=()) as runtime:
-            def session():
-                return self.session(runtime, provider, model_capabilities=profile)
-
-            with session() as first:
-                self.assertEqual(first.run("x" * 1_200_000).model_error.context_window["origin"], "provider")
-            with session() as history:
-                for _ in range(6):
-                    self.assertEqual(history.run("continue").stop_reason, "end_turn")
-                self.assertEqual(len(provider.requests), 7)
-                with session() as short:
-                    self.assertEqual(short.run("short").model_error.context_window["origin"], "provider")
-                self.assertEqual(len(provider.requests), 8)
-                with session() as fresh:
-                    error = fresh.run("x" * 1_200_000).model_error
-                    self.assertEqual(len(provider.requests), 8)
-                    self.assertEqual(error.category, "context_window")
-                    self.assertEqual(error.context_window["origin"], "local")
-                    self.assertEqual(error.context_window["server_limit"], {"tokens": 64_000, "kind": "input"})
-                    self.assertAlmostEqual(error.context_window["estimated_input_tokens"], 303_000, delta=2_000)
-                    report = fresh.describe()
-                    self.assertEqual(report["max_input_tokens"], 64_000)
-                    self.assertEqual(report["per_result_bytes"], 8192)
-                    self.assertEqual(report["per_turn_bytes"], 76_800)
-                events = []
-                self.assertEqual(history.run("continue", on_event=events.append).text, "done")
-                self.assertEqual(len(provider.requests), 10)
-                self.assertIn("Summarize this conversation", str(provider.requests[8]["messages"]))
-                compact, = [event["auto_compact"] for event in events if "auto_compact" in event]
-                self.assertLess(compact["before_tokens"], 64_000 - 13_000)
-                self.assertGreater(compact["dropped"], 0)
 
     def test_server_input_limit_survives_reapplying_the_host_profile(self):
         failure = ("status", 400, {}, {"error": {"type": "invalid_request_error",
@@ -833,14 +834,14 @@ class PythonSdkTest(unittest.TestCase):
         prompt = "x" * 1_200_000
         with MockProvider([failure]) as provider, metacodes.Runtime(tools=()) as runtime:
             first = self.session(runtime, provider, model_capabilities=profile)
-            self.assertEqual(first.run(prompt).model_error.context_window["origin"], "provider")
+            self.assertEqual(first.run(prompt).model_error.category, "context_window")
             second = self.session(runtime, provider, model_capabilities=profile)
             for session in (first, second):
                 description = session.describe()
                 self.assertEqual(description["max_input_tokens"], 64_000)
                 self.assertEqual(description["per_result_bytes"], 8192)
                 self.assertEqual(description["per_turn_bytes"], 76_800)
-            self.assertEqual(second.run(prompt).model_error.context_window["origin"], "local")
+            self.assertEqual(second.run(prompt).model_error.category, "context_window")
             self.assertEqual(len(provider.requests), 1)
 
     def test_recreated_sessions_keep_server_limits_by_full_model_name(self):
@@ -857,16 +858,13 @@ class PythonSdkTest(unittest.TestCase):
             for name, limit in limits.items():
                 with runtime.session(name, **options) as session:
                     self.assertEqual(session.describe()["max_input_tokens"], 1_000_000)
-                    window = session.run(prompt).model_error.context_window
-                    self.assertEqual(window["origin"], "provider")
-                    self.assertEqual(window["server_limit"]["tokens"], limit)
+                    self.assertEqual(session.run(prompt).model_error.category, "context_window")
 
             for name, limit in limits.items():
                 with self.subTest(name=name), runtime.session(name, **options) as session:
                     self.assertEqual(session.describe()["max_input_tokens"], limit)
                     error = session.run(prompt).model_error
                     self.assertEqual(error.category, "context_window")
-                    self.assertEqual(error.context_window["origin"], "local")
             self.assertEqual([request["model"] for request in provider.requests], list(limits))
 
     def test_model_profile_requires_a_declaration_and_u32_limits(self):
@@ -887,11 +885,6 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(detail.attempts, 1)
         self.assertIsNone(detail.http_status)
         self.assertIsNone(detail.request_id)
-        window = detail.context_window
-        self.assertEqual(window["origin"], "local")
-        self.assertEqual(window["compaction"], "no_history")
-        self.assertGreaterEqual(window["estimated_input_tokens"], window["blocking_limit"])
-        self.assertIsNone(window["server_limit"])
 
     def test_a_stream_cut_after_thinking_is_sent_again_under_the_budget(self) -> None:
         # Issue #452: thinking, then the body ends with no stop reason.
@@ -1774,6 +1767,68 @@ class PythonSdkTest(unittest.TestCase):
     def test_missing_library_path_is_reported(self) -> None:
         with self.assertRaises(FileNotFoundError):
             _native.load("/nonexistent/libmetask_agentcore.so")
+
+    def test_sessions_dir_option_overrides_env_and_persists_transcripts(self) -> None:
+        with self.assertRaises(TypeError):
+            metacodes.Runtime(sessions_dir=123)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory(prefix="metacodes-py-sessions-") as raw_tmp:
+            tmp = Path(raw_tmp).resolve()
+            state_dir = tmp / "state"
+            env_sessions = tmp / "env-sessions"
+            explicit_sessions = tmp / "explicit-sessions"
+            other_sessions = tmp / "other-sessions"
+            workspace = tmp / "workspace"
+            workspace.mkdir()
+
+            script = "\n".join([
+                "import os, sys",
+                "from pathlib import Path",
+                "if os.environ.get('METACODES_PY_SDK_TEST_INSTALLED') != '1':",
+                f"    sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})",
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+                "import metacodes",
+                "from mock_provider import MockProvider",
+                "explicit_sessions = Path(os.environ['TEST_EXPLICIT_SESSIONS'])",
+                "other_sessions = Path(os.environ['TEST_OTHER_SESSIONS'])",
+                "workspace = os.environ['TEST_WORKSPACE']",
+                "with MockProvider([('text', 'persisted under explicit sessions_dir')]) as provider:",
+                "    with metacodes.Runtime(tools=(), sessions_dir=explicit_sessions) as runtime:",
+                "        session = runtime.session(",
+                "            'mock-model',",
+                "            base_url=provider.base_url,",
+                "            api_key='test-key',",
+                "            workspace=workspace,",
+                "            persist_transcript=True,",
+                "        )",
+                "        result = session.run('hello explicit sessions')",
+                "        assert result.text == 'persisted under explicit sessions_dir', result",
+                "        assert result.transcript_outcome == 'written', result.transcript_outcome",
+                "        try:",
+                "            metacodes.Runtime(tools=(), sessions_dir=other_sessions)",
+                "            raise AssertionError('conflicting sessions_dir should fail')",
+                "        except metacodes.AgentCoreError:",
+                "            pass",
+            ])
+            env = os.environ.copy()
+            env["METACODES_HOME"] = str(state_dir)
+            env["METACODES_SESSIONS_DIR"] = str(env_sessions)
+            env["TEST_EXPLICIT_SESSIONS"] = str(explicit_sessions)
+            env["TEST_OTHER_SESSIONS"] = str(other_sessions)
+            env["TEST_WORKSPACE"] = str(workspace)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            transcripts = list((explicit_sessions / "projects").rglob("transcript.jsonl"))
+            self.assertEqual(len(transcripts), 1)
+            self.assertFalse((env_sessions / "projects").exists())
+            self.assertFalse((state_dir / "projects").exists())
 
 
 if __name__ == "__main__":

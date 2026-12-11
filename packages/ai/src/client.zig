@@ -21,6 +21,7 @@ const provider_mod = @import("api/provider.zig");
 const liveness_reader = @import("api/liveness_reader.zig");
 const sync = @import("platform").sync;
 const rng = @import("platform").rng;
+const name_lookup = @import("platform").name_lookup;
 const connection_gate = @import("api/connection_gate.zig");
 const http_connection = @import("api/http_connection.zig");
 const models_pages = @import("api/models_pages.zig");
@@ -794,10 +795,11 @@ pub const Client = struct {
     base_url: []const u8,
     /// 模型 catalog——启动时 `probeModels` 填充。构造后为空，调 probeModels 再生效。
     catalog: Catalog,
-    /// Host declarations about models' image input (issue #273). They outrank
-    /// the catalog: the Host knows its own route. Owned; empty by default.
+    /// Host declarations about models' image input (issue #273) and token
+    /// limits. They outrank the catalog and models.toml: the Host knows its
+    /// own route. Owned; empty by default.
     host_capabilities: image_capability.Declarations = .{},
-    /// 模型上下文窗口表(~/.metacode/models.toml)。precedence:命中此表 > catalog probe > 200K。
+    /// 模型上下文窗口表(~/.metacode/models.toml)。precedence:Host 声明 > 命中此表 > catalog probe > 200K。
     /// App 持有,借用不拥有(null = 未挂,落 catalog)。
     model_context: ?*const @import("api/model_context.zig").ModelContext = null,
     /// 用户 CLI `--max-tokens N` 覆盖；null = 自动（catalog → fallback table → default）。
@@ -848,7 +850,7 @@ pub const Client = struct {
     ) Client {
         return .{
             .allocator = allocator,
-            .http_client = http.Client{ .allocator = allocator, .io = io },
+            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
             .credential = .{ .fixed = api_key },
             .model = model,
             .base_url = base_url_override orelse ANTHROPIC_API_URL,
@@ -1056,7 +1058,8 @@ pub const Client = struct {
     pub fn resolveMaxTokensFor(client: *const Client, model: []const u8) u32 {
         const listed = client.catalog.maxTokensFor(model, client.max_tokens_override);
         if (client.max_tokens_override != null) return listed;
-        return context_pressure.requestOutputTokens(listed, client.resolveMaxInputTokensFor(model));
+        const declared = client.host_capabilities.maxTokensFor(model) orelse listed;
+        return context_pressure.requestOutputTokens(declared, client.resolveMaxInputTokensFor(model));
     }
 
     /// 按当前 model 解析 input context window(用于 auto-compact 阈值,非 output max_tokens)。
@@ -1065,11 +1068,8 @@ pub const Client = struct {
     }
 
     pub fn resolveMaxInputTokensFor(client: *const Client, model: []const u8) u32 {
-        // Precedence: a Host declaration, then models.toml, then the rest of the
-        // catalog and the 200K default.
-        if (client.catalog.entryFor(model)) |entry| {
-            if (entry.max_input_tokens) |limit| return limit;
-        }
+        // precedence:Host 声明 > ~/.metacode/models.toml 命中 > catalog(/v1/models probe)> 200K 默认。
+        if (client.host_capabilities.maxInputTokensFor(model)) |declared| return declared;
         if (client.model_context) |mc| {
             if (mc.windowFor(model)) |w| return w;
         }
