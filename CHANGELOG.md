@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.21.1-fork.2 — 2026-12-11
+
 ### Added
 
 - ABI revision 34: `RuntimeSettingsV1.sessions_dir` (offset 120) keeps saved
