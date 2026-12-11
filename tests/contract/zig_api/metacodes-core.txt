@@ -7443,6 +7443,7 @@ metacodes-core.kgd_install.Options.config_path: ?[]const u8 = null
 metacodes-core.kgd_install.Options.store_path: ?[]const u8 = null
 metacodes-core.kgd_install.Options.port: ?u16 = null
 metacodes-core.kgd_install.Options.rotate_api_key: bool = false
+metacodes-core.kgd_install.Options.exe_dir: ?[]const u8 = null
 metacodes-core.kgd_install.Outcome: struct
 metacodes-core.kgd_install.Outcome.config_path: []u8
 metacodes-core.kgd_install.Outcome.store_path: []u8
@@ -7451,7 +7452,7 @@ metacodes-core.kgd_install.Outcome.build_id: [71]u8
 metacodes-core.kgd_install.Outcome.reused_api_key: bool
 metacodes-core.kgd_install.Outcome.created_store: bool
 metacodes-core.kgd_install.Outcome.deinit: fn deinit(self: *Outcome, allocator: std.mem.Allocator) void
-metacodes-core.kgd_install.installedBuildId: fn installedBuildId(allocator: std.mem.Allocator, state_root: []const u8) Error![71]u8
+metacodes-core.kgd_install.installedBuildId: fn installedBuildId(allocator: std.mem.Allocator, state_root: []const u8, exe_dir: ?[]const u8) Error![71]u8
 metacodes-core.kgd_install.run: fn run(allocator: std.mem.Allocator, state_root: []const u8, options: Options) Error!Outcome
 metacodes-core.kgd_install.preferredPort: fn preferredPort(config_path: []const u8) u16
 metacodes-core.kgd_install.choosePort: fn choosePort(config_path: []const u8, avoid: ?u16) u16

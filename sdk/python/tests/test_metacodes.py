@@ -1121,6 +1121,14 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.text, "ready")
         self.assertEqual(sorted(tool["name"] for tool in provider.requests[0]["tools"]), sorted([*tools, "ReadArtifact"]))
 
+    def test_knowledge_graph_builtins_reach_the_provider_tool_surface(self) -> None:
+        tools = ["KgRemember", "KgRecall", "KgContext"]
+        with MockProvider([("text", "ready")]) as provider:
+            with metacodes.Runtime(tools=tools) as runtime:
+                result = self.session(runtime, provider).run("inspect the available tools")
+        self.assertEqual(result.text, "ready")
+        self.assertEqual(sorted(tool["name"] for tool in provider.requests[0]["tools"]), sorted([*tools, "ReadArtifact"]))
+
     def test_permission_request_reaches_the_handler_and_deny_holds(self) -> None:
         requests = []
 

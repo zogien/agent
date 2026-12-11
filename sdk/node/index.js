@@ -18,6 +18,7 @@ const BUILTIN_TOOLS = [
   'Agent', 'Task', 'TaskBatch',
   'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
   'WebSearch', 'WebFetch', 'AskUserQuestion', 'ReadArtifact',
+  'KgRemember', 'KgRecall', 'KgContext',
 ];
 const DEFAULT_TOOLS = ['Read', 'Glob', 'Grep'];
 const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
