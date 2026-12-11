@@ -102,6 +102,7 @@ pub const Error = error{
 pub const fixed_artifact_files = [_][]const u8{
     "bin/ripgrep-LICENSE-MIT",
     "licenses/quickjs-LICENSE",
+    "licenses/tinykg-LICENSE",
     "include/metask/agentcore.h",
     "bindings/zig/build.zig",
     "bindings/zig/build.zig.zon",
@@ -173,13 +174,29 @@ fn isLowerHex(bytes: []const u8) bool {
     return true;
 }
 
+/// What the build stages for a target beside `bin/rg[.exe]`: the filesystem
+/// helper, the KG service, the TinyKG pair it provisions and their receipts.
+pub fn stagedFiles(windows: bool) [6][]const u8 {
+    return if (windows) .{
+        "bin/metacodes-fs-helper.exe",          "bin/metacodes-kgd.exe",
+        "vendor/tinykg/tinykg.exe",             "vendor/tinykg/tinykgd.exe",
+        "vendor/tinykg/tinykg.provenance.json", "vendor/tinykg/tinykgd.provenance.json",
+    } else .{
+        "bin/metacodes-fs-helper",              "bin/metacodes-kgd",
+        "vendor/tinykg/tinykg",                 "vendor/tinykg/tinykgd",
+        "vendor/tinykg/tinykg.provenance.json", "vendor/tinykg/tinykgd.provenance.json",
+    };
+}
+
+const staged_file_count = stagedFiles(false).len;
+
 pub fn validateManifestFiles(
     files: []const FileEntry,
     library_path: []const u8,
     shared_library_path: []const u8,
     ripgrep_path: []const u8,
 ) Error!void {
-    var seen = [_]bool{false} ** (fixed_artifact_files.len + 4);
+    var seen = [_]bool{false} ** (fixed_artifact_files.len + 3 + staged_file_count);
     for (files) |file| {
         const index = artifactFileIndex(file.path, library_path, shared_library_path, ripgrep_path) orelse
             return error.UnexpectedFile;
@@ -190,17 +207,20 @@ pub fn validateManifestFiles(
     for (seen) |present| if (!present) return error.MissingFile;
 }
 
-/// The bundle must declare exactly one ripgrep runtime asset covering the
-/// staged `bin/rg[.exe]` file: the bundled workspace search executable ships with
-/// the bundle instead of being an ambient environment assumption.
+/// The bundle declares the third-party executables it ships, in this order:
+/// ripgrep at the staged `bin/rg[.exe]`, then the TinyKG CLI and daemon. They
+/// ship with the bundle instead of being an ambient environment assumption.
 pub fn validateRuntimeAssets(assets: []const RuntimeAsset, ripgrep_path: []const u8) Error!void {
-    if (assets.len != 1) return error.InvalidRuntimeAssets;
-    const asset = assets[0];
-    if (!std.mem.eql(u8, asset.name, "ripgrep") or
-        !std.mem.eql(u8, asset.path, ripgrep_path) or
-        asset.version.len == 0 or asset.revision.len == 0 or
-        asset.upstream.len == 0 or asset.license.len == 0 or asset.role.len == 0)
-        return error.InvalidRuntimeAssets;
+    const staged = stagedFiles(std.mem.endsWith(u8, ripgrep_path, ".exe"));
+    const expected = [_][2][]const u8{ .{ "ripgrep", ripgrep_path }, .{ "tinykg", staged[2] }, .{ "tinykgd", staged[3] } };
+    if (assets.len != expected.len) return error.InvalidRuntimeAssets;
+    for (assets, expected) |asset, want| {
+        if (!std.mem.eql(u8, asset.name, want[0]) or
+            !std.mem.eql(u8, asset.path, want[1]) or
+            asset.version.len == 0 or asset.revision.len == 0 or
+            asset.upstream.len == 0 or asset.license.len == 0 or asset.role.len == 0)
+            return error.InvalidRuntimeAssets;
+    }
 }
 
 /// The shared library file name each OS uses (#182).
@@ -251,10 +271,11 @@ fn artifactFileIndex(
     if (std.mem.eql(u8, path, library_path)) return 0;
     if (std.mem.eql(u8, path, shared_library_path)) return 1;
     if (std.mem.eql(u8, path, ripgrep_path)) return 2;
-    const helper = if (std.mem.endsWith(u8, ripgrep_path, ".exe")) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper";
-    if (std.mem.eql(u8, path, helper)) return 3;
+    for (stagedFiles(std.mem.endsWith(u8, ripgrep_path, ".exe")), 3..) |staged, index| {
+        if (std.mem.eql(u8, path, staged)) return index;
+    }
     const index = findFixed(&fixed_artifact_files, path) orelse return null;
-    return index + 4;
+    return index + 3 + staged_file_count;
 }
 
 fn findFixed(comptime expected: []const []const u8, actual: []const u8) ?usize {
@@ -270,7 +291,7 @@ const macos_shared_path = "lib/libmetask_agentcore.dylib";
 const posix_ripgrep_path = "bin/rg";
 const windows_ripgrep_path = "bin/rg.exe";
 const valid_files = makeValidFiles();
-const valid_runtime_assets = [_]RuntimeAsset{.{
+const valid_runtime_assets = [_]RuntimeAsset{ .{
     .name = "ripgrep",
     .version = "15.2.0",
     .revision = "e89fff89ac",
@@ -278,16 +299,33 @@ const valid_runtime_assets = [_]RuntimeAsset{.{
     .upstream = "https://github.com/BurntSushi/ripgrep",
     .license = "MIT OR Unlicense",
     .role = "bundled workspace search executable",
-}};
+}, .{
+    .name = "tinykg",
+    .version = "0.3.0",
+    .revision = "0b04014ba8d0bcb1f9f73c63c12e49f3c2ee1ece",
+    .path = "vendor/tinykg/tinykg",
+    .upstream = "https://github.com/metask-ai/tinykg",
+    .license = "Apache-2.0",
+    .role = "knowledge-graph CLI metacodes-kgd provisions",
+}, .{
+    .name = "tinykgd",
+    .version = "0.3.0",
+    .revision = "0b04014ba8d0bcb1f9f73c63c12e49f3c2ee1ece",
+    .path = "vendor/tinykg/tinykgd",
+    .upstream = "https://github.com/metask-ai/tinykg",
+    .license = "Apache-2.0",
+    .role = "knowledge-graph daemon metacodes-kgd supervises",
+} };
 
-fn makeValidFiles() [fixed_artifact_files.len + 4]FileEntry {
-    var files: [fixed_artifact_files.len + 4]FileEntry = undefined;
+fn makeValidFiles() [fixed_artifact_files.len + 3 + staged_file_count]FileEntry {
+    var files: [fixed_artifact_files.len + 3 + staged_file_count]FileEntry = undefined;
     files[0] = .{ .path = macos_library_path, .sha256 = hash };
     files[1] = .{ .path = macos_shared_path, .sha256 = hash };
     files[2] = .{ .path = posix_ripgrep_path, .sha256 = hash };
-    files[3] = .{ .path = "bin/metacodes-fs-helper", .sha256 = hash };
-    for (fixed_artifact_files, 0..) |path, index|
-        files[index + 4] = .{ .path = path, .sha256 = hash };
+    for (stagedFiles(false), 3..) |path, index|
+        files[index] = .{ .path = path, .sha256 = hash };
+    for (fixed_artifact_files, 3 + staged_file_count..) |path, index|
+        files[index] = .{ .path = path, .sha256 = hash };
     return files;
 }
 
@@ -505,7 +543,7 @@ test "manifest file set validates dynamic library name hashes and exact entries"
     windows_files[0].path = "lib/metask_agentcore.lib";
     windows_files[1].path = "lib/metask_agentcore.dll";
     windows_files[2].path = windows_ripgrep_path;
-    windows_files[3].path = "bin/metacodes-fs-helper.exe";
+    for (stagedFiles(true), 3..) |path, index| windows_files[index].path = path;
     try validateManifestFiles(&windows_files, windows_files[0].path, windows_files[1].path, windows_ripgrep_path);
     try std.testing.expectEqualStrings(hash, fileSha256(&valid_files, macos_library_path).?);
     try std.testing.expect(fileSha256(&valid_files, "lib/missing.lib") == null);
@@ -542,7 +580,7 @@ test "every fixed bundle file is a mandatory pinned bundle input" {
     }
 }
 
-test "runtime assets must pin exactly the staged ripgrep executable" {
+test "runtime assets pin exactly ripgrep and the TinyKG pair, in order" {
     try validateRuntimeAssets(&valid_runtime_assets, posix_ripgrep_path);
     try std.testing.expectError(error.InvalidRuntimeAssets, validateRuntimeAssets(&.{}, posix_ripgrep_path));
     try std.testing.expectError(
@@ -555,6 +593,26 @@ test "runtime assets must pin exactly the staged ripgrep executable" {
     var empty_version = valid_runtime_assets;
     empty_version[0].version = "";
     try std.testing.expectError(error.InvalidRuntimeAssets, validateRuntimeAssets(&empty_version, posix_ripgrep_path));
+    try std.testing.expectError(error.InvalidRuntimeAssets, validateRuntimeAssets(valid_runtime_assets[0..1], posix_ripgrep_path));
+    var swapped = valid_runtime_assets;
+    swapped[1] = valid_runtime_assets[2];
+    swapped[2] = valid_runtime_assets[1];
+    try std.testing.expectError(error.InvalidRuntimeAssets, validateRuntimeAssets(&swapped, posix_ripgrep_path));
+    var empty_license = valid_runtime_assets;
+    empty_license[2].license = "";
+    try std.testing.expectError(error.InvalidRuntimeAssets, validateRuntimeAssets(&empty_license, posix_ripgrep_path));
+}
+
+test "every staged file is a mandatory pinned bundle input" {
+    for (stagedFiles(false)) |required| {
+        const index = for (valid_files, 0..) |entry, i| {
+            if (std.mem.eql(u8, entry.path, required)) break i;
+        } else return error.StagedFileNotPinned;
+        var missing: [valid_files.len - 1]FileEntry = undefined;
+        @memcpy(missing[0..index], valid_files[0..index]);
+        @memcpy(missing[index..], valid_files[index + 1 ..]);
+        try std.testing.expectError(error.MissingFile, validateManifestFiles(&missing, macos_library_path, macos_shared_path, posix_ripgrep_path));
+    }
 }
 
 test "manifest file set requires the shared library beside the static one" {

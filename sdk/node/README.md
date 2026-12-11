@@ -472,6 +472,25 @@ connector can throw an error with a `code` of `timeout`, `network_error`,
 `fatal`. Use `indeterminate` if a tool invocation may have reached the server.
 See the [connector contract](../../doc/AGENTCORE_BINARY_ABI.md#mcp-runtime-catalog-and-session-view).
 
+## Knowledge graph
+
+`KgRemember`, `KgRecall` and `KgContext` work through `metacodes-kgd`, a
+service the platform package carries with the TinyKG binaries it runs.
+Nothing starts it unless the Runtime names it in `settings.kgServiceExecutable`:
+
+```js
+const { Runtime, resolve } = require('@zogien/agent-sdk');
+
+const runtime = new Runtime({
+  tools: ['Read', 'KgRemember', 'KgRecall', 'KgContext'],
+  settings: { kgServiceExecutable: resolve().kgServiceExecutable },
+});
+```
+
+A Session that names one of these tools starts the service on first use. The
+graph lives under the state directory, and the service keeps running after
+the Runtime closes, for the next Runtime with the same state directory.
+
 ## Host-scheduled teams
 
 Create a Runtime with `enableTeams: true`. Give the lead Session
@@ -497,3 +516,5 @@ node --test sdk/node/test/metacodes.test.js
 The build uses Zig 0.16 and the pinned Node-API headers. Set `NODE_INCLUDE_DIR`
 to use an existing set of headers. Consumer tests run against a local scripted
 provider. Set `METACODES_NODE_SDK_REQUIRE_LIB=1` to require the native build.
+The knowledge-graph test runs the `metacodes-kgd` of the bundle built for this
+machine, or the one `METACODES_TEST_KGD` names.

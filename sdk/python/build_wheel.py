@@ -5,7 +5,8 @@
     python3 sdk/python/build_wheel.py --bundle zig-out/agentcore/<resolved-target> --out dist/
 
 The wheel carries the package sources plus, under ``metacodes/_lib/``, the
-bundle's shared library, its ripgrep and their licenses. It is built with the
+bundle's shared library and executables, and under ``metacodes/vendor/tinykg/``
+the TinyKG pair ``metacodes-kgd`` runs, with their licenses. It is built with the
 standard library only (no setuptools/wheel), deterministically: fixed
 timestamps, sorted entries, so the same inputs give the same bytes.
 
@@ -78,10 +79,15 @@ def build(bundle: Path, out_dir: Path, tag_override: str = "", formal: bool = Fa
     for path in sorted(source.rglob("*.py")):
         files["%s/%s" % (PACKAGE, path.relative_to(source).as_posix())] = (path.read_bytes(), 0o644)
     files["%s/_lib/%s" % (PACKAGE, library.name)] = (library.read_bytes(), 0o755)
-    for asset in sorted((bundle / "bin").glob("*")):
-        if asset.is_file():
-            mode = 0o755 if asset.name in ("rg", "rg.exe") else 0o644
-            files["%s/_lib/%s" % (PACKAGE, asset.name)] = (asset.read_bytes(), mode)
+    executables = {item["path"] for item in manifest.get("runtime_assets", [])}
+    executables.update(item["path"] for item in manifest["files"] if item["path"].startswith("bin/") and "LICENSE" not in item["path"])
+    for item in manifest["files"]:
+        rel = item["path"]
+        mode = 0o755 if rel in executables else 0o644
+        if rel.startswith("bin/"):
+            files["%s/_lib/%s" % (PACKAGE, rel[len("bin/"):])] = ((bundle / rel).read_bytes(), mode)
+        elif rel.startswith(("vendor/", "licenses/")):
+            files["%s/%s" % (PACKAGE, rel)] = ((bundle / rel).read_bytes(), mode)
 
     dist_info = "%s-%s.dist-info" % (PACKAGE, version)
     files["%s/licenses/LICENSE" % dist_info] = ((root / "LICENSE").read_bytes(), 0o644)

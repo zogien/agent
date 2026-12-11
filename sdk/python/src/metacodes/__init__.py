@@ -43,6 +43,7 @@ from ._native import (
     UI_UNRENDERABLE,
     AgentCoreError,
     candidate_library_paths,
+    kg_service_executable,
     permission_mode_code,
 )
 
@@ -75,6 +76,7 @@ __all__ = [
     "ToolError",
     "UiRequest",
     "candidate_library_paths",
+    "kg_service_executable",
     "stream_tool",
     "permission_mode_code",
     "tool",

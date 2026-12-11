@@ -22,6 +22,8 @@ export interface Bundle {
   binDir: string;
   bindingsDir: string;
   sharedLibrary: string;
+  /** The knowledge-graph service to pass as `settings.kgServiceExecutable`. */
+  kgServiceExecutable: string;
 }
 
 export interface PlatformPackage {

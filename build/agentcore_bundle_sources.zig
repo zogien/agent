@@ -6,6 +6,7 @@ pub const InstalledFile = struct {
 pub const installed_files = [_]InstalledFile{
     .{ .source = "vendor/ripgrep/LICENSE-MIT", .bundle_path = "bin/ripgrep-LICENSE-MIT" },
     .{ .source = "vendor/quickjs/LICENSE", .bundle_path = "licenses/quickjs-LICENSE" },
+    .{ .source = "vendor/tinykg/LICENSE", .bundle_path = "licenses/tinykg-LICENSE" },
     .{ .source = "sdk/metask/agentcore.h", .bundle_path = "include/metask/agentcore.h" },
     .{ .source = "sdk/zig/build.zig", .bundle_path = "bindings/zig/build.zig" },
     .{ .source = "sdk/zig/root.zig", .bundle_path = "bindings/zig/src/root.zig" },

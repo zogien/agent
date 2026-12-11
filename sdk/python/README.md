@@ -308,6 +308,26 @@ After the member sends a message to `team-lead`, `lead.poll_team()` takes the
 unread messages as a string suitable for its next Run. An empty inbox or a
 member Session returns `None`.
 
+## Knowledge graph
+
+`KgRemember`, `KgRecall` and `KgContext` work through `metacodes-kgd`, a
+service the SDK bundle and platform wheels carry with the TinyKG binaries it
+runs. Nothing starts it unless the Runtime names it:
+
+```python
+with metacodes.Runtime(
+    tools=["Read", "KgRemember", "KgRecall", "KgContext"],
+    settings={"kg_service_executable": metacodes.kg_service_executable()},
+) as runtime:
+    ...
+```
+
+`metacodes.kg_service_executable()` finds it beside the library the package
+loads and returns `None` when it is not there. A Session that names one of these
+tools starts the service on first use. The graph lives under the state
+directory, and the service keeps running after the Runtime closes, for the next
+Runtime with the same state directory.
+
 ## Where the native library comes from
 
 Platform wheels carry `libmetask_agentcore` and ripgrep inside the package;

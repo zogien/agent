@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -152,10 +152,12 @@ function packPlatform(work, archive, platform, expected) {
   assert.equal(sha256(path.join(unpacked, "node/metacodes.node")), addonDigest);
   assert.equal(sha256(path.join(unpacked, "manifest.json")), sha256(manifestPath));
   if (os !== "win32") {
+    const executables = new Set(manifest.runtime_assets.map((asset) => asset.path));
     for (const file of manifest.files) {
-      if (file.path.startsWith("bin/") && !file.path.includes("LICENSE")) {
-        assert(statSync(path.join(unpacked, file.path)).mode & 0o100, `not executable: ${file.path}`);
-      }
+      if (file.path.startsWith("bin/") && !file.path.includes("LICENSE")) executables.add(file.path);
+    }
+    for (const file of executables) {
+      assert(statSync(path.join(unpacked, file)).mode & 0o100, `not executable: ${file}`);
     }
   }
   return { version: abiVersion, revision: abiRevision };
@@ -232,6 +234,10 @@ function checkInstallation(work, abiRevision) {
   assert.equal(bundle.abiRevision, abiRevision);
   assert(existsSync(bundle.sharedLibrary), "installed SDK shared library is missing");
   assert(existsSync(path.join(bundle.includeDir, "metask", "agentcore.h")), "SDK header is missing");
+  assert(statSync(bundle.kgServiceExecutable).mode & 0o100, "installed KG service is missing or not executable");
+  const kgdHelp = spawnSync(bundle.kgServiceExecutable, ["--help"], { encoding: "utf8" });
+  assert.equal(kgdHelp.status, 0, kgdHelp.stderr);
+  assert.match(kgdHelp.stderr, /usage: metacodes-kgd/);
   console.log(`Verified npm installation and SDK resolution for ${hostTarget}`);
 }
 

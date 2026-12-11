@@ -23,8 +23,10 @@ pub const Inputs = struct {
     tinykg_stage_step: *std.Build.Step,
     test_harness_mod: *std.Build.Module,
     sandbox_helper_exe: *std.Build.Step.Compile,
+    kgd_exe: *std.Build.Step.Compile,
     http_status_gate_step: *std.Build.Step,
     tinykg: ?root.StagedTinyKg,
+    tinykgd: ?root.StagedTinyKgd,
 };
 
 pub const Outputs = struct {
@@ -364,6 +366,12 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     });
     stage_agentcore_ripgrep.setCwd(b.path("."));
     isolateHome(stage_agentcore_ripgrep, "agentcore-stage-ripgrep");
+    // The KG service a Host names in `kg_service_executable`, with the staged
+    // TinyKG pair where it looks for them: `<bundle>/vendor/tinykg`.
+    const install_agentcore_kgd = b.addInstallArtifact(inputs.kgd_exe, .{
+        .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
+        .pdb_dir = .disabled,
+    });
     const missing_agentcore_target = if (target_was_explicit)
         null
     else
@@ -401,6 +409,20 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     manifest_cmd.step.dependOn(&install_agentcore_shared.step);
     manifest_cmd.step.dependOn(&install_agentcore_sandbox_helper.step);
     manifest_cmd.step.dependOn(&stage_agentcore_ripgrep.step);
+    manifest_cmd.step.dependOn(&install_agentcore_kgd.step);
+    if (inputs.tinykg != null and inputs.tinykgd != null) {
+        const tinykg_dir: std.Build.InstallDir = .{ .custom = b.fmt("{s}/vendor/tinykg", .{agentcore_bundle_rel}) };
+        const cli = inputs.tinykg.?;
+        const daemon = inputs.tinykgd.?;
+        for ([_]struct { std.Build.LazyPath, []const u8 }{
+            .{ cli.artifact, std.fs.path.basename(cli.installed_path) },
+            .{ cli.receipt, "tinykg.provenance.json" },
+            .{ daemon.artifact, std.fs.path.basename(daemon.installed_path) },
+            .{ daemon.receipt, "tinykgd.provenance.json" },
+        }) |file| manifest_cmd.step.dependOn(&b.addInstallFileWithDir(file[0], tinykg_dir, file[1]).step);
+    } else {
+        manifest_cmd.step.dependOn(&b.addFail("the AgentCore bundle needs the checked-in TinyKG CLI and daemon for this target").step);
+    }
     const consumer_link_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
     addNestedBuildCacheArgs(b, consumer_link_cmd);
     consumer_link_cmd.addArgs(&.{

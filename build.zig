@@ -442,15 +442,18 @@ fn tinyKgBinaryInput(b: *std.Build, target: std.Target) TinyKgBinaryInput {
 pub const StagedTinyKg = struct {
     install_step: *std.Build.Step,
     artifact: std.Build.LazyPath,
+    /// `tinykg.provenance.json`, which the AgentCore bundle ships beside it.
+    receipt: std.Build.LazyPath,
     installed_path: []const u8,
     source_sha256: []const u8,
 };
 
-const StagedTinyKgd = struct {
+pub const StagedTinyKgd = struct {
     install_step: *std.Build.Step,
     /// `vendor/tinykg/tinykgd.provenance.json`, which the release unit ships.
     receipt_install_step: *std.Build.Step,
     artifact: std.Build.LazyPath,
+    receipt: std.Build.LazyPath,
     installed_path: []const u8,
     source_sha256: []const u8,
 };
@@ -1153,6 +1156,7 @@ pub fn build(b: *std.Build) void {
             staged_tinykg = .{
                 .install_step = &install_binary.step,
                 .artifact = staged_binary,
+                .receipt = staged_receipt,
                 .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, bin_name),
                 .source_sha256 = input.sha256,
             };
@@ -1179,7 +1183,7 @@ pub fn build(b: *std.Build) void {
                 // `tinykg:stage` plus the test wiring stage it everywhere else.
                 tinykg_stage_step.dependOn(&install_daemon.step);
                 tinykg_stage_step.dependOn(&install_daemon_receipt.step);
-                staged_tinykgd = .{ .install_step = &install_daemon.step, .receipt_install_step = &install_daemon_receipt.step, .artifact = staged_daemon, .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, daemon_name), .source_sha256 = daemon.sha256 };
+                staged_tinykgd = .{ .install_step = &install_daemon.step, .receipt_install_step = &install_daemon_receipt.step, .artifact = staged_daemon, .receipt = staged_daemon_receipt, .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, daemon_name), .source_sha256 = daemon.sha256 };
             }
         },
         .explicit => |input| {
@@ -1219,6 +1223,7 @@ pub fn build(b: *std.Build) void {
             staged_tinykg = .{
                 .install_step = &install_binary.step,
                 .artifact = staged_binary,
+                .receipt = staged_receipt,
                 .installed_path = b.getInstallPath(.{ .custom = "vendor/tinykg" }, bin_name),
                 .source_sha256 = input.sha256,
             };
@@ -1413,7 +1418,9 @@ pub fn build(b: *std.Build) void {
         .test_core_mod = test_core_mod,
         .tinykg_stage_step = tinykg_stage_step,
         .sandbox_helper_exe = sandbox_helper_exe,
+        .kgd_exe = kgd_exe,
         .tinykg = staged_tinykg,
+        .tinykgd = staged_tinykgd,
         .http_status_gate_step = http_status_gate_step,
     });
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;

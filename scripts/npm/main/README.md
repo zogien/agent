@@ -52,6 +52,14 @@ bundle.target; // "x86_64-windows-msvc"
 `resolve()` only says where the bundle is. Consume the bundle whole and check it
 against its `manifest.json`, as the bundle's own README describes.
 
+## Knowledge graph
+
+The bundle carries `metacodes-kgd`, the service behind the `KgRemember`,
+`KgRecall` and `KgContext` tools, with the TinyKG binaries it runs.
+`bundle.kgServiceExecutable` is its path; the
+[Node SDK guide](https://github.com/zogien/agent/blob/main/sdk/node/README.md#knowledge-graph)
+shows how a Runtime uses it.
+
 ## Building for another platform
 
 npm installs the package for the machine it runs on. To fetch a different

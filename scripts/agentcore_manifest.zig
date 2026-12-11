@@ -73,6 +73,15 @@ const Manifest = struct {
     files: []const FileEntry,
 };
 
+/// The vendored TinyKG pair: version, upstream and license from the pin
+/// (deps/tinykg.json), source commit from vendor/tinykg/manifest.json.
+const TinyKgPin = struct {
+    version: []const u8,
+    source_commit: []const u8,
+    source_repository: []const u8,
+    license: []const u8,
+};
+
 /// The bundle's shared library for Hosts that load one at run time (#182):
 /// the file (also pinned in `files`), its only ABI export, its own load name,
 /// and the system libraries the loader must find.
@@ -122,9 +131,11 @@ pub fn main(init: std.process.Init) !void {
     else
         &no_link_inputs;
     const system_frameworks: []const []const u8 = &no_link_inputs;
-    const ripgrep_rel: []const u8 = if (std.mem.eql(u8, os, "windows")) "bin/rg.exe" else "bin/rg";
-    const sandbox_helper_rel: []const u8 = if (std.mem.eql(u8, os, "windows")) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper";
+    const windows = std.mem.eql(u8, os, "windows");
+    const ripgrep_rel: []const u8 = if (windows) "bin/rg.exe" else "bin/rg";
+    const staged_rel = contract.stagedFiles(windows);
     const ripgrep_pin = try loadRipgrepPin(allocator, init.io);
+    const tinykg_pin = try loadTinyKgPin(allocator, init.io);
     const readme = try renderReadme(
         allocator,
         version,
@@ -134,6 +145,7 @@ pub fn main(init: std.process.Init) !void {
         source.commit,
         ripgrep_rel,
         ripgrep_pin.upstream_release,
+        tinykg_pin.version,
         shared_file,
     );
     const zon = try renderZon(allocator, version);
@@ -159,9 +171,10 @@ pub fn main(init: std.process.Init) !void {
         .limited(1024 * 1024 * 1024),
     );
     const shared_image = try binary.read(allocator, shared_bytes);
-    const target_paths = [_][]const u8{ library_rel, shared_rel, ripgrep_rel, sandbox_helper_rel };
+    const target_paths = [_][]const u8{ library_rel, shared_rel, ripgrep_rel };
     var relative_paths: std.ArrayList([]const u8) = .empty;
     try relative_paths.appendSlice(allocator, &target_paths);
+    try relative_paths.appendSlice(allocator, &staged_rel);
     try relative_paths.appendSlice(allocator, &contract.fixed_artifact_files);
     const digests = try allocator.alloc([64]u8, relative_paths.items.len);
     const files = try allocator.alloc(FileEntry, relative_paths.items.len);
@@ -200,7 +213,7 @@ pub fn main(init: std.process.Init) !void {
             .install_name = shared_image.install_name,
             .needed = shared_image.needed,
         },
-        .runtime_assets = &.{.{
+        .runtime_assets = &.{ .{
             .name = "ripgrep",
             .version = ripgrep_pin.upstream_release,
             .revision = ripgrep_pin.upstream_revision,
@@ -208,7 +221,23 @@ pub fn main(init: std.process.Init) !void {
             .upstream = ripgrep_pin.source_repository,
             .license = ripgrep_pin.license,
             .role = "bundled workspace search executable",
-        }},
+        }, .{
+            .name = "tinykg",
+            .version = tinykg_pin.version,
+            .revision = tinykg_pin.source_commit,
+            .path = staged_rel[2],
+            .upstream = tinykg_pin.source_repository,
+            .license = tinykg_pin.license,
+            .role = "knowledge-graph CLI metacodes-kgd provisions",
+        }, .{
+            .name = "tinykgd",
+            .version = tinykg_pin.version,
+            .revision = tinykg_pin.source_commit,
+            .path = staged_rel[3],
+            .upstream = tinykg_pin.source_repository,
+            .license = tinykg_pin.license,
+            .role = "knowledge-graph daemon metacodes-kgd supervises",
+        } },
         .files = files,
     };
     const json = try std.json.Stringify.valueAlloc(allocator, manifest, .{ .whitespace = .indent_2 });
@@ -267,6 +296,32 @@ fn parseRipgrepPin(allocator: std.mem.Allocator, bytes: []const u8) !RipgrepPin 
         parsed.source_repository.len == 0 or parsed.license.len == 0)
         return error.InvalidRipgrepPin;
     return parsed;
+}
+
+fn loadTinyKgPin(allocator: std.mem.Allocator, io: std.Io) !TinyKgPin {
+    const pin = try std.Io.Dir.cwd().readFileAlloc(io, "deps/tinykg.json", allocator, .limited(64 * 1024));
+    const bundle = try std.Io.Dir.cwd().readFileAlloc(io, "vendor/tinykg/manifest.json", allocator, .limited(1024 * 1024));
+    return parseTinyKgPin(allocator, pin, bundle);
+}
+
+fn parseTinyKgPin(allocator: std.mem.Allocator, pin_bytes: []const u8, bundle_bytes: []const u8) !TinyKgPin {
+    const pin = try std.json.parseFromSliceLeaky(struct {
+        tinykg_version: []const u8,
+        source_repository: []const u8,
+        license: []const u8,
+    }, allocator, pin_bytes, .{ .ignore_unknown_fields = true });
+    const bundle = try std.json.parseFromSliceLeaky(struct { source_commit: []const u8 }, allocator, bundle_bytes, .{
+        .ignore_unknown_fields = true,
+    });
+    if (pin.tinykg_version.len == 0 or pin.source_repository.len == 0 or pin.license.len == 0 or
+        bundle.source_commit.len == 0)
+        return error.InvalidTinyKgPin;
+    return .{
+        .version = pin.tinykg_version,
+        .source_commit = bundle.source_commit,
+        .source_repository = pin.source_repository,
+        .license = pin.license,
+    };
 }
 
 fn versionAtHead(allocator: std.mem.Allocator, io: std.Io, sdk_version: []const u8, source: SourceIdentity) ![]const u8 {
@@ -349,6 +404,7 @@ fn renderReadme(
     commit: []const u8,
     ripgrep_rel: []const u8,
     ripgrep_version: []const u8,
+    tinykg_version: []const u8,
     shared_file: []const u8,
 ) ![]const u8 {
     return std.fmt.allocPrint(allocator,
@@ -379,6 +435,13 @@ fn renderReadme(
         \\the operation if the helper or platform backend cannot run; it never opens
         \\the target on the Host as a fallback. Windows has no sandbox backend.
         \\
+        \\`bin/metacodes-kgd` (`.exe` on Windows) is the knowledge-graph service, built from
+        \\this same revision. A Host that offers KgRemember, KgRecall or KgContext passes its
+        \\absolute path as `RuntimeSettingsV1.kg_service_executable`; nothing names it by
+        \\default. It runs `vendor/tinykg/tinykg` and `tinykgd`, the TinyKG {s} CLI and daemon
+        \\(Apache-2.0, text at `licenses/tinykg-LICENSE`, declared in `runtime_assets`), so
+        \\keep `bin` and `vendor` side by side.
+        \\
         \\The ABI is experimental and requires an exact revision match. Ownership, lifetime, concurrency,
         \\and failure contracts are defined by `doc/AGENTCORE_BINARY_ABI.md` at the source commit above.
         \\Revision {d} of ABI v{d} exposes one {d}-byte root plus {d} mandatory tables ({s}).
@@ -400,6 +463,7 @@ fn renderReadme(
         shared_file,
         ripgrep_rel,
         ripgrep_version,
+        tinykg_version,
         abi_types.ABI_REVISION,
         abi_types.ABI_VERSION_V1,
         @sizeOf(abi_types.ApiV1),
@@ -499,9 +563,27 @@ test "ripgrep pin parses the vendor manifest identity and rejects empty fields" 
     ));
 }
 
+test "TinyKG pin joins the dependency pin and the vendored source commit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const dependency =
+        \\{"license":"Apache-2.0","source_repository":"https://github.com/metask-ai/tinykg","tinykg_version":"0.3.0"}
+    ;
+    const vendored =
+        \\{"source_commit":"0b04014ba8d0bcb1f9f73c63c12e49f3c2ee1ece","artifacts":[]}
+    ;
+    const pin = try parseTinyKgPin(arena.allocator(), dependency, vendored);
+    try std.testing.expectEqualStrings("0.3.0", pin.version);
+    try std.testing.expectEqualStrings("0b04014ba8d0bcb1f9f73c63c12e49f3c2ee1ece", pin.source_commit);
+    const unlicensed =
+        \\{"license":"","source_repository":"x","tinykg_version":"0.3.0"}
+    ;
+    try std.testing.expectError(error.InvalidTinyKgPin, parseTinyKgPin(arena.allocator(), unlicensed, vendored));
+}
+
 test "the bundle README states the current ABI revision, root size and tables" {
     const allocator = std.testing.allocator;
-    const readme = try renderReadme(allocator, "1.2.3", "t", "zt", "rt", "c", "bin/rg", "15", "lib.so");
+    const readme = try renderReadme(allocator, "1.2.3", "t", "zt", "rt", "c", "bin/rg", "15", "0.3.0", "lib.so");
     defer allocator.free(readme);
     const revision_line = try std.fmt.allocPrint(allocator, "Revision {d} of ABI v{d} exposes one {d}-byte root plus {d} mandatory tables", .{
         abi_types.ABI_REVISION,

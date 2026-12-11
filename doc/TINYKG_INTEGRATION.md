@@ -412,6 +412,21 @@ generation sequence, which a transport pinned to the old instance rejects by
 design (`IncompatibleDaemon`); reconnecting a live session to a new instance
 needs epoch handling in the transaction controller.
 
+### In the AgentCore SDK bundle (fork)
+
+The fork has no CLI, so every AgentCore bundle, and the npm platform packages
+built from it, carries the service as its own executable:
+`bin/metacodes-kgd[.exe]`, built from the same revision, with the staged pair and
+their receipts in `vendor/tinykg/` and the license at `licenses/tinykg-LICENSE`.
+`manifest.json` pins all six files and declares `tinykg` and `tinykgd` in
+`runtime_assets`; a target without a checked-in pair cannot be bundled.
+
+A Host opts in by passing the absolute path of `metacodes-kgd` as
+`RuntimeSettingsV1.kg_service_executable` (Node `resolve().kgServiceExecutable`,
+Python `metacodes.kg_service_executable()`); the SDKs never fill it in. A
+Session that names a KG tool then autostarts `<it> --state-dir <state root> kgd`
+as above, and provisioning finds the pair in `vendor/tinykg` beside its `bin`.
+
 ## Ownership and prompt-cache boundary
 
 Metacodes owns proposals, policy/Lean admission, re-observation, transactions,
