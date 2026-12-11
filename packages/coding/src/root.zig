@@ -120,6 +120,7 @@ pub const kg = struct {
     pub const inject = @import("kg/inject.zig");
     pub const kgd = struct {
         pub const bridge = @import("kg/kgd/bridge.zig");
+        pub const command = @import("kg/kgd/command.zig");
         pub const identity = @import("kg/kgd/identity.zig");
         pub const install = @import("kg/kgd/install.zig");
         pub const runtime = @import("kg/kgd/runtime.zig");

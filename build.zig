@@ -1223,6 +1223,24 @@ pub fn build(b: *std.Build) void {
         },
     }
 
+    // The TinyKG service an embedding Host names in
+    // `RuntimeSettingsV1.kg_service_executable`. It finds tinykg and tinykgd in
+    // the `vendor/tinykg` that `tinykg:stage` installs beside its `bin`.
+    const kgd_mod = b.createModule(.{
+        .root_source_file = b.path("packages/coding/src/kgd_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = agentcore_strip,
+    });
+    addPackageFileImports(b, kgd_mod, "coding");
+    const kgd_exe = b.addExecutable(.{ .name = "metacodes-kgd", .root_module = kgd_mod });
+    kgd_exe.link_data_sections = needsCoffTlsDataSections(target.result);
+    const install_kgd = b.addInstallArtifact(kgd_exe, .{ .pdb_dir = .disabled });
+    const kgd_step = b.step("kgd", "Build metacodes-kgd, the TinyKG service a Host can start, and stage TinyKG beside it");
+    kgd_step.dependOn(&install_kgd.step);
+    kgd_step.dependOn(tinykg_stage_step);
+
     // ── Lean governance kernels (scripts/install.sh, kernel-gated tests) ───
     // Built from this checkout's own control-plane/lean, so an install and the
     // kernels it runs are always the same version. The release layout still

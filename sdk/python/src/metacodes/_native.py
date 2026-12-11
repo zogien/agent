@@ -199,6 +199,9 @@ BUILTIN_TOOLS = (
     "TaskList",
     "TaskGet",
     "TaskStop",
+    "KgRemember",
+    "KgRecall",
+    "KgContext",
 )
 
 

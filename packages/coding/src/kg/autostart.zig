@@ -111,6 +111,12 @@ pub const Autostart = struct {
         self.allocator.destroy(self);
     }
 
+    /// Provisioning and repinning resolve TinyKG beside the service's
+    /// executable, which for an embedding Host is not this process's own.
+    fn serviceDir(self: *const Autostart) ?[]const u8 {
+        return std.fs.path.dirname(self.executable);
+    }
+
     pub fn hook(self: *Autostart) KgClient.Autostart {
         return .{ .ctx = self, .start = startThunk };
     }
@@ -155,7 +161,7 @@ pub const Autostart = struct {
             // A configuration the user named must exist; only the default is
             // ours to create.
             if (custom_config) return false;
-            var outcome = kgd_install.run(a, self.state_root, .{ .port = kgd_install.choosePort(config_path, null) }) catch |err| {
+            var outcome = kgd_install.run(a, self.state_root, .{ .port = kgd_install.choosePort(config_path, null), .exe_dir = self.serviceDir() }) catch |err| {
                 log.warn("kg", "TinyKG service provisioning failed: {s}", .{@errorName(err)});
                 return false;
             };
@@ -187,7 +193,7 @@ pub const Autostart = struct {
                 const moved = kgd_install.choosePort(config_path, port);
                 // The probe, like every request a session made, presented the
                 // key to that service: move with a new one.
-                var outcome = kgd_install.run(a, self.state_root, .{ .port = moved, .rotate_api_key = true }) catch |err| {
+                var outcome = kgd_install.run(a, self.state_root, .{ .port = moved, .rotate_api_key = true, .exe_dir = self.serviceDir() }) catch |err| {
                     log.warn("kg", "TinyKG port {d} is held by another service and moving off it failed: {s}", .{ port, @errorName(err) });
                     return false;
                 };
@@ -229,7 +235,7 @@ pub const Autostart = struct {
             log.warn("kg", "the TinyKG service on port {d} runs other binaries than {s} pins; repin it with `metacodes kg install --config {s}`", .{ target.port, config_path, config_path });
             return false;
         }
-        const installed = kgd_install.installedBuildId(self.allocator, self.state_root) catch |err| {
+        const installed = kgd_install.installedBuildId(self.allocator, self.state_root, self.serviceDir()) catch |err| {
             log.warn("kg", "cannot read the installed TinyKG binaries' identity to repin the service: {s}", .{@errorName(err)});
             return false;
         };
@@ -242,7 +248,7 @@ pub const Autostart = struct {
 
     /// Before starting a service: its build is the installed binaries'.
     fn repinBeforeStart(self: *Autostart, target: Target) void {
-        const installed = kgd_install.installedBuildId(self.allocator, self.state_root) catch return; // the start reports it
+        const installed = kgd_install.installedBuildId(self.allocator, self.state_root, self.serviceDir()) catch return; // the start reports it
         if (std.mem.eql(u8, target.build_id, &installed)) return;
         _ = self.repin(target, &installed);
     }
@@ -250,7 +256,7 @@ pub const Autostart = struct {
     /// What `metacodes kg install` does: the key, the port and the store
     /// stay; the pin becomes the installed binaries' id.
     fn repin(self: *Autostart, target: Target, installed: []const u8) bool {
-        var outcome = kgd_install.run(self.allocator, self.state_root, .{}) catch |err| {
+        var outcome = kgd_install.run(self.allocator, self.state_root, .{ .exe_dir = self.serviceDir() }) catch |err| {
             log.warn("kg", "repinning the TinyKG service failed: {s}", .{@errorName(err)});
             return false;
         };
