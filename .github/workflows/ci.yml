@@ -95,6 +95,9 @@ jobs:
             sdk/node/prebuilds/win32-arm64/*.dll
             sdk/node/prebuilds/win32-arm64/*.exe
             zig-out/bin/mock_mcp_server.exe
+            zig-out/agentcore/*/manifest.json
+            zig-out/agentcore/*/bin/metacodes-kgd.exe
+            zig-out/agentcore/*/vendor/tinykg/*
           if-no-files-found: error
 
   windows-arm64-tests:

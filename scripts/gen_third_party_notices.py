@@ -137,9 +137,9 @@ def rows(root: Path) -> list:
         f"({ripgrep['source_repository']}, revision `{ripgrep['upstream_revision']}`) | {ripgrep['license']}; "
         "MIT text retained at `vendor/ripgrep/LICENSE-MIT` and shipped with the bundle notice |",
         f"| TinyKG {tinykg['tinykg_version']} | checked-in target-specific CLI (`tinykg`) and daemon (`tinykgd`) binaries, "
-        "both shipped under `vendor/tinykg/` | `vendor/tinykg/manifest.json` "
+        "both shipped under the AgentCore bundle's `vendor/tinykg/` for `bin/metacodes-kgd[.exe]` | `vendor/tinykg/manifest.json` "
         f"({tinykg['source_repository']}, source commit `{tinykg_bundle['source_commit'][:12]}`) | {tinykg['license']}; "
-        "license retained at `vendor/tinykg/LICENSE` |",
+        "license retained at `vendor/tinykg/LICENSE` and shipped as the bundle's `licenses/tinykg-LICENSE` |",
         ZIG_ROW,
         f"| Lean 4 toolchain (leanprover/lean4:v{lean}) | build toolchain for the Lean governance kernels; its runtime "
         "libraries ship inside them (rows below) | `control-plane/lean/lean-toolchain` | Apache-2.0 |",

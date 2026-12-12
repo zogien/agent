@@ -1017,6 +1017,20 @@ class Library:
             raise AgentCoreError(operation, status, text)
 
 
+def kg_service_executable(library: Optional[str] = None) -> Optional[str]:
+    """The bundled knowledge-graph service for `settings["kg_service_executable"]`,
+    found beside the library `load` would use; None when it is not there."""
+    name = "metacodes-kgd.exe" if sys.platform == "win32" else "metacodes-kgd"
+    for path in candidate_library_paths(library):
+        if path.is_file():
+            # A wheel keeps it in `_lib` with the library; a bundle in `bin` beside `lib`.
+            for candidate in (path.parent / name, path.parent.parent / "bin" / name):
+                if candidate.is_file():
+                    return str(candidate.resolve())
+            return None
+    return None
+
+
 _loaded: Optional[Library] = None
 
 

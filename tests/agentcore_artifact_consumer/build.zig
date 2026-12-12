@@ -141,6 +141,9 @@ pub fn build(b: *std.Build) void {
     verifySha256(b, lib_path, manifest_contract.fileSha256(manifest.value.files, library_rel_path).?);
     verifySha256(b, shared_library_path, manifest_contract.fileSha256(manifest.value.files, shared_library_rel_path).?);
     verifySha256(b, ripgrep_path, manifest_contract.fileSha256(manifest.value.files, ripgrep_rel).?);
+    for (manifest_contract.stagedFiles(target.result.os.tag == .windows)) |relative| {
+        verifySha256(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
+    }
     for (manifest_contract.fixed_artifact_files) |relative| {
         verifyTextArtifact(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
     }

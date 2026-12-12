@@ -256,6 +256,29 @@ class PackageInputsTest(Tree):
         with zipfile.ZipFile(wheel) as archive:
             self.assertIn("\nVersion: 0.13.0.dev0\n", archive.read("metacodes-0.13.0.dev0.dist-info/METADATA").decode("utf-8"))
 
+    def test_the_wheel_keeps_kgd_beside_the_library_and_tinykg_beside_lib(self) -> None:
+        members = {
+            "bin/rg": "rg\n",
+            "bin/ripgrep-LICENSE-MIT": "MIT\n",
+            "bin/metacodes-kgd": "kgd\n",
+            "vendor/tinykg/tinykg": "tinykg\n",
+            "vendor/tinykg/tinykg.provenance.json": "{}\n",
+            "licenses/tinykg-LICENSE": "Apache-2.0\n",
+        }
+        bundle = self.dev_bundle(overrides=members)
+        manifest_path = bundle / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["runtime_assets"] = [{"name": "tinykg", "path": "vendor/tinykg/tinykg"}]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with zipfile.ZipFile(self.build(bundle)) as archive:
+            modes = {info.filename: (info.external_attr >> 16) & 0o777 for info in archive.infolist()}
+        self.assertEqual(modes["metacodes/_lib/metacodes-kgd"], 0o755)
+        self.assertEqual(modes["metacodes/_lib/rg"], 0o755)
+        self.assertEqual(modes["metacodes/_lib/ripgrep-LICENSE-MIT"], 0o644)
+        self.assertEqual(modes["metacodes/vendor/tinykg/tinykg"], 0o755)
+        self.assertEqual(modes["metacodes/vendor/tinykg/tinykg.provenance.json"], 0o644)
+        self.assertEqual(modes["metacodes/licenses/tinykg-LICENSE"], 0o644)
+
     def test_a_bundle_of_another_version_is_refused(self) -> None:
         with self.assertRaisesRegex(SystemExit, "the bundle is AgentCore 0.12.0"):
             self.build(self.dev_bundle("0.12.0"))

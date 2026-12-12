@@ -55,6 +55,7 @@ function resolve(options = {}) {
     binDir: path.join(root, "bin"),
     bindingsDir: path.join(root, "bindings"),
     sharedLibrary: path.join(root, manifest.shared_library.path),
+    kgServiceExecutable: path.join(root, "bin", platform === "win32" ? "metacodes-kgd.exe" : "metacodes-kgd"),
   };
 }
 

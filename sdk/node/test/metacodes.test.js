@@ -1203,6 +1203,71 @@ test('knowledge-graph builtins reach the provider tool surface', { skip }, async
   assert.deepEqual(provider.requests[0].tools.map((tool) => tool.name).sort(), [...tools, 'ReadArtifact'].sort());
 });
 
+// The metacodes-kgd of the bundle built for this machine, with TinyKG beside it.
+function bundledKgService() {
+  if (process.env.METACODES_TEST_KGD) return process.env.METACODES_TEST_KGD;
+  const os_ = { win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform];
+  const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
+  const root = path.resolve(__dirname, '../../../zig-out/agentcore');
+  for (const name of fs.existsSync(root) ? fs.readdirSync(root) : []) {
+    const manifestPath = path.join(root, name, 'manifest.json');
+    if (!fs.existsSync(manifestPath)) continue;
+    const { target } = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const kgd = path.join(root, name, 'bin', process.platform === 'win32' ? 'metacodes-kgd.exe' : 'metacodes-kgd');
+    if (target.os === os_ && target.architecture === arch && fs.existsSync(kgd)) return kgd;
+  }
+  return null;
+}
+
+// The service outlives the Runtime that started it; stop every process whose
+// command line names this test's state directory.
+async function stopProcessesNaming(dir) {
+  const running = () => {
+    if (process.platform === 'win32') {
+      const script = 'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:KG_TEST_DIR) } | ForEach-Object { $_.ProcessId }';
+      const out = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script],
+        { env: { ...process.env, KG_TEST_DIR: dir }, encoding: 'utf8' }).stdout || '';
+      return out.split(/\s+/).filter(Boolean).map(Number).filter((pid) => pid !== process.pid);
+    }
+    const out = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' }).stdout || '';
+    return out.split('\n').map((line) => /^\s*(\d+)\s+(.*)$/.exec(line))
+      .filter((match) => match && match[2].includes(dir)).map((match) => Number(match[1]))
+      .filter((pid) => pid !== process.pid);
+  };
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const pids = running();
+    if (pids.length === 0) return;
+    for (const pid of pids) {
+      try { process.kill(pid, attempt < 25 ? 'SIGTERM' : 'SIGKILL'); } catch { /* already gone */ }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  assert.fail(`processes naming ${dir} did not stop`);
+}
+
+const kgService = bundledKgService();
+const kgSkip = skip || (!kgService && process.env.METACODES_NODE_SDK_REQUIRE_LIB !== '1'
+  ? 'no bundle with metacodes-kgd for this machine; run zig build agentcore:bundle'
+  : false);
+
+test('the bundled KG service remembers and recalls through a Session', { skip: kgSkip }, async (t) => {
+  assert.ok(kgService, 'zig-out/agentcore has no bundle with metacodes-kgd for this machine');
+  const cwd = workspace(t);
+  const stateDir = path.join(cwd, 'state');
+  fs.mkdirSync(stateDir);
+  const env = { ...process.env, HOME: cwd, USERPROFILE: cwd, CODEX_HOME: cwd,
+    CLAUDE_CONFIG_DIR: cwd, XDG_CONFIG_HOME: cwd, APPDATA: cwd, LOCALAPPDATA: cwd,
+    METACODES_AGENTCORE_LIB: metacodes.candidateLibraryPaths().find((p) => fs.existsSync(p)) };
+  delete env.METACODES_HOME;
+  try {
+    await promisify(execFile)(process.execPath, [path.join(__dirname, 'fixtures/knowledge-graph.js'), kgService, stateDir],
+      { cwd, env, timeout: 120000 });
+  } finally {
+    // Before the workspace goes: on Windows a running service holds its files.
+    await stopProcessesNaming(stateDir);
+  }
+});
+
 test('a permission request reaches the handler and a deny holds', { skip }, async (t) => {
   const root = workspace(t);
   const target = path.join(root, 'out.txt');
