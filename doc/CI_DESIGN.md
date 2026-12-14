@@ -135,11 +135,13 @@ scope decision; a CI file whose effect is not known takes the full scope.
 - **`build/<domain>.zig`.** `build.zig` keeps the options, the module wiring
   and the aggregate steps; each file under `build/` adds one domain's steps
   and is listed in `BUILD_DOMAINS` with the legs that run them:
-  `agentcore.zig` units, release, SDK bindings and TTY (its native-target
-  outputs control `windows:tty`); `checks.zig` (source
+  `agentcore.zig` units, release, SDK bindings, TTY (its native-target
+  outputs control `windows:tty`) and the TUI kernel job (it runs
+  `agentcore:rust`); `checks.zig` (source
   guards and script suites) and `docs.zig` units; `eval.zig` product;
   `release.zig` units and release; `spawn_serial.zig` (every child process
-  the build starts, §4) every gate leg, SDK bindings and TTY, and its test
+  the build starts, §4) every gate leg, SDK bindings, TTY and the TUI
+  kernel job, and its test
   and the child that test spawns (`spawn_serial_test.zig`,
   `spawn_serial_child.zig`) units. A file not listed, a removed one and
   `build.zig` itself take the full scope.
@@ -154,7 +156,8 @@ scope decision; a CI file whose effect is not known takes the full scope.
   selection (a step gated on `COMPLETE`, or a step needing two legs on the
   macOS pool's single row), the change takes the full scope.
   The TTY jobs and their result jobs run TTY, `sdk-bindings` the SDK
-  bindings, `merged-scopes` (nightly only) nothing more. Triggers,
+  bindings, `tui-kernel` the TUI kernel job, `merged-scopes` (nightly only)
+  nothing more. Triggers,
   environment, permissions, an added or removed job, and the release fast
   path, scope, runner plan, migration, test-ID and full-evidence jobs take
   the full scope.
@@ -679,8 +682,12 @@ So one run writes and every other run reads:
 | Everything else: pull requests, a legacy merge group, a dispatch on another branch | `false` | Restores the newest entry `main` saved for its line (that key without the run ID, matched as a prefix); saves nothing | Restores; saves nothing |
 
 A line is a gate leg (`gates-<leg>`), a platform's TTY shards (`tty`, saved
-by shard 1), a platform's SDK job (`sdk`) or the AgentCore Windows gate
-(`agentcore-gate`, `agentcore-windows.yml`). setup-zig still points
+by shard 1), a platform's SDK job (`sdk`), or the AgentCore Windows gate
+(`agentcore-gate`, `agentcore-windows.yml`). `tui-kernel` keeps no cache line
+of its own (the repository sits near GitHub's 10 GB cache limit): it restores
+read-only from `sdk` (its ReleaseSafe AgentCore build shares what `sdk`
+warms; the Cargo build is not cached) and saves nothing, like
+`agentcore-dev.yml`. setup-zig still points
 `ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` at `.zig-cache`, with its own
 cache off because it saves on every run; `actions/cache` (restore, then save
 at the end of the job) gave way to `actions/cache/restore` and
@@ -699,7 +706,7 @@ runtime libraries, the Lean products, TinyKG staging, the tools, and test
 binaries the change does not reach. Dispatch `CI` on `main` to warm at once,
 for example after a Zig or Lean toolchain bump.
 
-**What it costs.** One full CI run a night, about thirty jobs and four on
+**What it costs.** One full CI run a night, about thirty jobs and five on
 macOS, which also reports `main`'s health. A pull request's second push
 restores `main`'s cache, not its own first run's; it recompiles what its
 change reaches either way. The warm run starts each Zig line empty, so an
@@ -712,9 +719,10 @@ their own settings.
 The macOS pool job keeps its caches on its host instead (§6).
 
 `scripts/tests/test_ci_scope.py` (`CacheTest`) pins the wiring: nothing but
-the warm run saves; each restore key is its save key without the run ID, and
-both run wherever Zig is set up; `WARM_CACHE` is true only for `main`'s
-scheduled or dispatched run.
+the warm run saves; every Zig job that owns a line restores its own save key
+without the run ID and saves last, while a read-only consumer (`tui-kernel`)
+restores an existing line (`sdk`) and saves nothing; `WARM_CACHE` is true only
+for `main`'s scheduled or dispatched run.
 
 ## 6. The macOS and Windows gates: a self-hosted runner first, hosted legs as the fallback
 

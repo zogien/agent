@@ -43,6 +43,7 @@ const sandbox_admission = @import("sandbox_admission.zig");
 pub const runtime_settings = @import("runtime_settings.zig");
 const host_path = @import("host_path.zig");
 pub const auth_login = @import("auth.zig");
+const offer_catalog = @import("catalog.zig");
 pub const provider_config = @import("provider.zig");
 pub const models_config = @import("models.zig");
 pub const mcp_admin = @import("mcp_admin.zig");
@@ -1080,6 +1081,9 @@ const AbiSession = struct {
     policy_generation: u64 = 1,
     policy_fingerprint: session_permission.PolicyFingerprint = [_]u8{0} ** 32,
     catalog_generation: u64 = 0,
+    metask_catalog_generation: u64 = 0,
+    metask_catalog_synced: bool = false,
+    metask_catalog_dirty: std.atomic.Value(bool) = .init(false),
     logical_origin: session_authority.LogicalOrigin = .fresh,
     restore_health: session_authority.RestoreHealth = .complete,
     invalidated_skill_authority: u32 = 0,
@@ -1971,7 +1975,46 @@ const AbiSession = struct {
         self.facade_poisoned.store(true, .release);
     }
 
+    fn deliverTeamwork(self: *AbiSession, json: []const u8) error{CallbackFailed}!void {
+        const callback = self.callbacks.on_event orelse return;
+        self.core_session.callback_mutex.lock();
+        defer self.core_session.callback_mutex.unlock();
+        if (self.facade_poisoned.load(.acquire)) return error.CallbackFailed;
+        if (callback(self.callbacks.ctx, null, view(json)) != wire.EVENT_CONTINUE)
+            return error.CallbackFailed;
+    }
+
+    fn interviewProgress(raw: *anyopaque, observation: teamwork_session.progress.Observation) teamwork_session.progress.ObservationSink.Error!void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        if (self.facade_poisoned.load(.acquire)) return error.CallbackFailed;
+        errdefer |err| {
+            const status: u32 = if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_CALLBACK_FAILED;
+            self.recordCallbackStatus(status);
+            self.teamwork.observation_status = status;
+            self.facade_poisoned.store(true, .release);
+            self.teamwork.abort.abort(.user_ctrl_c);
+        }
+        const json = stringifyJson(allocator, observation) catch return error.OutOfMemory;
+        defer allocator.free(json);
+        try self.deliverTeamwork(json);
+    }
+
+    fn backgroundProgress(raw: *anyopaque, observation: teamwork_session.progress.Observation) teamwork_session.progress.ObservationSink.Error!void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        const json = stringifyJson(allocator, observation) catch {
+            self.teamwork.pending.fail(error.OutOfMemory);
+            return error.OutOfMemory;
+        };
+        errdefer allocator.free(json);
+        try self.teamwork.pending.append(observation.runId(), json);
+    }
+
     fn pollEvents(self: *AbiSession) !void {
+        if (self.teamwork.observers != null) {
+            var items = try self.teamwork.pending.take();
+            defer teamwork_session.ProgressQueue.release(&items);
+            for (items.items) |item| try self.deliverTeamwork(item.json);
+        }
         var ledger = try self.core_session.tasks.snapshotLedger(allocator);
         defer ledger.deinit();
         const encoded = try std.json.Stringify.valueAlloc(allocator, ledger.tasks, .{});
@@ -3963,6 +4006,32 @@ const AbiSession = struct {
         if (previous_root) |root| root.release();
         if (previous_selection) |*old| old.deinit();
         self.commitDurableReplacement(projected);
+    }
+
+    fn syncMetaskCatalog(self: *AbiSession, force: bool) void {
+        const dirty = self.metask_catalog_dirty.swap(false, .acq_rel);
+        if (self.core_session.dialect.bound() != .metask) {
+            if (self.metask_catalog_synced) {
+                self.core_session.setModelCatalog(null) catch {};
+                self.metask_catalog_synced = false;
+                self.metask_catalog_generation = 0;
+            }
+            return;
+        }
+        const gen = offer_catalog.metaskGeneration();
+        if (!force and !dirty and self.metask_catalog_synced and self.metask_catalog_generation == gen and self.core_session.model_catalog != null) return;
+        var snap = self.core_session.credential.snapshot(allocator) catch {
+            if (dirty) self.metask_catalog_dirty.store(true, .release);
+            return;
+        };
+        defer snap.erase();
+        const loaded = loadMetaskCatalogForSession(self.core_session.workspace.state_root, self.core_session.base_url, snap.bytes);
+        self.core_session.setModelCatalog(loaded) catch {
+            if (dirty) self.metask_catalog_dirty.store(true, .release);
+            return;
+        };
+        self.metask_catalog_generation = gen;
+        self.metask_catalog_synced = true;
     }
 
     /// Resolve the Session's copied selectors against the latest published
@@ -7679,9 +7748,82 @@ fn restoreHealth(
         .complete;
 }
 
-fn usesMetaskGateway(base_url: ?[]const u8) bool {
-    const root = core.state_root.resolve() catch return false;
-    return @import("metacodes-ai").api.metask_oauth.usesGateway(allocator, root.path, base_url);
+fn resolveMetaskStateRoot(workspace_state_root: []const u8) []const u8 {
+    if (workspace_state_root.len != 0) return workspace_state_root;
+    const override = runtime_settings.stateDirectoryOverride();
+    if (override.len != 0) return override;
+    const resolved = core.state_root.resolve() catch return "";
+    return resolved.path;
+}
+
+fn usesMetaskGateway(workspace_state_root: []const u8, base_url: ?[]const u8) bool {
+    const primary = resolveMetaskStateRoot(workspace_state_root);
+    if (@import("metacodes-ai").api.metask_oauth.usesGateway(allocator, primary, base_url)) return true;
+    const override = runtime_settings.stateDirectoryOverride();
+    if (override.len != 0 and !std.mem.eql(u8, override, primary)) {
+        if (@import("metacodes-ai").api.metask_oauth.usesGateway(allocator, override, base_url)) return true;
+    }
+    return false;
+}
+
+fn loadMetaskCatalogForSession(
+    workspace_state_root: []const u8,
+    base_url: ?[]const u8,
+    api_key: []const u8,
+) ?@import("metacodes-ai").api.catalog.Catalog {
+    const primary = resolveMetaskStateRoot(workspace_state_root);
+    if (primary.len != 0) {
+        if (offer_catalog.loadCatalogForRoute(allocator, primary, base_url, api_key)) |loaded| return loaded;
+    }
+    const override = runtime_settings.stateDirectoryOverride();
+    if (override.len != 0 and !std.mem.eql(u8, override, primary)) {
+        if (offer_catalog.loadCatalogForRoute(allocator, override, base_url, api_key)) |loaded| return loaded;
+    }
+    var failure: auth_login.Failure = undefined;
+    const resolved = auth_login.resolvedRoot(&failure) catch "";
+    if (resolved.len != 0 and !std.mem.eql(u8, resolved, primary) and !std.mem.eql(u8, resolved, override)) {
+        if (offer_catalog.loadCatalogForRoute(allocator, resolved, base_url, api_key)) |loaded| return loaded;
+    }
+    return null;
+}
+
+fn bindsMetaskDialect(
+    workspace_state_root: []const u8,
+    provider_kind: core.types.ProviderKind,
+    base_url: ?[]const u8,
+    api_key: []const u8,
+    oauth_gateway: bool,
+) bool {
+    if (oauth_gateway) return true;
+    const effective_base_url: ?[]const u8 = base_url orelse if (provider_kind == .anthropic) @import("metacodes-ai").provider.profiles.metask.BASE_URL else null;
+    if (@import("metacodes-ai").api.metask_listing.matchesKeyGateway(effective_base_url)) return true;
+    const route_base = effective_base_url orelse return false;
+    var loaded = loadMetaskCatalogForSession(workspace_state_root, route_base, api_key) orelse return false;
+    loaded.deinit();
+    return true;
+}
+
+fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
+    if (state_dir.len != 0) return state_dir;
+    if (@import("platform").paths.metacodesHomeEnv() == null) return "";
+    const resolved = try core.state_root.resolve();
+    if (resolved.source != .env) return "";
+    return resolved.path;
+}
+
+fn refuseUnresolvableMetacodesHome(out_error: ?*wire.OwnedBytesV1) ?u32 {
+    if (runtime_settings.stateDirectoryOverride().len != 0) return null;
+    if (@import("platform").paths.metacodesHomeEnv() == null) return null;
+    _ = core.state_root.resolve() catch |err| return fail(wire.STATUS_INVALID_STATE, metacodesHomeRefusal(err), out_error);
+    return null;
+}
+
+fn metacodesHomeRefusal(err: core.state_root.Error) []const u8 {
+    return switch (err) {
+        error.StateRootNotAbsolute => "the state root (METACODES_HOME) must be an absolute path: pass RuntimeSettingsV1.state_dir or fix METACODES_HOME",
+        error.StateRootVerbatimUnsupported => host_path.refusal("the state root (METACODES_HOME)"),
+        else => "the state root (METACODES_HOME) cannot be resolved: pass RuntimeSettingsV1.state_dir or fix METACODES_HOME",
+    };
 }
 
 /// Construct a facade only from canonical, already-bounded inputs. The caller
@@ -7826,20 +7968,23 @@ fn buildAbiSession(
         config.protocol_kind_code,
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
-    if (workspace.state_root.len == 0) workspace.state_root = runtime_settings.stateDirectoryOverride();
+    if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
+    const oauth_gateway = usesMetaskGateway(workspace.state_root, config.base_url);
+    const metask_dialect = bindsMetaskDialect(workspace.state_root, config.provider_kind, config.base_url, config.api_key, oauth_gateway);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
         .api_key = config.api_key,
         .model = config.model,
         .base_url = config.base_url,
+        .dialect = if (metask_dialect) .{ .route = .metask } else .{},
         .token_renewal = metask_renewal.forRoute(config.base_url),
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
-        .metask_ledger = usesMetaskGateway(config.base_url),
+        .metask_ledger = oauth_gateway,
         .artifact_store = if (config.transcript) |persistence|
             .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } }
         else
@@ -7910,6 +8055,7 @@ fn buildAbiSession(
         try runtime.core_runtime.createSession(core_config);
     self.lifecycle_session = self.core_session;
     errdefer self.core_session.destroy() catch unreachable;
+    self.syncMetaskCatalog(true);
     if (config.initial_goal) |initial| {
         if (self.core_session.currentGoal()) |current| {
             if (!goal_checkpoint.equal(current, initial)) return error.GoalStateConflict;
@@ -8761,6 +8907,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const raw_home = text(host.workspace_home) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     if (api_key.len == 0 or model.len == 0 or raw_root.len == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "api_key, model and workspace_root are required", out_error);
     if (refuseInvalidCredential(api_key, out_error)) |status| return status;
+    if (refuseUnresolvableMetacodesHome(out_error)) |status| return status;
     const transcript_persistence = switch (sessionTranscript(config, out_error)) {
         .refused => |status| return status,
         .chosen => |chosen| chosen,
@@ -8952,6 +9099,7 @@ fn sessionRestoreWithState(
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
     const report_out = out_report orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_restore_report_json is required", out_error);
+    if (refuseUnresolvableMetacodesHome(out_error)) |status| return status;
     if (config.struct_size != @sizeOf(wire.SessionRestoreConfigV1) or
         config.reserved0 != 0 or config.reserved1 != 0 or !allZero(config.reserved) or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
@@ -9188,6 +9336,7 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
     const status = if (config.create_config) |create_config|
         sessionCreateWithState(runtime_handle, create_config, callbacks, &session, out_error, goal)
     else blk: {
+        if (refuseUnresolvableMetacodesHome(out_error)) |status| break :blk status;
         const transcript: ?TranscriptPersistence = if (config.restore_transcript == 1) persistence: {
             const root = core.state_root.resolveSessionsRoot() catch |err| return fail(
                 wire.STATUS_INVALID_STATE,
@@ -9262,6 +9411,7 @@ fn sessionPollEvents(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV
     if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) return wire.STATUS_OK;
     self.pollEvents() catch |err| {
         if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+        if (err == error.ResourceLimit) self.recordCallbackStatus(wire.STATUS_RESOURCE_LIMIT);
         return self.failOnRecordedCallbackFailure(out_error);
     };
     return wire.STATUS_OK;
@@ -9279,7 +9429,7 @@ fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBy
     defer self.finishMutation();
     self.core_session.stopBackgroundWork() catch |err|
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
-    self.teamwork.deinit();
+    self.teamwork.stopBackground();
     return wire.STATUS_OK;
 }
 
@@ -9783,6 +9933,7 @@ fn sessionRunInputImpl(
     }
     if (self.facade_poisoned.load(.acquire))
         return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+    self.syncMetaskCatalog(false);
     const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "RunInputV1 is required", out_error);
     const options = options_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "run options are required", out_error);
     const out = out_result orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result is required", out_error);
@@ -10249,6 +10400,11 @@ fn sessionUpdateCredential(
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
     }, err, out_error);
+    self.metask_catalog_dirty.store(true, .release);
+    if (self.tryBeginMutation()) {
+        defer self.finishMutation();
+        self.syncMetaskCatalog(true);
+    }
     return wire.STATUS_OK;
 }
 
@@ -10320,6 +10476,7 @@ fn sessionCompact(
         return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
     const out = out_result orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_result is required", out_error);
+    self.syncMetaskCatalog(false);
     const report = self.compactBudgeted(operation_id) catch |err|
         return failError(compactStatus(err), err, out_error);
     const persist_outcome = self.persistTranscript();
@@ -10740,7 +10897,8 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .base_url = base_url,
         .token_renewal = metask_renewal.forRoute(base_url),
     }, failure);
-    self.core_session.metask_ledger = usesMetaskGateway(base_url);
+    self.core_session.metask_ledger = usesMetaskGateway(self.core_session.workspace.state_root, base_url);
+    self.syncMetaskCatalog(true);
     self.commitDurableReplacement(projected);
     self.setTranscriptModel(route.model);
     return session_route.writeRoute(failure, route);
@@ -10759,6 +10917,15 @@ fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    self.syncMetaskCatalog(false);
+    if (self.teamwork.observers == null and self.core_session.runtime.preview.teamwork and
+        self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS != 0)
+    {
+        self.teamwork.observers = .{
+            .interview = .{ .ctx = self, .publish = AbiSession.interviewProgress },
+            .background = .{ .ctx = self, .publish = AbiSession.backgroundProgress },
+        };
+    }
     return teamwork_session.prepare(self.core_session, &self.teamwork, request, failure);
 }
 
@@ -10766,6 +10933,7 @@ fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_logi
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    self.syncMetaskCatalog(false);
     return teamwork_session.interviewProposal(&self.teamwork, request, failure);
 }
 
@@ -10773,6 +10941,7 @@ fn teamworkStart(self: *AbiSession, request: []const u8, failure: *auth_login.Fa
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    self.syncMetaskCatalog(false);
     return teamwork_session.start(&self.teamwork, request, failure);
 }
 

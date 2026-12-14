@@ -12,6 +12,42 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- With the teamwork preview and extended observations on, a Session delivers
+  `teamwork_snapshot` and `teamwork_event` through the event callback. Idle
+  polling delivers a starting board even when the interview was skipped. The
+  header names the tags `METASK_AGENTCORE_EVENT_TAG_TEAMWORK_SNAPSHOT` and
+  `METASK_AGENTCORE_EVENT_TAG_TEAMWORK_EVENT`; Node and Python defer them with
+  the teamwork calls (upstream #1430).
+
+### Changed
+
+- Requests to the Metask gateway use one reasoning dialect for every model:
+  the gateway translates all seven effort levels, `minimal` included, instead
+  of the client picking a dialect by model name. Other providers still send no
+  reasoning fields for `minimal` (upstream #1434, #1436).
+
+### Fixed
+
+- A Session with no `RuntimeSettingsV1.state_dir` keeps its per-Session files
+  (tool-output artifacts, run journal, team, agents, memdir, user `AGENTS.md`)
+  under `METACODES_HOME` when the process resolved its root from that
+  variable, instead of under `<workspace_home>/.metacodes`. A `METACODES_HOME`
+  the process cannot resolve (a relative path or a Windows verbatim path) makes
+  session creation and restore fail with `STATUS_INVALID_STATE` naming the
+  variable, instead of falling back silently (upstream #1415).
+
+### Migration
+
+- A Host that sets `METACODES_HOME` and no `state_dir` finds its per-Session
+  files under `METACODES_HOME`; files written earlier under
+  `<workspace_home>/.metacodes` are not read. To keep the old location, set
+  `state_dir` to `<workspace_home>/.metacodes`.
+- A Host whose `METACODES_HOME` is relative or a Windows verbatim path, and
+  that sets no `state_dir`, must make the variable an absolute, plain path or
+  set `state_dir`.
+
 ## 0.21.1-fork.2 — 2026-12-11
 
 ### Added
