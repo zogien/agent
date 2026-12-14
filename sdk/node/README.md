@@ -34,7 +34,7 @@ provider's official one.
 Preview features default to disabled. `new Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
-`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 34.
+`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 35.
 
 Set `new Runtime({ progressUpdates: true })` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -507,6 +507,9 @@ leadSessionId, memberLease }`. Use `lead.describe().session_id` and a fresh
 `team-lead`. Both Sessions can inspect the roster with `describeTeam()`.
 `lead.pollTeam()` takes unread messages as input for the next Run and returns
 `null` when the inbox is empty. Member polling also returns `null`.
+`session.abortTeamworkInterview(runId)` targets an active interview on the same
+Session. `session.listJobs().teamwork` reports the pending proposal ID and the
+liveness of workers started by this Session.
 
 ## Building and testing
 

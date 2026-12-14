@@ -89,7 +89,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 |---|---|---|---|
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 34 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 35 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('@zogien/agent-sdk')` ([Node SDK](../sdk/node/README.md)) | Node and Electron main, Windows/macOS/GNU Linux x64 and ARM64 | platform package pairs the prebuilt Node-API 8 addon with its exact AgentCore ABI revision |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -191,7 +191,7 @@ Preview features default to disabled, and each has its own switch:
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 34 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 35 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
@@ -632,8 +632,10 @@ represents a conversation block as `Block.image {media_type, data}` (base64
 payload, MIME at least `image/png` and `image/jpeg`), ordered freely between
 text blocks; the projection to the provider request preserves that order.
 Headless runs attach images with `--image <path>` (repeatable, order kept,
-png/jpg/jpeg/gif/webp by extension, 3.75 MB raw per image); the prompt text
-plus the images become one multimodal user message.
+png/jpg/jpeg/gif/webp by extension, verified by file signature and relabeled
+to the sniffed format when a supported image has the wrong extension, 3.75 MB
+raw per image; non-image files fail with an error); the prompt text plus the
+images become one multimodal user message.
 
 Each provider dialect translates the neutral image block to its native wire
 form (`Dialect.serializeImagePart`): Anthropic emits a base64 `image` source
@@ -698,7 +700,12 @@ ordered `message.UserContentPart` slices and call `AgentSession.runUserParts`
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md)); the headless CLI
 keeps `--image`.
 
-Tool results can also carry an image: the `Read` tool returns
+Tool results can also carry an image: the `Read` tool sniffs image file
+signatures (`PNG`, `JPEG`, `GIF`, `WebP` via `types.sniffImageMediaType`)
+before base64 encoding — relabeling a supported image whose extension
+disagrees, and failing with `ImageContentMismatch` (`invalid_args`,
+recoverable, without recording `ReadState` or sending image bytes) when a file
+with an image extension is not a supported image — and returns
 `{"type":"image","media_type":...,"data":...}` for image files, and every
 protocol family now serializes that form natively instead of passing the raw
 base64 JSON through as tool-result text. Only the canonical shape counts as
@@ -748,6 +755,12 @@ with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
 what the cap leaves after undelivered (non-trimmable) images.
+When the provider refuses a request with HTTP 400 and a message about an
+image, the agent loop replaces every undelivered image in the active history,
+image tool results and user `.image` blocks alike, with
+`result_projection.REJECTED_IMAGE_STUB` (the tool call and result pair stays)
+and ends the Run as `api_error`, so the next Run in the Session is sent
+without the refused image.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
@@ -1097,7 +1110,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 34 does not carry them.
+AgentCore revision 35 does not carry them.
 
 ### Permission modes the settings disable
 
@@ -1612,7 +1625,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 34,
+table tails with fallback to the original profile. Both require ABI revision 35,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
@@ -1620,6 +1633,8 @@ Agent job list/describe/cancel include the existing bounded `current_tool` and
 `current_tool_input` snapshots. New libraries supply strings, including known
 empty values; missing fields from older libraries remain unknown. Finished jobs
 retain the last action, so Hosts consider status before rendering activity.
+
+Teamwork hosts can cancel an active interview by ID with `teamwork->abort_interview`. The Session’s `jobs->list` reports the pending proposal and the liveness of each started teamwork worker. See [Teamwork](AGENTCORE_BINARY_ABI.md#teamwork).
 
 The extension profile's optional `session_control.initialize` accepts an independent
 state descriptor over the existing create/restore configs, imports canonical Goal

@@ -836,9 +836,7 @@
   "jobs.describe": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
-  "jobs.list": {
-    "deferred": "Upstream revision 30 additions whose bindings follow separately."
-  },
+  "jobs.list": "Session.list_jobs",
   "jobs.take_due": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
@@ -968,6 +966,7 @@
   "teamwork.start": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
   },
+  "teamwork.abort_interview": "Session.abort_teamwork_interview",
   "transcript.import_session": "Runtime.import_session",
   "transcript.list_sessions": "Runtime.list_sessions",
   "transcript.read_messages": "Runtime.read_messages",

@@ -506,7 +506,7 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual([(self.root / name).exists() for name in names], [True, False, True])
 
     def test_multimodal_parts_capabilities_journal_and_input_budget(self):
-        image = {"type": "image", "media_type": "image/png", "data": "UE5HREFUQQ=="}
+        image = {"type": "image", "media_type": "image/png", "data": "iVBORw0KGgpQTkdEQVRB"}
         parts = [{"type": "text", "text": "before"}, image, {"type": "text", "text": "after"}]
         budget = dict(hard_bytes=64 << 20, soft_bytes=48 << 20, input_cap_bytes=1024,
                       provider_request_cap_bytes=16 << 20, provider_result_cap_bytes=4 << 20,
@@ -1309,6 +1309,10 @@ class PythonSdkTest(unittest.TestCase):
                 session = self.session(runtime, provider)
                 description = session.describe()
                 self.assertEqual(session.list_tasks(), {"tasks": []})
+                self.assertEqual(session.list_jobs()["teamwork"], {"pending_run_id": None, "runs": []})
+                with self.assertRaises(metacodes.AgentCoreError) as refused:
+                    session.abort_teamwork_interview("unknown")
+                self.assertEqual(refused.exception.status_name, "INVALID_STATE")
                 session.set_model("mock-model-2")
                 self.assertIn("mock-model-2", str(session.describe()))
         self.assertIn("mock-model", str(description))

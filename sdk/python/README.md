@@ -33,7 +33,7 @@ provider's official one. An OpenAI-compatible server is addressed with
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
-with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 34.
+with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 35.
 
 Set `metacodes.Runtime(progress_updates=True)` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -312,6 +312,9 @@ Use a fresh lease per spawn. `member.describe_team()` returns the roster.
 After the member sends a message to `team-lead`, `lead.poll_team()` takes the
 unread messages as a string suitable for its next Run. An empty inbox or a
 member Session returns `None`.
+Use `Session.abort_teamwork_interview(run_id)` from another thread to interrupt
+an active interview. `Session.list_jobs()["teamwork"]` returns the pending
+proposal ID and the liveness of this Session's teamwork workers.
 
 ## Knowledge graph
 

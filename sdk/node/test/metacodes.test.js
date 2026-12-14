@@ -340,14 +340,14 @@ for (const options of [{}, { progressUpdates: true }]) {
   });
 }
 
-test('permission mode names map to their Revision 34 codes', () => {
+test('permission mode names map to their Revision 35 codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 34);
+  assert.equal(metacodes.ABI_REVISION, 35);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -1460,6 +1460,9 @@ test('describe and setModel', { skip }, async (t) => {
   const provider = await withProvider(t, []);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   assert.equal(session.describe().model, 'mock-model');
+  assert.deepEqual(session.listTasks(), { tasks: [] });
+  assert.deepEqual(session.listJobs().teamwork, { pending_run_id: null, runs: [] });
+  assert.throws(() => session.abortTeamworkInterview('unknown'), { code: 'INVALID_STATE' });
   session.setModel('mock-model-2');
   assert.equal(session.describe().model, 'mock-model-2');
 });
@@ -1825,7 +1828,7 @@ test('ordered image parts and current host options apply on create and restore',
   const modelCapabilities = [{ model: 'mock-model', imageInput: true }];
   const options = { modelCapabilities, runJournalMode: 'durable_workspace', workspaceHome: workspace(t) };
   const { runtime, session } = open(t, { tools: [] }, provider, workspace(t), options);
-  const image = { type: 'image', mediaType: 'image/png', data: 'UE5HREFUQQ==' };
+  const image = { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgpQTkdEQVRB' };
   const parts = [{ type: 'text', text: 'before' }, image, { type: 'text', text: 'after' }];
   for (const invalid of [[], Array(65).fill(parts[0]), [{ ...image, data: 'A'.repeat(5000001) }]])
     await assert.rejects(session.run(invalid), RangeError);

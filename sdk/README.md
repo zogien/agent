@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 34.
+C ABI v1 revision 35.
 
 The negotiated Session Control table is 176 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -65,6 +65,8 @@ can select `event["teamwork_snapshot"]` or `event["teamwork_event"]["snapshot"]`
 Node listeners can select `event.teamwork_snapshot ?? event.teamwork_event?.snapshot`.
 See the [four source-free examples](fixtures/agentcore-teamwork-events-v1.jsonl).
 
+Hosts can cancel a blocking interview by run ID using `teamwork.abort_interview`. Read `jobs.list.teamwork` for the pending proposal and the liveness of workers started by this Session.
+
 For mixed interactive input, append text or ordered text/image parts with
 `session_control.append_input`, then run `RUN_INPUT_CONTINUE_HISTORY` (5) once.
 Python provides `append_input`/`continue_history`, Node
@@ -91,8 +93,8 @@ the upstream provenance of earlier AgentCore releases.
 Do not copy individual files into a release. Consume the complete generated bundle
 and validate its manifest, hashes, target, ABI version, exact 144-byte root, all
 fifteen mandatory typed tables, function slots, and reserved fields. This
-revision 34 snapshot follows upstream commit `5c571c08`. Replace the SDK,
-header and library together when migrating from revision 31.
+revision 35 snapshot follows upstream commit `17ba0a9e`. Replace the SDK,
+header and library together when migrating from revision 34.
 
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
 a Host resolves at startup: log level, module filter, log file and whether the
