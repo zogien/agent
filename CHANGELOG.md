@@ -27,6 +27,16 @@ must do about it under `### Migration`.
   `session.abortTeamworkInterview(runId)` and `session.listJobs()`, Python
   `Session.abort_teamwork_interview(run_id)` and `Session.list_jobs()`
   (upstream #1454).
+- `metacodes-kgd` is the TinyKG service a Host names in
+  `RuntimeSettingsV1.kg_service_executable` (Node `kgServiceExecutable`,
+  Python `kg_service_executable`). It takes the CLI's `kgd` and `kg install`
+  arguments and finds `tinykg` and `tinykgd` in the `vendor/tinykg` beside
+  its `bin`. Every SDK bundle and npm platform package carries it with the
+  TinyKG binaries, native ARM64 ones on `aarch64-windows`. Pass Node
+  `resolve().kgServiceExecutable` or Python
+  `metacodes.kg_service_executable()` as `kg_service_executable` to let
+  Sessions use `KgRemember`, `KgRecall` and `KgContext`, which Node and
+  Python now accept in `tools` (#54, #56, #57).
 
 ### Changed
 
@@ -41,6 +51,8 @@ must do about it under `### Migration`.
   image file the same way: a supported image under another extension is sent
   with its real media type, and any other file is refused with
   `ImageContentMismatch` (upstream #1452).
+- The Node addon ships without debug information: it is about 3.4 MB smaller
+  in the Linux platform packages and 0.1 MB smaller on macOS and Windows (#55).
 
 ### Fixed
 
@@ -56,6 +68,10 @@ must do about it under `### Migration`.
   active history that no accepted request had carried are replaced with a
   short text notice, so a later text-only Run in the same Session no longer
   fails on the same image (upstream #1453).
+- A Session in an embedding Host provisions a fresh state root's TinyKG
+  service: provisioning and repinning look for `tinykg` and `tinykgd` beside
+  `kg_service_executable`, not beside the Host's own executable (#54).
+- Python wheels keep `metacodes-fs-helper` executable (#57).
 
 ### Migration
 
