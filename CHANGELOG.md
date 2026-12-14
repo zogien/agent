@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.22.0-fork.1 — 2026-12-14
+
 ### Added
 
 - With the teamwork preview and extended observations on, a Session delivers
