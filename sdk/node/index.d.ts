@@ -330,6 +330,8 @@ export class Session {
   compact(options?: { compactId?: number | bigint }): Promise<CompactResult>;
   abortCompact(): Promise<void>;
   setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
+  abortTeamworkInterview(runId: string): void;
+  listJobs(): Record<string, unknown>;
   listTasks(): Record<string, unknown>;
   stopBackgroundWork(): void;
   stopBackgroundWorkAsync(): Promise<void>;

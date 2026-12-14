@@ -20,6 +20,13 @@ must do about it under `### Migration`.
   header names the tags `METASK_AGENTCORE_EVENT_TAG_TEAMWORK_SNAPSHOT` and
   `METASK_AGENTCORE_EVENT_TAG_TEAMWORK_EVENT`; Node and Python defer them with
   the teamwork calls (upstream #1430).
+- ABI revision 35: the Teamwork table (48 bytes) gains `abort_interview` at
+  offset 40, which cancels a Session's active interview by proposal ID. The
+  `jobs.list` snapshot gains a `teamwork` object with the pending proposal ID
+  and the liveness of each teamwork worker the Session started. Node adds
+  `session.abortTeamworkInterview(runId)` and `session.listJobs()`, Python
+  `Session.abort_teamwork_interview(run_id)` and `Session.list_jobs()`
+  (upstream #1454).
 
 ### Changed
 
@@ -27,6 +34,13 @@ must do about it under `### Migration`.
   the gateway translates all seven effort levels, `minimal` included, instead
   of the client picking a dialect by model name. Other providers still send no
   reasoning fields for `minimal` (upstream #1434, #1436).
+- `session_run_input` and `session_append_input` check the leading bytes of
+  every `RUN_INPUT_PART_IMAGE` part. A part that is not a PNG, JPEG, GIF or
+  WebP image, or not the format its `media_type` names, fails with
+  `STATUS_INVALID_ARGUMENT` and a diagnostic naming the part. `Read` checks an
+  image file the same way: a supported image under another extension is sent
+  with its real media type, and any other file is refused with
+  `ImageContentMismatch` (upstream #1452).
 
 ### Fixed
 
@@ -37,6 +51,11 @@ must do about it under `### Migration`.
   the process cannot resolve (a relative path or a Windows verbatim path) makes
   session creation and restore fail with `STATUS_INVALID_STATE` naming the
   variable, instead of falling back silently (upstream #1415).
+- When the provider rejects a request with HTTP 400 and a message about an
+  image, the Run still ends with `STOP_API_ERROR`, and the images in the
+  active history that no accepted request had carried are replaced with a
+  short text notice, so a later text-only Run in the same Session no longer
+  fails on the same image (upstream #1453).
 
 ### Migration
 
@@ -47,6 +66,11 @@ must do about it under `### Migration`.
 - A Host whose `METACODES_HOME` is relative or a Windows verbatim path, and
   that sets no `state_dir`, must make the variable an absolute, plain path or
   set `state_dir`.
+- Rebuild hosts and bindings for ABI v1 revision 35. Job listing decoders
+  must accept the new `teamwork` object. Wait for an interview to return
+  before destroying its Session.
+- A Host that sends `RUN_INPUT_PART_IMAGE` parts must send the image's own
+  bytes with the matching `media_type`.
 
 ## 0.21.1-fork.2 — 2026-12-11
 

@@ -194,6 +194,12 @@ def check(root=ROOT):
         if language == "python":
             calls.update("transcript." + field for field in re.findall(
                 r"self\._transcript\(self\._lib\.api\.transcript\.contents\.(\w+),", source))
+            calls.update(f"{table}.{field}" for table, field in re.findall(
+                r"self\._session_json\(\"[^\"]+\", self\._lib\.api\.(\w+)\.contents\.(\w+),", source))
+        else:
+            # A slot picked into a local and then called.
+            for picked in re.findall(r"_fn_v1 slot = ([^;]+);", source):
+                calls.update(f"{table}.{field}" for table, field in re.findall(r"g_api->(\w+)->(\w+)", picked))
         manifest = json.loads((root / f"sdk/{language}/abi-coverage.json").read_text(encoding="utf-8"))
         for key in sorted(keys ^ manifest.keys()):
             errors.append(f"{language} {key}: " + ("missing from manifest" if key in keys else "absent from header"))
