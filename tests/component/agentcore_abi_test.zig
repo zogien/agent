@@ -3580,6 +3580,457 @@ test "L2 Revision 12 public MCP connector streams 17MiB response into recoverabl
     try std.testing.expect(std.mem.indexOf(u8, body, "jsonrpc") == null);
 }
 
+fn runSessionSpillingArtifact(a: std.mem.Allocator, workspace_root: []const u8, workspace_home: []const u8, state_dir: ?[]const u8) ![]u8 {
+    var provider_bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var provider = try harness.MockServer.startCassette(&provider_bodies, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var mcp_probe = PublicMcpProbe{ .successful_call_padding_bytes = 256 * 1024 };
+    var mcp_server = std.mem.zeroes(wire.McpServerV1);
+    mcp_server.struct_size = @sizeOf(wire.McpServerV1);
+    mcp_server.transport_code = wire.MCP_TRANSPORT_STDIO;
+    mcp_server.negotiation_policy_code = wire.MCP_NEGOTIATION_AUTO;
+    mcp_server.server_binding_identity = [_]u8{0x91} ** 32;
+    mcp_server.configuration_fingerprint = mcp_server.server_binding_identity;
+    mcp_server.namespace = sdk.bytesView("artifactmcp");
+    mcp_server.client_name = sdk.bytesView("agentcore-component-test");
+    mcp_server.client_version = sdk.bytesView("1291");
+    mcp_server.timeout_ms = 1000;
+    mcp_server.connector = mcp_probe.connector();
+    const servers = [_]wire.McpServerV1{mcp_server};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.mcp_servers = &servers;
+    runtime_config.mcp_server_count = servers.len;
+    var settings = runtimeSettings();
+    if (state_dir) |dir| {
+        settings.state_dir = sdk.bytesView(dir);
+        runtime_config.settings = &settings;
+    }
+    var runtime: ?*wire.RuntimeHandle = null;
+    var session: ?*wire.SessionHandle = null;
+    defer {
+        if (session) |handle| _ = api.session().destroy()(handle, &diagnostic);
+        if (runtime) |handle| _ = api.runtime().destroy()(handle, &diagnostic);
+    }
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    var generation: u64 = 0;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.mcp().refresh()(runtime, &generation, &diagnostic),
+    );
+
+    var selector = std.mem.zeroes(wire.McpSelectorV1);
+    selector.struct_size = @sizeOf(wire.McpSelectorV1);
+    selector.server_binding_identity = mcp_server.server_binding_identity;
+    selector.tool_name = sdk.bytesView("weather");
+    const selectors = [_]wire.McpSelectorV1{selector};
+    var selection = std.mem.zeroes(wire.McpSelectionV1);
+    selection.struct_size = @sizeOf(wire.McpSelectionV1);
+    selection.selectors = &selectors;
+    selection.selector_count = selectors.len;
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(base_url);
+    host.workspace_root = sdk.bytesView(workspace_root);
+    host.workspace_home = sdk.bytesView(workspace_home);
+    host.mcp_selection = &selection;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic),
+    );
+
+    var description = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&description);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.sessionControl().describe()(session, &description, &diagnostic),
+    );
+    const decoded = try sdk.decodeSessionDescription(a, try sdk.borrowedBytes(.{
+        .ptr = description.ptr,
+        .len = description.len,
+    }));
+    defer decoded.deinit();
+    const sid = try a.dupe(u8, decoded.value.session_id);
+    errdefer a.free(sid);
+    const model_name = decoded.value.mcp.tools[0].model_name;
+    const tool_sse = try std.fmt.allocPrint(
+        a,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_artifact_root\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_artifact_root\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"city\\\":\\\"Paris\\\"}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{model_name},
+    );
+    defer a.free(tool_sse);
+    provider_bodies[0] = tool_sse;
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(
+        session,
+        1,
+        sdk.bytesView("call the MCP weather Tool"),
+        &options,
+        &result,
+        &diagnostic,
+    ));
+    try std.testing.expectEqual(@as(u32, 1), result.tool_calls);
+    return sid;
+}
+
+fn expectWorkspaceHomeEmpty(workspace_home: []const u8) !void {
+    var home_dir = try std.Io.Dir.openDirAbsolute(std.testing.io, workspace_home, .{ .iterate = true });
+    defer home_dir.close(std.testing.io);
+    var home_entries = home_dir.iterate();
+    if (try home_entries.next(std.testing.io)) |entry| try std.testing.expectEqualStrings("", entry.name);
+}
+
+test "L2 #1291 METACODES_HOME without RuntimeSettingsV1.state_dir keeps every per-Session file under it, none under workspace_home" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const product_root = try std.fs.path.join(a, &.{ tmp_root, "product" });
+    defer a.free(product_root);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    const product_z = try a.dupeZ(u8, product_root);
+    defer a.free(product_z);
+    var home_env = try EnvOverride.set("METACODES_HOME", product_z);
+    defer home_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home, null);
+    defer a.free(sid);
+
+    try expectWorkspaceHomeEmpty(workspace_home);
+    const product_artifacts = try std.fs.path.join(a, &.{ product_root, "agentcore", "sessions", sid, "tool-results", "sha256" });
+    defer a.free(product_artifacts);
+    try std.testing.expect(pathExists(product_artifacts));
+}
+
+test "L2 #1291 without METACODES_HOME or state_dir per-Session files stay under <workspace_home>/.metacodes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var home_env = try EnvOverride.clear("METACODES_HOME");
+    defer home_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home, null);
+    defer a.free(sid);
+
+    const legacy_artifacts = try std.fs.path.join(a, &.{ workspace_home, ".metacodes", "agentcore", "sessions", sid, "tool-results", "sha256" });
+    defer a.free(legacy_artifacts);
+    try std.testing.expect(pathExists(legacy_artifacts));
+    if (core.util_state_root.resolve()) |process_root| {
+        const process_artifacts = try std.fs.path.join(a, &.{ process_root.path, "agentcore", "sessions", sid });
+        defer a.free(process_artifacts);
+        try std.testing.expect(!pathExists(process_artifacts));
+    } else |_| {}
+}
+
+test "L2 #1291 an unresolvable METACODES_HOME refuses the Session and never falls back to workspace_home" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var home_env = try EnvOverride.set("METACODES_HOME", "relative-metacodes-home");
+    defer home_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    var provider = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer {
+        var destroy_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (runtime) |handle| _ = api.runtime().destroy()(handle, &destroy_diagnostic);
+        api.bufferRelease()(&destroy_diagnostic);
+    }
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(base_url);
+    host.workspace_root = sdk.bytesView(workspace_root);
+    host.workspace_home = sdk.bytesView(workspace_home);
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    defer {
+        var destroy_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (session) |handle| _ = api.session().destroy()(handle, &destroy_diagnostic);
+        api.bufferRelease()(&destroy_diagnostic);
+    }
+    const code = api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic);
+    const message = try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len });
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, code);
+    try std.testing.expect(session == null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "METACODES_HOME") != null);
+    try expectWorkspaceHomeEmpty(workspace_home);
+
+    const ext_raw = abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi;
+    const ext_api = try sdk.Api.validate(@ptrCast(@alignCast(ext_raw)));
+    for ([_]u32{ 1, 0 }) |restore_transcript| {
+        var restore = std.mem.zeroes(wire.SessionRestoreConfigV1);
+        restore.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+        var initialize_config = std.mem.zeroes(wire.SessionInitializeConfigV1);
+        initialize_config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+        initialize_config.restore_config = &restore;
+        initialize_config.restore_transcript = restore_transcript;
+        var restored: ?*wire.SessionHandle = null;
+        var report = std.mem.zeroes(wire.OwnedBytesV1);
+        var restore_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const restore_code = ext_api.sessionControl().initialize().?(runtime, &initialize_config, &callbacks, &restored, &report, &restore_diagnostic);
+        const restore_message = try sdk.borrowedBytes(.{ .ptr = restore_diagnostic.ptr, .len = restore_diagnostic.len });
+        try std.testing.expectEqual(wire.STATUS_INVALID_STATE, restore_code);
+        try std.testing.expect(restored == null);
+        try std.testing.expect(std.mem.indexOf(u8, restore_message, "METACODES_HOME") != null);
+        api.bufferRelease()(&report);
+        api.bufferRelease()(&restore_diagnostic);
+    }
+}
+
+fn expectDirMissingOrEmpty(dir_path: []const u8) !void {
+    var dir = std.Io.Dir.openDirAbsolute(std.testing.io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(std.testing.io);
+    var it = dir.iterate();
+    if (try it.next(std.testing.io)) |entry| try std.testing.expectEqualStrings("", entry.name);
+}
+
+test "L2 #1291 a Session follows METACODES_HOME only when the process root was resolved from it" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const product_root = try std.fs.path.join(a, &.{ tmp_root, "product" });
+    defer a.free(product_root);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var clear_env = try EnvOverride.clear("METACODES_HOME");
+    defer clear_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const cached = try core.util_state_root.resolve();
+    try std.testing.expect(cached.source != .env);
+    const cached_root = try a.dupe(u8, cached.path);
+    defer a.free(cached_root);
+    const product_z = try a.dupeZ(u8, product_root);
+    defer a.free(product_z);
+    var home_env = try EnvOverride.set("METACODES_HOME", product_z);
+    defer home_env.restore();
+
+    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home, null);
+    defer a.free(sid);
+
+    const legacy_artifacts = try std.fs.path.join(a, &.{ workspace_home, ".metacodes", "agentcore", "sessions", sid, "tool-results", "sha256" });
+    defer a.free(legacy_artifacts);
+    try std.testing.expect(pathExists(legacy_artifacts));
+    const cached_session = try std.fs.path.join(a, &.{ cached_root, "agentcore", "sessions", sid });
+    defer a.free(cached_session);
+    try std.testing.expect(!pathExists(cached_session));
+    try expectDirMissingOrEmpty(product_root);
+}
+
+test "L2 #1291 session_control restore refuses an unresolvable METACODES_HOME before decoding the checkpoint" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var home_env = try EnvOverride.set("METACODES_HOME", "relative-metacodes-home");
+    defer home_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer {
+        var destroy_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (runtime) |handle| _ = api.runtime().destroy()(handle, &destroy_diagnostic);
+        api.bufferRelease()(&destroy_diagnostic);
+    }
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView("http://127.0.0.1:9");
+    host.workspace_root = sdk.bytesView(workspace_root);
+    host.workspace_home = sdk.bytesView(workspace_home);
+    var source = std.mem.zeroes(wire.CheckpointSourceV1);
+    source.struct_size = @sizeOf(wire.CheckpointSourceV1);
+    var limits = std.mem.zeroes(wire.CheckpointLimitsV1);
+    limits.struct_size = @sizeOf(wire.CheckpointLimitsV1);
+    var restore_config = std.mem.zeroes(wire.SessionRestoreConfigV1);
+    restore_config.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+    restore_config.host = &host;
+    restore_config.source = &source;
+    restore_config.limits = &limits;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    var report = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&report);
+    const code = api.sessionControl().restore()(runtime, &restore_config, &callbacks, &session, &report, &diagnostic);
+    const message = try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len });
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, code);
+    try std.testing.expect(session == null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "METACODES_HOME") != null);
+    try expectWorkspaceHomeEmpty(workspace_home);
+}
+
+test "L2 #1291 RuntimeSettingsV1.state_dir wins over METACODES_HOME, absolute or relative, and is never refused" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const state_dir = try std.fs.path.join(a, &.{ tmp_root, "state" });
+    defer a.free(state_dir);
+    const product_root = try std.fs.path.join(a, &.{ tmp_root, "product" });
+    defer a.free(product_root);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+
+    const cases = [_][]const u8{ "relative-metacodes-home", product_root };
+    for (cases) |metacodes_home| {
+        const home_z = try a.dupeZ(u8, metacodes_home);
+        defer a.free(home_z);
+        var home_env = try EnvOverride.set("METACODES_HOME", home_z);
+        defer home_env.restore();
+        core.util_state_root.resetForTest();
+        abi.runtime_settings.resetForTest();
+
+        const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home, state_dir);
+        defer a.free(sid);
+        const state_artifacts = try std.fs.path.join(a, &.{ state_dir, "agentcore", "sessions", sid, "tool-results", "sha256" });
+        defer a.free(state_artifacts);
+        try std.testing.expect(pathExists(state_artifacts));
+        try expectWorkspaceHomeEmpty(workspace_home);
+        try expectDirMissingOrEmpty(product_root);
+    }
+    core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+}
+
 test "L2 public MCP catalog preserves heterogeneous multi-server tool windows" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
         return error.MissingApi;
@@ -18473,7 +18924,7 @@ test "L2 Host and kernel create child processes at the same time without leaking
 }
 
 const AUTH_DEVICE_GRANT = "{\"device_code\":\"dev-334\",\"user_code\":\"CODE-334\",\"verification_uri\":\"http://127.0.0.1:9/device\",\"expires_in\":60,\"interval\":1}";
-const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
+const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
 const AUTH_USERINFO = "{\"name\":\"Ada\"}";
 const AUTH_ACCESS = "at-auth-abi-one";
 const AUTH_NEXT_ACCESS = "at-auth-abi-two";
@@ -18771,6 +19222,608 @@ test "L2 auth: a Metask device-code sign-in lists the models, completes with the
     try std.testing.expect(std.mem.indexOf(u8, site.requestAt(5).?.body(), "mrt-" ++ AUTH_NEXT_ACCESS) != null);
     try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
     try std.testing.expectEqual(@as(usize, 6), site.requestCount());
+}
+
+test "L2 auth: Metask login conformance Table 1A omits efforts and rejects none for C2 and C5-C8" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const conformance_models =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","medium","high","xhigh","max"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false,"status":"unsupported"}}}},
+        \\ {"id":"mimo-v2.6-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"none","disable":{"supported":true,"status":"supported"}},
+        \\   "thinking":{"supported":true,"types":{"enabled":{"supported":true},"adaptive":{"supported":false}}}}},
+        \\ {"id":"kimi-k3.1-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"qwen-always-on","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":false}}}},
+        \\ {"id":"deepseek-no-reason","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":false,"translated":true,"efforts":["low","high"],"default_effort":"low","disable":{"supported":true}}}},
+        \\ {"id":"minimax-untranslated","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"gemini-3.8-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}
+        \\]}
+    ;
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", conformance_models, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"provider\":\"metask\",\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    const state = try fixture.settle(login);
+    try std.testing.expectEqualStrings("awaiting_completion", state.get("state").?.string);
+    const listed = state.get("models").?.array.items;
+    try std.testing.expectEqual(@as(usize, 9), listed.len);
+    try std.testing.expectEqual(@as(usize, 7), listed[0].object.get("efforts").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 3), listed[1].object.get("efforts").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 2), listed[2].object.get("efforts").?.array.items.len);
+    try std.testing.expectEqualStrings("on_off", listed[2].object.get("effort_vocabulary").?.string);
+    try std.testing.expectEqual(@as(usize, 1), listed[3].object.get("efforts").?.array.items.len);
+    try std.testing.expectEqualStrings("none", listed[3].object.get("efforts").?.array.items[0].string);
+    try std.testing.expectEqualStrings("on_off", listed[3].object.get("effort_vocabulary").?.string);
+    for (4..9) |idx| {
+        try std.testing.expectEqual(@as(usize, 0), listed[idx].object.get("efforts").?.array.items.len);
+    }
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"glm-5.3-flash\",\"effort\":\"none\"}")).code);
+    for ([_][]const u8{ "mimo-v2.6-flash", "qwen-always-on", "deepseek-no-reason", "minimax-untranslated", "gemini-3.8-flash" }) |model_id| {
+        const none_req = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\",\"effort\":\"none\"}}", .{model_id});
+        const high_req = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\",\"effort\":\"high\"}}", .{model_id});
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, none_req)).code);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, high_req)).code);
+    }
+
+    const done = try fixture.complete(login, "{\"model\":\"mimo-v2.6-flash\"}");
+    try std.testing.expectEqual(wire.STATUS_OK, done.code);
+    const after = (try fixture.object(try fixture.status())).get("metask").?.object;
+    const auth_file = after.get("auth_file").?.object;
+    try std.testing.expectEqualStrings("mimo-v2.6-flash", auth_file.get("model").?.string);
+    try std.testing.expect(auth_file.get("effort").? == .null);
+}
+
+test "L2 session control: Metask conformance Table 1B enforces C1-C8 dual-wire serialization and live catalog refresh" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const conformance_v1 =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","medium","high","xhigh","max"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"hy4-sparse","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","medium","high"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false,"status":"unsupported"}}}},
+        \\ {"id":"mimo-v2.6-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"none","disable":{"supported":true,"status":"supported"}},
+        \\   "thinking":{"supported":true,"types":{"enabled":{"supported":true},"adaptive":{"supported":false}}}}},
+        \\ {"id":"kimi-k3.1-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"qwen-always-on","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":false}}}},
+        \\ {"id":"deepseek-no-reason","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":false,"translated":true,"efforts":["low","high"],"default_effort":"low","disable":{"supported":true}}}},
+        \\ {"id":"minimax-untranslated","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"gemini-3.8-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}
+        \\]}
+    ;
+    const conformance_v3 =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-sparse","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}}
+        \\]}
+    ;
+
+    const ModelCase = struct { id: []const u8, suppressed: bool };
+    const models_table = [_]ModelCase{
+        .{ .id = "hy4-flash", .suppressed = false },
+        .{ .id = "hy4-sparse", .suppressed = false },
+        .{ .id = "glm-5.3-flash", .suppressed = false },
+        .{ .id = "mimo-v2.6-pro", .suppressed = false },
+        .{ .id = "kimi-k3.1-pro", .suppressed = false },
+        .{ .id = "mimo-v2.6-flash", .suppressed = true },
+        .{ .id = "qwen-always-on", .suppressed = true },
+        .{ .id = "deepseek-no-reason", .suppressed = true },
+        .{ .id = "minimax-untranslated", .suppressed = true },
+        .{ .id = "gemini-3.8-flash", .suppressed = true },
+    };
+    const efforts_table = [_]?[]const u8{ null, "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    const strict_marker = core.api_capability_activation.STRICT_SKILL_SECTION_MARKER;
+    const chat_forbidden = [_][]const u8{ "reasoning", "thinking", "enable_thinking", "reasoning_split", "chat_template_kwargs", "clear_thinking" };
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, "http://127.0.0.1:1/v1/messages", fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    var run_id: u64 = 1;
+    for (models_table) |m| {
+        var replies: [1 + efforts_table.len * 2][]const u8 = undefined;
+        replies[0] = conformance_v1;
+        for (0..efforts_table.len) |i| {
+            replies[1 + i] = FINAL_SSE;
+            replies[1 + efforts_table.len + i] = OPENAI_USAGE_NULL_SSE;
+        }
+        var server = try harness.MockServer.startCassette(&replies, 0);
+        defer server.stop();
+        const messages_url = try server.urlOwned(a);
+        defer a.free(messages_url);
+        const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+        const chat_url = try std.fmt.allocPrint(arena, "{s}/v1/chat/completions", .{origin});
+
+        const list_req = try std.fmt.allocPrint(
+            arena,
+            "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-loopback-test-only\",\"base_url\":{f}}}}}",
+            .{std.json.fmt(origin, .{})},
+        );
+        _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), list_req));
+
+        var req_idx: usize = 1;
+        for ([_]struct { kind: u32, url: []const u8, is_chat: bool }{
+            .{ .kind = wire.PROVIDER_ANTHROPIC, .url = messages_url, .is_chat = false },
+            .{ .kind = wire.PROVIDER_OPENAI, .url = chat_url, .is_chat = true },
+        }) |wire_case| {
+            const route_req = try std.fmt.allocPrint(
+                arena,
+                "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"sk-loopback-test-only\",\"model\":{f},\"dialect\":{{\"route\":\"metask\"}}}}",
+                .{ wire_case.kind, std.json.fmt(wire_case.url, .{}), std.json.fmt(m.id, .{}) },
+            );
+            _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, route_req));
+            for (efforts_table) |effort_opt| {
+                const eff_req = if (effort_opt) |e|
+                    try std.fmt.allocPrint(arena, "{{\"reasoning_effort\":{f}}}", .{std.json.fmt(e, .{})})
+                else
+                    "{\"reasoning_effort\":null}";
+                _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, eff_req));
+                try runControlText(&fixture, session, run_id, "hi");
+                run_id += 1;
+
+                const body = try requestBody(server, req_idx);
+                req_idx += 1;
+                var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+                defer parsed.deinit();
+                const obj = parsed.value.object;
+
+                if (!wire_case.is_chat) {
+                    try std.testing.expect(obj.get("reasoning_effort") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, body, strict_marker) == null);
+                    try std.testing.expect(obj.get("tool_choice") == null);
+                    if (m.suppressed or effort_opt == null) {
+                        try std.testing.expect(obj.get("thinking") == null);
+                        try std.testing.expect(obj.get("output_config") == null);
+                    } else if (std.mem.eql(u8, effort_opt.?, "none")) {
+                        try std.testing.expectEqualStrings("disabled", obj.get("thinking").?.object.get("type").?.string);
+                        try std.testing.expect(obj.get("output_config") == null);
+                    } else {
+                        try std.testing.expectEqualStrings("adaptive", obj.get("thinking").?.object.get("type").?.string);
+                        try std.testing.expectEqualStrings(effort_opt.?, obj.get("output_config").?.object.get("effort").?.string);
+                    }
+                } else {
+                    for (chat_forbidden) |key| try std.testing.expect(obj.get(key) == null);
+                    if (m.suppressed or effort_opt == null) {
+                        try std.testing.expect(obj.get("reasoning_effort") == null);
+                    } else {
+                        try std.testing.expectEqualStrings(effort_opt.?, obj.get("reasoning_effort").?.string);
+                    }
+                }
+            }
+        }
+    }
+
+    const v3_replies = [_][]const u8{
+        conformance_v1,
+        FINAL_SSE,
+        conformance_v3,
+        FINAL_SSE,
+        OPENAI_USAGE_NULL_SSE,
+    };
+    var v3_server = try harness.MockServer.startCassette(&v3_replies, 0);
+    defer v3_server.stop();
+    const v3_messages_url = try v3_server.urlOwned(a);
+    defer a.free(v3_messages_url);
+    const v3_origin = v3_messages_url[0 .. v3_messages_url.len - "/v1/messages".len];
+    const v3_chat_url = try std.fmt.allocPrint(arena, "{s}/v1/chat/completions", .{v3_origin});
+    const v3_list_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-loopback-test-only\",\"base_url\":{f}}}}}",
+        .{std.json.fmt(v3_origin, .{})},
+    );
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), v3_list_req));
+
+    const sparse_msg_route = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"sk-loopback-test-only\",\"model\":\"hy4-sparse\",\"dialect\":{{\"route\":\"metask\"}}}}",
+        .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(v3_messages_url, .{}) },
+    );
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, sparse_msg_route));
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"high\"}"));
+    try runControlText(&fixture, session, run_id, "before v3 msg");
+    run_id += 1;
+    {
+        const body = try requestBody(v3_server, 1);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+        try std.testing.expectEqualStrings("high", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), v3_list_req));
+
+    try runControlText(&fixture, session, run_id, "after v3 msg");
+    run_id += 1;
+    {
+        const body = try requestBody(v3_server, 3);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+
+    const sparse_chat_route = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"sk-loopback-test-only\",\"model\":\"hy4-sparse\",\"dialect\":{{\"route\":\"metask\"}}}}",
+        .{ wire.PROVIDER_OPENAI, std.json.fmt(v3_chat_url, .{}) },
+    );
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, sparse_chat_route));
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"high\"}"));
+    try runControlText(&fixture, session, run_id, "after v3 chat");
+    {
+        const body = try requestBody(v3_server, 4);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("reasoning_effort") == null);
+    }
+}
+
+test "L2 session create: Metask gateway base_url binds metask dialect without set_route and update_credential resyncs catalog" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const key_a_models =
+        \\{"object":"list","data":[
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","xhigh"],"default_effort":"high","disable":{"supported":true}}}}
+        \\]}
+    ;
+    const key_b_models =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high","xhigh"],"default_effort":"high","disable":{"supported":true}}}}
+        \\]}
+    ;
+    const replies = [_][]const u8{
+        key_a_models,
+        FINAL_SSE,
+        FINAL_SSE,
+        key_b_models,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&replies, 0);
+    defer server.stop();
+    const messages_url = try server.urlOwned(a);
+    defer a.free(messages_url);
+    const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+    var gw_env = try fixture.guard("METASK_GATEWAY_URL", origin);
+    defer gw_env.restore();
+
+    const list_a = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-key-a\",\"base_url\":{f}}}}}",
+        .{std.json.fmt(origin, .{})},
+    );
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), list_a));
+
+    var c5_session: ?*wire.SessionHandle = null;
+    {
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("sk-key-a");
+        host_config.base_url = sdk.bytesView(messages_url);
+        host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+        host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+        host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+        const cfg = sessionCreateConfig(&host_config, "mimo-v2.6-flash");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &c5_session, &diagnostic));
+    }
+    defer destroyTranscriptSession(&fixture, &c5_session);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), c5_session, "{\"reasoning_effort\":\"high\"}"));
+    try runControlText(&fixture, c5_session, 1, "c5 without set_route");
+    {
+        const body = try requestBody(server, 1);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+
+    var c1_session: ?*wire.SessionHandle = null;
+    {
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("sk-key-a");
+        host_config.base_url = sdk.bytesView(messages_url);
+        host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+        host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+        host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+        const cfg = sessionCreateConfig(&host_config, "hy4-flash");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &c1_session, &diagnostic));
+    }
+    defer destroyTranscriptSession(&fixture, &c1_session);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), c1_session, "{\"reasoning_effort\":\"xhigh\"}"));
+    try runControlText(&fixture, c1_session, 1, "xhigh without set_route");
+    {
+        const body = try requestBody(server, 2);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+        try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    const list_b = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-key-b\",\"base_url\":{f}}}}}",
+        .{std.json.fmt(origin, .{})},
+    );
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), list_b));
+
+    {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().updateCredential()(c1_session, sdk.bytesView("sk-key-b"), &diagnostic));
+    }
+    try runControlText(&fixture, c1_session, 2, "after update_credential to key b");
+    {
+        const body = try requestBody(server, 4);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+}
+
+test "L2 session create: API-key gateway, custom key base_url, and state-dir OAuth bind metask dialect without METASK_GATEWAY_URL" {
+    const a = std.testing.allocator;
+    const STRICT_SKILL_MARKER = "STRICT_SKILL_SECTION_MARKER";
+    const key_models =
+        \\{"object":"list","data":[
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","medium","high","xhigh","max"],"default_effort":"high","disable":{"supported":true}}}}
+        \\]}
+    ;
+
+    {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const arena = fixture.arena();
+        var api_base_env = try EnvOverride.clear("METASK_API_BASE_URL");
+        defer api_base_env.restore();
+
+        const replies = [_][]const u8{ key_models, FINAL_SSE, FINAL_SSE };
+        var server = try harness.MockServer.startCassette(&replies, 0);
+        defer server.stop();
+        const messages_url = try server.urlOwned(a);
+        defer a.free(messages_url);
+        const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+        const list_req = try std.fmt.allocPrint(
+            arena,
+            "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-custom-key\",\"base_url\":{f}}}}}",
+            .{std.json.fmt(origin, .{})},
+        );
+        _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), list_req));
+
+        var c5_session: ?*wire.SessionHandle = null;
+        {
+            var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_config.shell_policy_code = wire.SHELL_DISABLED;
+            host_config.api_key = sdk.bytesView("sk-custom-key");
+            host_config.base_url = sdk.bytesView(messages_url);
+            host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+            host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+            host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+            const cfg = sessionCreateConfig(&host_config, "mimo-v2.6-flash");
+            const callbacks = eventCallbacks(null, acceptEvent);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &c5_session, &diagnostic));
+        }
+        defer destroyTranscriptSession(&fixture, &c5_session);
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), c5_session, "{\"reasoning_effort\":\"high\"}"));
+        try runControlText(&fixture, c5_session, 1, "custom key c5");
+        {
+            const body = try requestBody(server, 1);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("thinking") == null);
+            try std.testing.expect(parsed.value.object.get("output_config") == null);
+        }
+
+        var glm_session: ?*wire.SessionHandle = null;
+        {
+            var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_config.shell_policy_code = wire.SHELL_DISABLED;
+            host_config.api_key = sdk.bytesView("sk-custom-key");
+            host_config.base_url = sdk.bytesView(messages_url);
+            host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+            host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+            host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+            const cfg = sessionCreateConfig(&host_config, "glm-5.3-flash");
+            const callbacks = eventCallbacks(null, acceptEvent);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &glm_session, &diagnostic));
+        }
+        defer destroyTranscriptSession(&fixture, &glm_session);
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), glm_session, "{\"reasoning_effort\":\"xhigh\"}"));
+        try runControlText(&fixture, glm_session, 1, "custom key glm xhigh");
+        {
+            const body = try requestBody(server, 2);
+            try std.testing.expect(std.mem.indexOf(u8, body, STRICT_SKILL_MARKER) == null);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+            try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+        }
+    }
+
+    {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const replies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+        var server = try harness.MockServer.startCassette(&replies, 0);
+        defer server.stop();
+        const messages_url = try server.urlOwned(a);
+        defer a.free(messages_url);
+        const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+        const origin_z = try a.dupeZ(u8, origin);
+        defer a.free(origin_z);
+        var api_base_env = try EnvOverride.set("METASK_API_BASE_URL", origin_z.ptr);
+        defer api_base_env.restore();
+
+        var session: ?*wire.SessionHandle = null;
+        {
+            var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_config.shell_policy_code = wire.SHELL_DISABLED;
+            host_config.api_key = sdk.bytesView("sk-api-base-key");
+            host_config.base_url = sdk.bytesView(messages_url);
+            host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+            host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+            host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+            const cfg = sessionCreateConfig(&host_config, "glm-5.3-flash");
+            const callbacks = eventCallbacks(null, acceptEvent);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &session, &diagnostic));
+        }
+        defer destroyTranscriptSession(&fixture, &session);
+
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"minimal\"}"));
+        try runControlText(&fixture, session, 1, "api base minimal");
+        {
+            const body = try requestBody(server, 0);
+            try std.testing.expect(std.mem.indexOf(u8, body, STRICT_SKILL_MARKER) == null);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+            try std.testing.expectEqualStrings("minimal", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+        }
+
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"none\"}"));
+        try runControlText(&fixture, session, 2, "api base none");
+        {
+            const body = try requestBody(server, 1);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("disabled", parsed.value.object.get("thinking").?.object.get("type").?.string);
+            try std.testing.expect(parsed.value.object.get("output_config") == null);
+        }
+    }
+
+    {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        var api_base_env = try EnvOverride.clear("METASK_API_BASE_URL");
+        defer api_base_env.restore();
+        const replies = [_][]const u8{FINAL_SSE};
+        var server = try harness.MockServer.startCassette(&replies, 0);
+        defer server.stop();
+        const messages_url = try server.urlOwned(a);
+        defer a.free(messages_url);
+        const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+        const oauth_dir = try std.fs.path.join(a, &.{ fixture.settings.root, "oauth" });
+        defer a.free(oauth_dir);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, oauth_dir);
+        const oauth_path = try std.fs.path.join(a, &.{ oauth_dir, "metask.json" });
+        defer a.free(oauth_path);
+        const oauth_json = try std.fmt.allocPrint(
+            a,
+            "{{\"access_token\":\"at-state-dir-only\",\"refresh_token\":\"rt-state-dir-only\",\"expires_at\":4102444800,\"gateway_url\":{f}}}",
+            .{std.json.fmt(origin, .{})},
+        );
+        defer a.free(oauth_json);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = oauth_path, .data = oauth_json });
+
+        var session: ?*wire.SessionHandle = null;
+        {
+            var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_config.shell_policy_code = wire.SHELL_DISABLED;
+            host_config.api_key = sdk.bytesView("at-state-dir-only");
+            host_config.base_url = sdk.bytesView(messages_url);
+            host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+            host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+            host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+            const cfg = sessionCreateConfig(&host_config, "glm-5.3-flash");
+            const callbacks = eventCallbacks(null, acceptEvent);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &session, &diagnostic));
+        }
+        defer destroyTranscriptSession(&fixture, &session);
+
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"xhigh\"}"));
+        try runControlText(&fixture, session, 1, "oauth state dir xhigh");
+        {
+            const body = try requestBody(server, 0);
+            try std.testing.expect(std.mem.indexOf(u8, body, STRICT_SKILL_MARKER) == null);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+            try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+        }
+    }
 }
 
 test "L2 auth: a Metask browser sign-in takes the pasted callback address, exchanges the code with PKCE, and a cancelled one stores nothing" {
@@ -20242,6 +21295,78 @@ test "L2 #1276 models: a key gateway that accepts and never answers fails the li
     try std.testing.expectEqualStrings("no answer in time", listed.get("refresh").?.object.get("reason").?.string);
     try std.testing.expect(took < 5_000 + 1_000);
     try expectEveryCandidate(metaskOffers(listed), false);
+}
+
+test "L2 models: list_offers emits gateway reasoning controls and defaults for all five model classes plus missing and untranslated cases" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const catalog_body =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"DeepSeek-V4.1-Flash-1017","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false}}}},
+        \\ {"id":"mimo-v2.6-pro","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"none","disable":{"supported":true}}}},
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"gemini-3.8-flash","capabilities":{"endpoints":{"messages":{"supported":true}}}},
+        \\ {"id":"untranslated","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"missing-efforts","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":true}}}},
+        \\ {"id":"missing-default","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","high","xhigh","max"],"disable":{"supported":true}}}}
+        \\]}
+    ;
+    var gateway = try harness.MockServer.startHttpCassette(&.{catalog_body}, &.{"HTTP/1.1 200 OK"});
+    defer gateway.stop();
+    const origin = try authOrigin(a, gateway);
+    const models = fixture.api.models();
+    const request = try std.fmt.allocPrint(a, "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"{s}\",\"base_url\":\"{s}\"}}}}", .{ METASK_KEY_1276, origin });
+    const listed = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), request));
+
+    const expectControl = struct {
+        fn check(root: std.json.ObjectMap, model_id: []const u8, label: []const u8, values: []const []const u8, default_val: ?[]const u8) !void {
+            const offer = offerOf(root, "metask", model_id) orelse return error.OfferMissing;
+            const controls = offer.get("controls").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), controls.len);
+            const c = controls[0].object;
+            try std.testing.expectEqualStrings("reasoning_effort", c.get("id").?.string);
+            try std.testing.expectEqualStrings(label, c.get("label").?.string);
+            const got_vals = c.get("values").?.array.items;
+            try std.testing.expectEqual(values.len, got_vals.len);
+            for (values, got_vals) |want, got| try std.testing.expectEqualStrings(want, got.string);
+            if (default_val) |want_def| {
+                try std.testing.expectEqualStrings(want_def, c.get("default").?.string);
+            } else {
+                try std.testing.expect(c.get("default").? == .null);
+            }
+        }
+    }.check;
+
+    try expectControl(listed, "hy4-flash", "Reasoning effort", &.{ "none", "low", "high" }, "high");
+    try expectControl(listed, "DeepSeek-V4.1-Flash-1017", "Reasoning effort", &.{ "none", "low", "high", "max" }, "high");
+    try expectControl(listed, "glm-5.3-flash", "Reasoning effort", &.{ "low", "high", "max" }, "max");
+    try expectControl(listed, "mimo-v2.6-pro", "Thinking", &.{ "none", "medium" }, "none");
+    try expectControl(listed, "missing-efforts", "Thinking", &.{"none"}, null);
+    try expectControl(listed, "missing-default", "Reasoning effort", &.{ "none", "minimal", "low", "high", "xhigh", "max" }, null);
+
+    for ([_][]const u8{ "mimo-v2.6-flash", "gemini-3.8-flash", "untranslated" }) |hidden| {
+        const offer = offerOf(listed, "metask", hidden) orelse return error.OfferMissing;
+        try std.testing.expectEqual(@as(usize, 0), offer.get("controls").?.array.items.len);
+    }
+
+    const default_verdict = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"metask\",\"model\":\"missing-efforts\"}"));
+    try std.testing.expect(default_verdict.get("valid").?.bool);
+    const off_verdict = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"metask\",\"model\":\"missing-efforts\",\"effort\":\"none\"}"));
+    try std.testing.expect(off_verdict.get("valid").?.bool);
+    const invalid_verdict = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"metask\",\"model\":\"missing-efforts\",\"effort\":\"high\"}"));
+    try std.testing.expect(!invalid_verdict.get("valid").?.bool);
 }
 
 test "L2 provider: set_default, list and describe read OpenRouter's kept listing as the models table does, and an offer id outside the named provider resolves to nothing" {
@@ -23697,8 +24822,6 @@ const teamwork_fake_claude =
     \\  if [ "$prev" = '--add-dir' ]; then seat="$arg"; fi
     \\  prev="$arg"
     \\done
-    \\case "$seat" in
-    \\*interviewer-*)
     \\  cat > "$seat/handoff.md" <<'HANDOFF'
     \\## Observation
     \\o
@@ -23711,6 +24834,13 @@ const teamwork_fake_claude =
     \\## Verification
     \\test -f feature.txt
     \\HANDOFF
+    \\case "$seat" in
+    \\*implementer-*) echo feature > feature.txt ;;
+    \\*reviewer-*)
+    \\  echo '{"verdict":"approve","evidence":[{"command":"test -f feature.txt","exit_code":0,"output_digest":"0000000000000000000000000000000000000000000000000000000000000000","output_excerpt":""}],"issues":{"opened":[],"closed":[],"still_open":[]}}' > "$seat/review.json"
+    \\  ;;
+    \\*judge-*)
+    \\  echo '{"selected":"candidate-1","eliminated":[{"candidate":"candidate-2","reason":"Duplicate implementation."}]}' > "$seat/judgment.json"
     \\  ;;
     \\esac
     \\echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.1}'
@@ -23724,6 +24854,11 @@ const TeamworkHost = struct {
     repo: []const u8,
 
     fn init(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir) !void {
+        const callbacks = eventCallbacks(null, acceptEvent);
+        return self.initConfigured(fixture, home_tmp, &callbacks, null);
+    }
+
+    fn initConfigured(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir, callbacks: *const wire.SessionCallbacksV1, candidate_url: ?[]const u8) !void {
         const arena = fixture.arena();
         const state = fixture.settings.root;
         var home_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -23739,7 +24874,15 @@ const TeamworkHost = struct {
         const claude = try std.fs.path.join(arena, &.{ home, "claude-fixture" });
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = claude, .data = teamwork_fake_claude });
         try std.testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(try arena.dupeZ(u8, claude), 0o755));
-        const config = try std.fmt.allocPrint(arena,
+        const seat = .{ .harness = "claude_code", .command = claude };
+        const config = if (candidate_url != null) try std.json.Stringify.valueAlloc(arena, .{ .teamwork = .{
+            .budget_usd = 5,
+            .max_rounds = 1,
+            .candidate_estimate_usd = 1,
+            .candidates = .{ seat, seat },
+            .check_command = "test -f feature.txt",
+            .seats = .{ .reviewer = seat, .judge = seat },
+        } }, .{}) else try std.fmt.allocPrint(arena,
             \\{{"teamwork":{{"budget_usd":2,"max_rounds":1,"seats":{{"interviewer":{{"harness":"claude_code","command":"{s}"}},"implementer":{{"harness":"claude_code","command":"{s}"}}}}}}}}
         , .{ claude, claude });
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = config });
@@ -23750,6 +24893,11 @@ const TeamworkHost = struct {
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         runtime_config.settings = &settings;
         runtime_config.preview = wire.PREVIEW_TEAMWORK;
+        const tools = [_]wire.BytesViewV1{ sdk.bytesView("Bash"), sdk.bytesView("KgRemember") };
+        if (candidate_url != null) {
+            runtime_config.builtin_tools = &tools;
+            runtime_config.builtin_tool_count = tools.len;
+        }
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer fixture.api.bufferRelease()(&diagnostic);
         try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &self.runtime, &diagnostic));
@@ -23759,12 +24907,16 @@ const TeamworkHost = struct {
         host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
         host_config.shell_policy_code = wire.SHELL_DISABLED;
         host_config.api_key = sdk.bytesView("test-key");
-        host_config.base_url = sdk.bytesView("http://127.0.0.1:9/v1/messages");
+        host_config.base_url = sdk.bytesView(candidate_url orelse "http://127.0.0.1:9/v1/messages");
+        if (candidate_url != null) {
+            host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+            host_config.allowed_tools = &tools;
+            host_config.allowed_tool_count = tools.len;
+        }
         host_config.workspace_root = sdk.bytesView(repo);
         host_config.workspace_home = sdk.bytesView(home);
         var config_view = sessionCreateConfig(&host_config, "test-model");
-        const callbacks = eventCallbacks(null, acceptEvent);
-        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config_view, &callbacks, &self.session, &diagnostic));
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config_view, callbacks, &self.session, &diagnostic));
     }
 
     fn deinit(self: *TeamworkHost) void {
@@ -23807,6 +24959,178 @@ const TeamworkHost = struct {
 fn pathExists(path: []const u8) bool {
     std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return false;
     return true;
+}
+
+const TeamworkProgressProbe = struct {
+    owner: std.Thread.Id,
+    polling: bool = false,
+    run_id: []const u8 = "",
+    interviews: usize = 0,
+    snapshots: usize = 0,
+    changes: usize = 0,
+
+    fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, input: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (std.Thread.getCurrentId() != self.owner or run != null) return wire.EVENT_FATAL;
+        const json = sdk.borrowedBytes(input) catch return wire.EVENT_FATAL;
+        const decoded = sdk.decodeCoreEvent(std.heap.c_allocator, json) catch return wire.EVENT_FATAL;
+        defer decoded.deinit();
+        if (decoded.value != .known) return wire.EVENT_FATAL;
+        switch (decoded.value.known) {
+            .teamwork_snapshot => |snapshot| {
+                if (!self.polling or self.snapshots != 0 or self.changes != 0 or
+                    !std.mem.eql(u8, snapshot.run_id, self.run_id) or !std.mem.eql(u8, snapshot.phase, "approved")) return wire.EVENT_FATAL;
+                self.snapshots += 1;
+            },
+            .teamwork_event => |change| {
+                if (!std.mem.eql(u8, change.snapshot.run_id, self.run_id)) return wire.EVENT_FATAL;
+                if (std.mem.eql(u8, change.snapshot.phase, "interviewing")) {
+                    if (self.polling) return wire.EVENT_FATAL;
+                    self.interviews += 1;
+                } else {
+                    if (!self.polling or self.snapshots != 1) return wire.EVENT_FATAL;
+                    self.changes += 1;
+                }
+            },
+            else => {},
+        }
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+test "L2 teamwork lessons: a fresh Session stores the eliminated candidate under the teamwork run id" {
+    try candidateLesson(.available);
+}
+
+test "L2 teamwork lessons: rejecting the graph write still completes the selected candidate" {
+    try candidateLesson(.reject_write);
+}
+
+test "L2 teamwork lessons: an unavailable graph still completes the selected candidate" {
+    try candidateLesson(.unavailable);
+}
+
+fn candidateLesson(graph: enum { available, unavailable, reject_write }) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var kg_env: KgEnv = undefined;
+    if (!try kg_env.init(&fixture)) return error.SkipZigTest;
+    defer kg_env.deinit();
+    const arena = fixture.arena();
+    const wrapper = try std.fs.path.joinZ(arena, &.{ fixture.settings.root, "kg-reject-lesson" });
+    var bin_override: ?EnvOverride = null;
+    defer if (bin_override) |*entry| entry.restore();
+    if (graph == .unavailable) {
+        bin_override = try EnvOverride.set("METACODES_KG_BIN", "/usr/bin/false");
+    } else if (graph == .reject_write) {
+        const binary = std.mem.span(std.c.getenv("METACODES_TEST_TINYKG_BIN").?);
+        const target = try std.fmt.allocPrint(arena, "{s}.tinykg", .{wrapper});
+        try std.Io.Dir.cwd().symLink(std.testing.io, binary, target, .{});
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = wrapper, .data =
+            \\#!/bin/sh
+            \\if [ "$1" = add-node ] && [ "$6" = lesson ]; then
+            \\  : > "$0.rejected"
+            \\  exit 1
+            \\fi
+            \\exec "$0.tinykg" "$@"
+            \\
+        });
+        try std.testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(wrapper, 0o755));
+        bin_override = try EnvOverride.set("METACODES_KG_BIN", wrapper);
+    }
+    var server = try harness.MockServer.startCassette(&.{
+        teamToolSse("probe", "Bash", "{\\\"command\\\":\\\"cat feature.txt\\\"}"),
+        teamTextSse("REQUIREMENT: feature.txt contains feature\\nSUBSTITUTE: empty file\\nPROBE: cat feature.txt\\nOBSERVED: feature\\nVERDICT: PASS"),
+    }, 0);
+    defer server.stop();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: TeamworkHost = undefined;
+    try host.initConfigured(&fixture, &home_tmp, &callbacks, try server.urlOwned(arena));
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const prepared = try host.call(teamwork.prepare(), "{\"request\":\"[skip-interview] Add feature.txt containing feature.\"}");
+    if (prepared.code != wire.STATUS_OK and std.mem.indexOf(u8, prepared.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const id = (try expectProviderOk(&fixture, prepared)).get("run_id").?.string;
+    const request = try std.json.Stringify.valueAlloc(arena, .{ .run_id = id }, .{});
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.interview(), request));
+    const approval = try std.json.Stringify.valueAlloc(arena, .{ .run_id = id, .decision = "approve" }, .{});
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.start(), approval));
+    const deadline = core.util_time.nowMs() + 60_000;
+    while (true) {
+        const answer = try runtimeJson(&fixture, teamwork.snapshot(), request);
+        const snapshot = try expectProviderOk(&fixture, answer);
+        const state = snapshot.get("state").?.string;
+        if (std.mem.eql(u8, state, "done")) break;
+        if (std.mem.eql(u8, state, "failed") or core.util_time.nowMs() >= deadline) {
+            std.debug.print("teamwork snapshot {s}\n", .{answer.json});
+            return error.TeamworkDidNotComplete;
+        }
+        sync.sleepMs(50);
+    }
+    const store = try arena.dupeZ(u8, std.mem.span(std.c.getenv("METACODES_KG_STORE").?));
+    if (graph == .unavailable) {
+        try std.testing.expect(!pathExists(store));
+        return;
+    }
+    const argv = [_:null]?[*:0]const u8{ std.c.getenv("METACODES_TEST_TINYKG_BIN").?, "search", store, "Duplicate implementation", "--schema-type", "lesson", "--format", "json" };
+    const found = try @import("platform").process.capture(&argv, arena, .{ .timeout_ms = 10_000 });
+    try std.testing.expectEqual(@as(i32, 0), found.exit_code);
+    const hits = (try fixture.object(found.stdout)).get("hits").?.array.items;
+    if (graph == .reject_write) {
+        try std.testing.expect(pathExists(try std.fmt.allocPrint(arena, "{s}.rejected", .{wrapper})));
+        try std.testing.expectEqual(@as(usize, 0), hits.len);
+        return;
+    }
+    try std.testing.expectEqual(@as(usize, 1), hits.len);
+    const node_id = hits[0].object.get("node").?.object.get("id").?.integer;
+    const get = [_:null]?[*:0]const u8{ argv[0], "get", store, try std.fmt.allocPrintSentinel(arena, "{d}", .{node_id}, 0), "--format", "json", "--include-text" };
+    const read = try @import("platform").process.capture(&get, arena, .{ .timeout_ms = 10_000 });
+    try std.testing.expectEqual(@as(i32, 0), read.exit_code);
+    const lesson = (try fixture.object(read.stdout)).get("node").?.object.get("text").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, lesson, try std.fmt.allocPrint(arena, "run={s}\n", .{id})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, lesson, "candidate-2 lost to candidate-1: Duplicate implementation.") != null);
+}
+
+test "L2 teamwork observations: interview calls back synchronously and poll delivers the initial snapshot before background changes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var probe: TeamworkProgressProbe = .{ .owner = std.Thread.getCurrentId() };
+    var callbacks = eventCallbacks(&probe, TeamworkProgressProbe.event);
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+    var host: TeamworkHost = undefined;
+    try host.initConfigured(&fixture, &home_tmp, &callbacks, null);
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const prepared = try host.call(teamwork.prepare(), "{\"request\":\"Add feature.txt\"}");
+    if (prepared.code != wire.STATUS_OK and std.mem.indexOf(u8, prepared.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    probe.run_id = (try expectProviderOk(&fixture, prepared)).get("run_id").?.string;
+    const arena = fixture.arena();
+    const request = try std.json.Stringify.valueAlloc(arena, .{ .run_id = probe.run_id }, .{});
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.interview(), request));
+    try std.testing.expect(probe.interviews > 0);
+    const approve = try std.json.Stringify.valueAlloc(arena, .{ .run_id = probe.run_id, .decision = "approve" }, .{});
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.start(), approve));
+    try std.testing.expectEqual(@as(usize, 0), probe.snapshots);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (probe.changes == 0 and core.util_time.nowMs() < deadline) {
+        probe.polling = true;
+        const status = fixture.api.sessionControl().pollEvents()(host.session, &diagnostic);
+        probe.polling = false;
+        try std.testing.expectEqual(wire.STATUS_OK, status);
+        if (probe.changes == 0) sync.sleepMs(10);
+    }
+    try std.testing.expectEqual(@as(usize, 1), probe.snapshots);
+    try std.testing.expect(probe.changes > 0);
 }
 
 test "L2 teamwork prepare: replacing an interviewed proposal settles the abandoned interviewer" {
@@ -23912,7 +25236,10 @@ test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a 
     var home_tmp = std.testing.tmpDir(.{});
     defer home_tmp.cleanup();
     var host: TeamworkHost = undefined;
-    try host.init(&fixture, &home_tmp);
+    var probe: TeamworkProgressProbe = .{ .owner = std.Thread.getCurrentId() };
+    var extended = eventCallbacks(&probe, TeamworkProgressProbe.event);
+    extended.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+    try host.initConfigured(&fixture, &home_tmp, &extended, null);
     defer host.deinit();
     const teamwork = fixture.api.teamwork();
     const arena = fixture.arena();
@@ -23922,11 +25249,21 @@ test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a 
     const prepared = try expectProviderOk(&fixture, first);
     try std.testing.expect(prepared.get("skip_interview").?.bool);
     const run_id = try arena.dupe(u8, prepared.get("run_id").?.string);
+    probe.run_id = run_id;
     const drafted = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
     try std.testing.expectEqualStrings("Add feature.txt", drafted.get("proposal").?.string);
     try std.testing.expect(!pathExists(try host.runPath(run_id, "seats/interviewer-1")));
     const started = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"approve\"}}", .{run_id})));
     try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+    try std.testing.expectEqual(@as(usize, 0), probe.interviews);
+    try std.testing.expectEqual(@as(usize, 0), probe.snapshots);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+    probe.polling = true;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(host.session, &diagnostic));
+    probe.polling = false;
+    try std.testing.expectEqual(@as(usize, 1), probe.snapshots);
     const saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "run.json"), arena, .limited(1 << 20)), .{});
     try std.testing.expectEqualStrings("skip_interview", saved.object.get("request_source").?.string);
 

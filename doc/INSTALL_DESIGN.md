@@ -110,11 +110,11 @@ run from an extracted release unit or one staged from source (`release:verify`):
 2. writes the chosen state root into `etc/metacodes/install.json` and creates
    the state root (0700), first, so a copy that fails half way can be
    retried without `--force`. A reinstall or upgrade keeps the existing root
-   by default. The same holds for the update source: `--release-base` (a releases mirror) or
-   `--checkout` (the checkout that built a development unit) records one, and
-   without either the record keeps what it had, except that a stable unit
-   over a checkout source updates from the default release base
-   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
+   by default. The update source is recorded only for a development unit:
+   `--checkout` (the checkout that built it) records the checkout, and a stable
+   unit installed over a checkout clears it. `--release-base` is checked and not
+   recorded, since every install updates from CloudBase
+   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3, §15);
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
    destination (a damaged unit fails on the first mismatch); when it replaces
    another version, removes the files the old manifest listed and the new one
@@ -203,8 +203,8 @@ existing authenticated home state directory.
   and installs the rest. A Rust build that fails does the same: one line
   names the build log, the failed build's output stays in that log, the
   rest of the unit is installed and the exit code is 0. Rerunning
-  `install.sh --dev` once the build works, or the next `metacodes update`
-  that rebuilds the checkout, adds the interface. The script removes the
+  `install.sh --dev` once the build works adds the interface; `metacodes
+  update` does not rebuild a checkout ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §15). The script removes the
   `dev-unit` and `dev-unit.log` of an earlier build and builds into
   `<checkout>/zig-out`, so before it deletes or builds anything it checks
   that directory, creating it when it is absent: it must be a plain

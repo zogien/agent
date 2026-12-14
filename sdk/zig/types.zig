@@ -526,6 +526,8 @@ pub const CHECKPOINT_IO_FATAL: u32 = 2;
 pub const CALLBACK_FLAG_DIAGNOSTIC_EVENTS: u64 = 1;
 pub const CALLBACK_FLAG_EXTENDED_EVENTS: u64 = 2;
 pub const CALLBACK_FLAGS_ALL: u64 = CALLBACK_FLAG_DIAGNOSTIC_EVENTS | CALLBACK_FLAG_EXTENDED_EVENTS;
+pub const EVENT_TAG_TEAMWORK_SNAPSHOT: [:0]const u8 = "teamwork_snapshot";
+pub const EVENT_TAG_TEAMWORK_EVENT: [:0]const u8 = "teamwork_event";
 
 pub const EVENT_CONTINUE: u32 = 0;
 pub const EVENT_FATAL: u32 = 1;

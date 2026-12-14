@@ -48,6 +48,7 @@ test {
     _ = @import("component/grep_option_injection_test.zig");
     _ = @import("component/harnessmm_test.zig");
     _ = @import("component/http_bodyless_answer_test.zig");
+    _ = @import("component/metask_dialect_test.zig");
     _ = @import("component/metask_listing_deadline_test.zig");
     _ = @import("component/stalled_name_lookup_test.zig");
     _ = @import("component/http_error_test.zig");

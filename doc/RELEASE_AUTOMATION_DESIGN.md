@@ -627,6 +627,10 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
 | `.github/workflows/agentcore-dev.yml` (new, §2b) | a development bundle for every `main` and `release/X.Y` commit, fetched back by its lock and linked |
 | `scripts/release_cut.py --maintenance` (§4) | open a `release/X.Y` maintenance line, reopened and carrying `agentcore-dev.yml` |
 | `scripts/agentcore_release.py` `lock`, `fetch-bundle` (§2b) | the lock entry; download, verify and unpack a locked bundle, then optionally link the consumer fixture |
+| `scripts/cdn_publish.py` (new, Stage C″) | `stage` (in `release.yml`: the CloudBase bundle and its artifact), `rehearse` (dry-run and nightly CDN rehearsal on scratch archives) and `publish` (the owner's command: GitHub and live checks, two upload phases, the site commit) |
+| `scripts/tests/test_cdn_publish.py` (new) | stage determinism and refusals; `rehearse` for `-dev` and release coordinates plus workflow gating; `publish` against a loopback CDN and a temporary site repository, with fake `npx` and `gh` on PATH (refusals, hash mismatches, phase-1 failure, idempotent rerun); `test:cdn-publish` in `test:units` |
+| `.github/workflows/release.yml` | `publish` stages and uploads `metacodes-cdn-<version>` and summarises the owner's command; `cdn-rehearsal` runs `cdn_publish.py rehearse` on nightly schedules and non-AgentCore dry runs without uploading |
+| `build/checks.zig` | `test:cdn-publish` step, a dependency of `test:units` |
 
 ## 9. Gaps in the current mechanism this design closes
 

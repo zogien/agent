@@ -111,6 +111,12 @@
   "EVENT_FATAL": {
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
   },
+  "EVENT_TAG_TEAMWORK_EVENT": {
+    "deferred": "Only a teamwork run emits these tags, and the teamwork calls are deferred in this binding."
+  },
+  "EVENT_TAG_TEAMWORK_SNAPSHOT": {
+    "deferred": "Only a teamwork run emits these tags, and the teamwork calls are deferred in this binding."
+  },
   "HOST_FAILED": "HOST_FAILED",
   "HOST_FATAL": {
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."

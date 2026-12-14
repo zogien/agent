@@ -35,14 +35,14 @@ An unoffered tool returns `unknown_tool` before asking for permission, including
 A sealed Skill gateway forwards remote tool calls to the client, whose tool
 directory and permission rules remain authoritative.
 
-The CLI's `/tools` listing uses the session's teams, TinyKG and preview
+Tool offers use the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
 to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
-Zig source callers share the CLI's `/btw` and `/recap` construction from an
-idle Conversation through `ephemeral_query.buildPrompt`: a
+Zig source callers share the built-in interface's `/btw` and `/recap`
+construction (`metacodes-tui` runs neither command) from an idle Conversation through `ephemeral_query.buildPrompt`: a
 `Query.side_question` carries its question,
 and `Query.recap` requires at least two Conversation records. The returned
 prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
@@ -476,10 +476,11 @@ The policy is borrowed for the run or job lifetime. Restoring a conversation
 does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
-`metacodes update [--check] [--version X.Y.Z] [--release-base <url>] [--pull]
+`metacodes update [--check] [--version X.Y.Z] [--release-base <url>]
 [--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
-the executable belongs to up to date from the source its install record names
-(doc/UPDATE_DESIGN.md).
+the executable belongs to up to date from CloudBase, the default release base for every
+install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
+`--release-base` names another base for one run and is not recorded; `--pull` is refused.
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
   refused or fails, 2 for a usage error, and 3 with `--check` when an update
   or repair is available.
@@ -944,10 +945,11 @@ and lets the dialect decide (issues #421, #437):
 
 - A dialect whose profile sets `ModelProfile.echoes_reasoning_content` gets it
   back: DeepSeek, Kimi and MiniMax M3 and later on the OpenAI chat wire,
-  OpenRouter routes, and a route declaring DeepSeek on the Anthropic Messages
-  wire. OpenAI chat sends the message's thinking text as `reasoning_content` on
-  the assistant message (after `content`, before `tool_calls`); Anthropic
-  Messages sends the non-empty `thinking` blocks in their original position.
+  Metask gateway routes on the OpenAI chat wire, OpenRouter routes, and a route
+  declaring DeepSeek on the Anthropic Messages wire. OpenAI chat sends the
+  message's thinking text as `reasoning_content` on the assistant message
+  (after `content`, before `tool_calls`); Anthropic Messages sends the
+  non-empty `thinking` blocks in their original position.
 - The Mistral dialect's reasoning models (Small 2603, Medium 3.5, Large 4,
   Magistral; `ModelProfile.content_chunks = .read_and_echo`) get it back as
   ThinkChunks on the OpenAI chat wire: an assistant message with non-empty
