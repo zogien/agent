@@ -416,8 +416,14 @@ fn renderReadme(
         \\Source commit: `{s}`
         \\
         \\C and C++ consumers include `<metask/agentcore.h>` and link the static library in `lib/`.
-        \\Zig consumers use the package in `bindings/zig` and import `metask_agentcore`.
-        \\Rust consumers use the raw `metask-agentcore-sys` crate in `bindings/rust`.
+        \\Zig consumers depend on `bindings/zig` by path and import its `metask_agentcore` module:
+        \\`b.dependency("metask_agentcore", .{{ .target = target, .optimize = optimize }}).module("metask_agentcore")`.
+        \\The package stops the build when the consumer's target differs from this bundle's. Windows
+        \\bundles are MSVC, so pass `-Dtarget=<arch>-windows-msvc`: Zig's native Windows target is GNU.
+        \\A Windows Debug executable fails to link on duplicate `__ubsan_handle_*` symbols, which the
+        \\library already defines; set its `bundle_ubsan_rt = false` or build ReleaseSafe.
+        \\Rust consumers use the raw `metask-agentcore-sys` crate in `bindings/rust` as a path dependency;
+        \\its build script finds the bundle two directories up, or in `METASK_AGENTCORE_BUNDLE_DIR`.
         \\Hosts that load a library at run time (Python `ctypes`, Node FFI, JNA, .NET P/Invoke) load
         \\`lib/{s}` and resolve `metask_agentcore_get_api`, its only ABI export.
         \\`shared_library` in `manifest.json` records its path, load name and the system libraries it
