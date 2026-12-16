@@ -382,6 +382,13 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 
 ### 8.2 第 3 步：给 ABI 补表，TUI 只用 ABI 和 `base`
 
+任务 3.12 的依赖收紧已落实。`layers.zon` 中 `cli` 只允许依赖 `base` 和 `agentcore`。
+生产模块通过 `agentcore-sdk` 调用内核，`launcher` 负责链接 ABI 实现，并且是唯一同时装配
+`cc` 和 `metacodes-runner` 的产品入口。测试的 `cli_tests` 路径优先匹配
+`apps/cli/tests/`，测试夹具单独接入运行器和内部模块。独立运行器不依赖终端。
+
+下表保留原计划。产品功能通过共享运行层提供，任务 3.12 没有为宿主增加专属 ABI。
+
 | 编号 | 任务 | 对应 | 依赖 | 规模 |
 |---|---|---|---|---|
 | 3.0 | 在 `layer:check` 里把 `apps/cli/src` 对 `metacodes-internal` 的引用数设成只减不增（现在 1331）：和 PR 的 base 比，`cli-internal-growth` 标签放行紧急修复（`doc/CI_DESIGN.md` §2） | — | 无 | S |
@@ -396,7 +403,7 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 | 3.9 | ABI：MCP、Skill 和自定义 agent 的管理 | §6.8 | 3.1 | M |
 | 3.10 | ABI：KG | §6.9 | 3.2 | S |
 | 3.11 | 第 4、5 类：呈现逻辑搬到 TUI（`teamwork.progress` 只迁 `Board` 显示缓存），三个通用函数下沉到 `base` | §5.4、§5.5 | 2.6 | S |
-| 3.12 | TUI 改成只依赖 ABI SDK 和 `base` 包：`cli` 的 `allowed_dependencies` 收到只剩这两项，引用数归零 | — | 3.3 到 3.11 | M |
+| 3.12 | 已完成。三个宿主仅依赖 ABI SDK 和 `base`，两项内部引用归零 | — | 3.3 到 3.11 | M |
 
 可以并行的：3.0 立刻可做。3.1 之后，3.3、3.4、3.9 可以同时开工（都在 `packages/ai` 或 `packages/coding`，但各自是独立的表）；3.5 依赖 3.4 的 provider 标识。3.2 是第 3 步的主路径，3.6、3.7、3.8、3.10 都等它。3.11 只依赖 `base` 包，随时可做。
 
@@ -429,7 +436,7 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 - **swarm**（6 条，7 处）：`swarm.context` 1, `swarm.mailbox` 1, `swarm.team` 1, `swarm.teammate` 1, `swarm.teammate_process` 1, `swarm.teammate_process.max_handed_key_bytes` 2
 - **teamwork**（3 条，3 处）：`teamwork.config` 1, `teamwork.mcp_server` 1, `teamwork.runtime.Run` 1
 - **telemetry**（3 条，3 处）：`telemetry.store.DirCell` 1, `telemetry.telemetry.acquire` 1, `telemetry.telemetry.release` 1
-- **tools**（26 条，30 处）：`tools.bash_output` 1, `tools.code_map` 1, `tools.common` 2, `tools.context.ProjectRuleGate` 1, `tools.context.ToolContext` 3, `tools.context.ToolObservationSink` 1, `tools.dynamic` 1, `tools.dynamic.DynRegistry` 1, `tools.dynamic.RESIDENT_MCP_TOOL_LIMIT` 1, `tools.edit` 1, `tools.find_symbol` 1, `tools.glob` 1, `tools.grep` 1, `tools.kg_tools` 1, `tools.project_rule_gate` 1, `tools.prompt_context` 1, `tools.read` 2, `tools.read_artifact` 1, `tools.result_spool` 1, `tools.symbol_provider` 1, `tools.task_batch` 1, `tools.task_output` 1, `tools.task_tools` 1, `tools.test_tmp.dir` 1, `tools.worktree.WorktreeEntry` 1, `tools.write` 1
+- **tools**（26 条，30 处）：`tools.bash_output` 1, `tools.code_map` 1, `tools.common` 2, `tools.context.ProjectRuleGate` 1, `tools.context.ToolContext` 3, `tools.context.ToolObservationSink` 1, `tools.dynamic` 1, `tools.dynamic.DynRegistry` 1, `tools.dynamic.RESIDENT_MCP_SCHEMA_TOKEN_BUDGET` 1, `tools.edit` 1, `tools.find_symbol` 1, `tools.glob` 1, `tools.grep` 1, `tools.kg_tools` 1, `tools.project_rule_gate` 1, `tools.prompt_context` 1, `tools.read` 2, `tools.read_artifact` 1, `tools.result_spool` 1, `tools.symbol_provider` 1, `tools.task_batch` 1, `tools.task_output` 1, `tools.task_tools` 1, `tools.test_tmp.dir` 1, `tools.worktree.WorktreeEntry` 1, `tools.write` 1
 - **util**（11 条，31 处）：`util.fs.getCwd` 9, `util.log.info` 6, `util.path` 1, `util.pricing` 1, `util.pricing.ModelPrice` 1, `util.state_root.legacyDefault` 1, `util.state_root.resolve` 2, `util.time.nowMs` 6, `util.time.nowWallNs` 2, `util.toolchain` 1, `util.toolchain.setLayout` 1
 
 ### A.2 第 3 类：属于 `base`（51 条，413 处）

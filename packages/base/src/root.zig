@@ -1,12 +1,18 @@
 const std = @import("std");
 
 pub const api = struct {
+    pub const model_error = @import("api/model_error.zig");
     pub const model_name = @import("api/model_name.zig");
+};
+pub const app = struct {
+    pub const skill_sources = @import("app/skill_sources.zig");
 };
 pub const highlight = struct {
     pub const highlight = @import("highlight/highlight.zig");
     pub const hl_adapter = @import("highlight/hl_adapter.zig");
 };
+pub const evaluation = @import("evaluation.zig");
+pub const request_gate = @import("request_gate.zig");
 pub const release_contract = @import("release_contract.zig");
 pub const symbols = struct {
     pub const symbol = @import("symbols/symbol.zig");
@@ -29,6 +35,7 @@ pub const util = struct {
     pub const model = @import("util/model.zig");
     pub const path = @import("util/path.zig");
     pub const pricing = @import("util/pricing.zig");
+    pub const permission_mode = @import("util/permission_mode.zig");
     pub const reasoning_effort = @import("util/reasoning_effort.zig");
     pub const secure = @import("util/secure.zig");
     pub const session_id = @import("util/session_id.zig");
@@ -56,6 +63,7 @@ pub const RequestId = util.log.RequestId;
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(api);
+    std.testing.refAllDecls(app);
     std.testing.refAllDecls(highlight);
     std.testing.refAllDecls(symbols);
     std.testing.refAllDecls(tools);

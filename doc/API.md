@@ -21,9 +21,12 @@ Explore or Plan agent. Use Edit and Write for file changes. CodeMap outlines a s
 and FindSymbol locates named definitions across files. Both use the project's
 language server. Built-in tools send their schemas from the first request and
 keep the tool list fixed for the session. MCP tools connected at startup do too
-when there are at most 30 of them; otherwise, and for servers that connect later,
+when their schemas together come to at most 27,500 estimated tokens; otherwise,
+and for servers that connect later,
 the model fetches a tool's schema with `ToolSearch` and calls it through
-`CallTool`. Both stay in the list even before an MCP server connects. Read also
+`CallTool`. Both stay in the list even before an MCP server connects. After a
+compaction, the deferred tools found or called before it join the list within
+the same budget, and the list stays fixed until the next compaction. Read also
 accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Node and Python SDK sessions default to Read, Glob and Grep with the shell disabled. The Zig minimal profile provides Read.
 
@@ -343,7 +346,7 @@ normative model; the entry points are:
 | `METACODES_STREAM_BODY_IDLE_TIMEOUT_MS` | stream liveness, **body phase** (response head accepted): unset = automatic, `clamp(max_tokens × 100 ms, 600000, 1800000)` — a gateway may generate an entire tool call before writing a byte of it, so the tolerated silence scales with the response the request allows; an explicit value is a flat limit in ms; 0 disables body-phase monitoring. Past the limit the client shuts down the connection and the turn ends with `StreamStalled`. The headless CLI reports an unsuccessful run. A stall, a stream that ended without a stop report, or a dropped connection before any visible output can be retried once. Independently of this limit, once an endpoint has been seen to send keepalives mid-stream (three pings or SSE comments, each ending a silence of at least 2 s), a streamed body with no byte at all, keepalives included, for max(4 × the longest such interval, 2 minutes) is judged a dead connection and reported as `连接已断: <n> ms 内无任何字节,连 keepalive 也没有…`; 0 here disables that rule as well |
 | `metacodes login --provider <id> --oauth-token-json <file>` | import an OAuth token into that provider's own store; refresh, single flight, and rotated-refresh persistence then run themselves |
 | `metacodes login --provider <id> [--key-page <page>] [--api-key-stdin] [--no-check]` | for a provider that declares key pages and no sign-in it can run — every built-in vendor but Metask: `openai`, `gemini`, `qwen`, `minimax`, `kimi`, `deepseek`, `zai-coding-plan`, `kimi-code`, `bedrock` (OpenAI's OAuth sign-in runs instead once an OAuth client is configured for it, or with `--client-id`): open the key page (the one for the default channel's region; `--key-page` picks another), read the pasted key with echo off (or from stdin, or `--api-key <key>`), check it with a GET the provider does not bill, the key placed where the provider's requests carry it (Gemini's `x-goog-api-key`), and store it in `<state root>/keys/<id>.json` (0600). A 401/403, or what the provider words as a wrong key (Gemini's 400 `API_KEY_INVALID`), refuses it; nothing is stored then. Only that provider's resolution reads the file, after its environment aliases: when one of them is set in the shell or in `.env`, the login says so by the variable's name (`warning: DASHSCOPE_API_KEY is set in your shell and is used before the stored key: …`); `metacodes logout --provider <id>` removes it. `METACODES_KEY_CHECK_URL` (https, or http to a loopback host) replaces the check URL for a local mock |
-| `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets` and `directory_presets` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when startup connects at most 30 MCP tools, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
+| `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets` and `directory_presets` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when the schemas of the MCP tools startup connects come to at most 27,500 estimated tokens, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
 
@@ -395,11 +398,15 @@ text. Rewinding drops the original message and all subsequent messages.
 > Historical interface of the former Metacodes CLI. This fork delivers the
 > [AgentCore SDK](../sdk/README.md).
 
-`metacodes --help` enumerates the current flag set and is the authoritative
-pre-1.0 surface; `metacodes --version` prints `metacodes <semver>` as its first
-line, then the build identity (commit and dirty state, Zig, target and
-optimize mode, AgentCore ABI revision, config schema, the ripgrep and TinyKG
-versions with the digests the vendored manifests pin for the target, layout).
+`metacodes --help` summarizes everyday commands and options, while
+`metacodes --help-all` enumerates the full flag set (routing, server, plugins,
+and evaluation gates) and is the authoritative pre-1.0 surface;
+`metacodes --version` prints one line, `metacodes <semver>`
+(with `+<commit12>` on a `-dev` build, plus `.dirty` when the tree was dirty).
+`metacodes --version --verbose` prints that line followed by the build identity
+(commit and dirty state, Zig, target and optimize mode, AgentCore ABI revision,
+config schema, the ripgrep and TinyKG versions with the digests the vendored
+manifests pin for the target, layout).
 `metacodes --version --json` prints that identity as one JSON document:
 `{name, version, commit, dirty, zig, target, optimize, release_layout,
 contract: {binary_abi_version, binary_abi_revision, config_schema_version},
@@ -480,7 +487,7 @@ unchanged by these selections and AgentCore Sessions do not implicitly inherit C
 [--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
 the executable belongs to up to date from CloudBase, the default release base for every
 install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
-`--release-base` names another base for one run and is not recorded; `--pull` is refused.
+`--release-base` names another base for one run and is not recorded.
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
   refused or fails, 2 for a usage error, and 3 with `--check` when an update
   or repair is available.
@@ -755,12 +762,6 @@ with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
 what the cap leaves after undelivered (non-trimmable) images.
-When the provider refuses a request with HTTP 400 and a message about an
-image, the agent loop replaces every undelivered image in the active history,
-image tool results and user `.image` blocks alike, with
-`result_projection.REJECTED_IMAGE_STUB` (the tool call and result pair stays)
-and ends the Run as `api_error`, so the next Run in the Session is sent
-without the refused image.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
@@ -794,6 +795,30 @@ after the read, a fail-closed dialect) emits the short explicit placeholder
 `[image (<MIME>) was read successfully but omitted: this model does not
 support image input]` — never the multi-megabyte base64 payload and never a
 silently wedged session.
+
+A provider that refuses a request because of an image does not wedge the
+session either (#1453). When the answer is HTTP 400, its body mentions `image`
+in any case, and the request carried an image no earlier accepted request had
+carried (an undelivered image tool result or user `.image` block), the agent
+loop replaces every such image in the Conversation with a text record quoting
+the provider's message (at most about 200 bytes), since it cannot tell which
+one failed. Delivered images, tool_use/tool_result pairs and the rest of the
+history stay. The text is written once and never changes, and the shrunk
+history reaches the transcript and the AgentCore checkpoint, so a resumed or
+restored session sends the text too. Which images were delivered survives the
+same way: `transcript.jsonl` keeps `delivered` per message and per tool_result,
+so `--resume` keeps it, and the AgentCore checkpoint keeps it for every
+delivered image; only a legacy transcript written before the field existed
+restores its images as undelivered until the first accepted request. If only tool result images were replaced,
+the loop sends the request again once in the same Run, so the model reads that
+it never saw the picture and continues; a second refusal ends the Run with
+`api_error`. If a user image (`--image`, `RUN_INPUT_PART_IMAGE`,
+`runUserParts`) was replaced, the Run ends with `api_error` without a retry and
+its `model_error.message` reads `The provider rejected an image (<provider
+message>). It has been removed from this session; send your message again to
+continue.`, with the 400's category, status and other fields. Any other 400 is
+reported as before
+([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#a-rejected-image)).
 
 Prompt-cache note: a text-only conversation serializes byte-identically to
 builds without this feature (OpenAI `content` stays a plain string unless the
@@ -1111,6 +1136,60 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
 AgentCore revision 35 does not carry them.
+
+### Permission modes at startup
+
+With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`,
+`--web` and `serve`) runs in the first of these that is set:
+
+1. `--permission <mode>` (or `--permission-mode`).
+2. `permissions.defaultMode` in the settings layers, in priority order: the
+   managed file, the `--settings` file, `settings.local.json`, the project's
+   `settings.json`, then `~/.claude/settings.json`. The first layer that sets
+   it wins. A value that is not a string, or a name that is not a mode, starts
+   in `default`.
+3. `bypassPermissions`.
+
+The managed file is `/Library/Application Support/ClaudeCode/managed-settings.json`
+on macOS and `/etc/claude-code/managed-settings.json` on Linux. Windows has no
+managed layer yet: it is not read there.
+
+A settings file that exists but cannot be read or parsed counts as a layer that
+sets `default` and turns bypass off. The start is `default`, `/mode` and
+Shift+Tab refuse `bypassPermissions` for that run, and a warning names the file
+without printing its contents. A file that is empty, starts with a byte-order
+mark, or holds comments (JSONC) is unparsable and counts the same way: write
+plain JSON. A file named by `--settings` that does not exist counts the same
+way; a settings file that is simply absent elsewhere is no layer.
+
+A `disableBypassPermissionsMode` or `disableAutoMode` key that is present but
+not `false` (for example `"true"`, `1` or `null`) disables that mode.
+
+`disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
+start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
+does the same to an `auto` start. An explicit `--permission bypassPermissions`
+or `--permission auto` under the matching disable starts in `default` too. The
+Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
+to its log, which a default run does not show (the default log level is `err`;
+`--verbose` shows it). The mode is chosen once, when the session
+starts: a settings reload (for example `/add-dir` or a working-root change)
+keeps the mode in force. The AgentCore C ABI is unchanged:
+`permission_mode_code` 0 is still `default`, and an explicit `default` (from
+`--permission default`, `/mode default` or the ABI) asks as before.
+
+Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`
+in the Rust TUI and the Zig runtime, skipping `bypassPermissions` when the
+settings disable it. The built-in Zig interface (`--zig-tui`) keeps its
+two-state Shift+Tab (`default` ↔ `acceptEdits`) for now: it is frozen and is
+being retired, and it does not reach `bypassPermissions` by Shift+Tab.
+
+`auto` runs Write, Edit, Bash, built-in tools, host tools and MCP tools without
+asking. The protected paths, the `permissions.deny` and `permissions.ask`
+rules, the credential-store guard and `disableAutoMode` still apply in every
+mode. The Rust TUI's `/mode ` lists the five modes with a short description.
+
+AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
+and `disableAutoMode` do not apply to them; the host decides which modes it offers.
 
 ### Permission modes the settings disable
 

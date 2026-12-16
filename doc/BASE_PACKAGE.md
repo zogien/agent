@@ -35,6 +35,43 @@ mod.addImport("platform", base.module("platform"));
 `metacodes-base` re-exports `platform` as `@import("metacodes-base").platform`,
 and both imports are the same module, so their types are the same types.
 
+Web and daemon hosts use `wire_v1.writeHostEvent` for messages, command
+results and the end of a run. They use `wire_v1.writeJournalEvent` with
+an optional run context for local updates. A session opening or closing
+has no run context. Both writers borrow their arguments for the call and
+return a caller-owned [wire v1](WIRE_PROTOCOL.md) line. The shared
+`api.model_error.View` borrows the display fields of a model error. The
+caller supplies already redacted strings and keeps them alive until the
+writer returns.
+
+The host can use `metacodes-base.evaluation` to record a scored run. The
+interactive CLI passes SDK events directly to `Recorder.record`. The Zig
+backend in `packages/coding` uses the same projection for native events and
+adds recall evidence when a run starts. Both write schema 3 JSON lines,
+including token usage and tool digests. The host checks the remaining budget
+against the next request's input and output bounds before sending it.
+
+`evaluation.fromEnvironment(evaluation.RuntimeConfig, allocator)` reads the
+inherited `METACODES_EVAL_METADATA_FD` and takes ownership of
+`METACODES_EVAL_FD`. Keep the configuration at a stable address while its
+recorders borrow the budget, file descriptor and metadata. Keep the model
+and permission strings alive too. Serialize recording and budget checks
+across overlapping runs. Flush and release each recorder before releasing
+the configuration, which closes the output file.
+
+When verifying a stored sign-in, call `platform.fs.regularFileIdentity`
+on the descriptor used to read the file. Compare the identity alongside
+the path metadata and content digest. An atomic replacement can preserve
+both the bytes and timestamps. The identity uses the volume and file ID
+on Windows and the device and inode on POSIX. A non-regular file returns
+null. A failed identity query returns `error.StatFailed`.
+
+`app.skill_sources` is the skill source policy the kernel's skill catalog
+(`packages/coding/src/skills/runtime/catalog.zig`) re-exports.
+`defaultSources` lists skill directories and their priorities. The caller
+supplies absolute paths and owns the arena. The function does no filesystem
+discovery; the catalog owns parsing, conflict resolution and activation.
+
 The main build uses the package the same way: the root `build.zig.zon`
 declares it as a path dependency, and `build.zig` takes `metacodes-base`,
 `platform` and the `hl` module the package wired from it (`basePackage`,

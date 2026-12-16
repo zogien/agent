@@ -67,6 +67,7 @@ pub const core = struct {
         pub const wire = @import("core/protocol/wire.zig");
     };
     pub const read_state = @import("core/read_state.zig");
+    pub const rejected_image = @import("core/rejected_image.zig");
     pub const request_gate = @import("core/request_gate.zig");
     pub const requirement_ledger = @import("core/requirement_ledger.zig");
     pub const response_candidate = @import("core/response_candidate.zig");
@@ -100,6 +101,7 @@ pub const core = struct {
     pub const tool_exec = @import("core/tool_exec.zig");
     pub const tool_result = @import("core/tool_result.zig");
     pub const tool_result_metrics = @import("core/tool_result_metrics.zig");
+    pub const tool_window = @import("core/tool_window.zig");
     pub const transcript = @import("core/transcript.zig");
     pub const typed_submission = @import("core/typed_submission.zig");
     pub const ui_request_store = @import("core/ui_request_store.zig");

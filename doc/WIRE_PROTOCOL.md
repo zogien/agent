@@ -3,11 +3,11 @@
 Status: implemented contract. Normative for every Host that carries a Session
 across a process or network boundary: `SessionHost` behind an embedder's
 transport (`packages/session/src/core/session_host.zig`) and any Host in another
-language. The shared UI request, answer and capability codecs are in
+language. The shared UI request, answer, capability and host event codecs are in
 `packages/base/src/wire_v1.zig`. Routing by declared capabilities is in
 `packages/base/src/wire_v1/capabilities.zig`. The kernel's
-`packages/coding/src/core/protocol/wire.zig` exposes the same codecs and
-encodes native core and host events. Conformance vectors:
+`packages/coding/src/core/protocol/wire.zig` re-exports the host event
+writer and encodes native core events. Conformance vectors:
 `tests/fixtures/wire/v1`. `tests/component/frontend_capabilities_test.zig`
 exercises how a declaration changes what a `SessionHost` frontend is asked.
 [API.md](API.md#wire-lines-for-out-of-process-hosts) summarizes the same

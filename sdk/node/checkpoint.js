@@ -14,8 +14,11 @@ const CHECKPOINT_MESSAGE_BYTES_OFFSET = 72;
 const CHECKPOINT_DIGEST_BYTES = 32;
 const CHECKPOINT_BLOCK_FIELDS = [
   null, ['text'], ['id', 'name', 'input'], ['id', 'toolResult', 'isError'],
-  ['thinking'], ['mediaType', 'data'], ['model', 'reasoning'],
+  ['thinking'], ['mediaType', 'data'], ['model', 'reasoning'], null, ['unknown'],
 ];
+// Message trailer (session_checkpoint.zig writeMessage): role bit, then flags.
+const CHECKPOINT_ROLE_TRAILER = 0x80;
+const TRAILER_ORIGIN = 1, TRAILER_EXTRA_JSON = 2, TRAILER_BLOCK_EXTRAS = 4, TRAILER_DELIVERED_IMAGES = 8;
 
 async function directory(root, parts, create = false) {
   let dir = root;
@@ -79,7 +82,15 @@ async function exclusive(native, lockPath, work) {
 function* checkpointToolResults(bytes) {
   const end = bytes.length - CHECKPOINT_DIGEST_BYTES;
   let offset = end - Number(bytes.readBigUInt64LE(CHECKPOINT_MESSAGE_BYTES_OFFSET));
+  const string = () => {
+    const length = Number(bytes.readBigUInt64LE(offset));
+    offset += 8;
+    if (length > end - offset) throw new Error('Invalid checkpoint field length');
+    offset += length;
+    return bytes.subarray(offset - length, offset);
+  };
   while (offset < end) {
+    const trailer = (bytes.readUInt8(offset) & CHECKPOINT_ROLE_TRAILER) !== 0;
     const blocks = bytes.readUInt32LE(offset + 1);
     offset += 5;
     for (let i = 0; i < blocks; i++) {
@@ -90,13 +101,23 @@ function* checkpointToolResults(bytes) {
           offset++;
           continue;
         }
-        const length = Number(bytes.readBigUInt64LE(offset));
-        offset += 8;
-        if (length > end - offset) throw new Error('Invalid checkpoint field length');
-        if (field === 'toolResult') yield bytes.subarray(offset, offset + length);
-        offset += length;
+        const content = string();
+        if (field === 'toolResult') yield content;
       }
     }
+    if (!trailer) continue;
+    const flags = bytes.readUInt8(offset++);
+    if (flags & TRAILER_ORIGIN) string();
+    if (flags & TRAILER_EXTRA_JSON) string();
+    if (flags & TRAILER_BLOCK_EXTRAS) {
+      const extras = bytes.readUInt32LE(offset);
+      offset += 4;
+      for (let i = 0; i < extras; i++) {
+        offset += 4;
+        string();
+      }
+    }
+    if (flags & TRAILER_DELIVERED_IMAGES) offset += 4 + 4 * bytes.readUInt32LE(offset);
   }
 }
 

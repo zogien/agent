@@ -346,15 +346,20 @@ a wait, and the Run's failure detail carries the wait as `retry_after_ms`.
 It is a subscription plan (`subscription_plan`, above): a `-p` or `serve`
 start on it says so once on stderr.
 
-The ten models are a static list, GPT-6.2 Sol first: a start that names no
-model uses it. The backend lists what it serves at
-`/models?client_version=<version>`, filtered by each model's minimum client
-version; this client sends its own version, never the Codex CLI's, and on
-2026-11-18 that list was empty for 0.12.1. A model the list lacks still goes
-out under `--model <id>` or `/model use <id>`. Context windows are
-OpenCode's figures for ChatGPT-plan requests (272k; 500k from GPT-6.1 on);
-GPT-6.2's are the defaults OpenAI's model page gives for Codex (Sol 500k,
-Astra 272k). Quotes are `unknown`: the plan is a monthly fee.
+The built-in model list is generated into
+`packages/ai/src/provider/profiles/chatgpt_codex_models.zig` by
+`scripts/sync_codex_models.py` from `openai/codex`'s public
+`codex-rs/models-manager/models.json` (visible `list` entries sorted by
+upstream `priority`, excluding `gpt-5.5`, with `GPT-<ver>-<Name>` normalized to
+`GPT-<ver> <Name>`). The first entry leads: a start that names no model uses
+it. Run `python3 scripts/sync_codex_models.py` to refresh the table, or
+`python3 scripts/sync_codex_models.py --check` to detect upstream changes
+(checked daily by `.github/workflows/codex-models.yml`). The backend lists what
+it serves at `/models?client_version=<version>`, filtered by each model's
+minimum client version; this client sends its own version, never the Codex
+CLI's, and on 2026-11-18 that list was empty for 0.12.1. A model the list lacks
+still goes out under `--model <id>` or `/model use <id>`. Quotes are `unknown`:
+the plan is a monthly fee.
 
 ## Credential pools
 
@@ -447,9 +452,24 @@ share a key:
 
 | Scope | Written to | Restored by |
 |---|---|---|
-| `global` | `~/.metacodes/config.json` → `global_selection` | `applyPersistedGlobalSelection` at startup, before model-name inference |
+| `global` | `~/.metacodes/config.json` → `global_selection` | `applyStoredSelection` at startup, before model-name inference |
 | `session` | `<session_dir>/runtime-selection.json` → `session_selection` | `App.restoreSessionSelection` on `/resume` |
 | `once` | nowhere | expires with the turn |
+
+The product runtime returns the outcome of each selection to the caller.
+A rejected offer or a failed credential binding leaves the previous route
+active. Once binding succeeds, a write failure keeps the new route live.
+If the default cannot be written, the runtime restores the previous global
+selection in memory and keeps the new one at session scope. The session
+file stays untouched. If saving the default succeeds but clearing the
+session override fails, the notice warns that `/resume` may still use the
+older route. The picker, `/model use` and `/alias use` report save failures
+from the current commit.
+
+Disabling or removing a provider changes the catalog for new choices.
+The terminal checks the provider bound to the active client when reporting
+whether the current session still uses it. Rebuilding the catalog again
+cannot erase that fact.
 
 Named selections are kept beside them (#489): `presets` maps a name to a
 selection in the `global_selection` shape, and `directory_presets` maps an
@@ -839,7 +859,7 @@ The key is written to `<state root>/keys/<provider>.json`
 (`provider/api_key_store.zig`), 0600, through the same atomic writer as an
 OAuth login, and never to `config.json`, which may only name environment
 variables. The file is per provider, and so is the lookup: startup
-(`resolveProviderScopedSecret`) and a picker commit (`bindCommittedSelection`)
+(`resolveProviderScopedCredentialReporting`) and a picker commit (`bindCommittedSelection`)
 load only the file of the provider being resolved, and pass it as
 `stored_api_key`, after the profile's environment aliases. A key stored for
 Z.AI therefore cannot authenticate any other provider. A file that does not
@@ -1328,12 +1348,31 @@ protocols, and accounts, so a name-only broadcast announces a change an
 out-of-process client cannot tell apart from another. The credential reference
 travels; the secret never does.
 
-`packages/runner/src/model_picker.zig` holds the state machine, `model_picker_view.zig` the
-drawing, and `picker_host.zig` performs the commit against the session.
-`zig build test:picker` compiles the first two from a root that reaches the
-provider kernel and the terminal theme and nothing else — the mirror of
-`test:provider`, proving the picker stays a *client* of the control plane rather
-than a second place identity is decided.
+`apps/cli/src/repl/model_picker.zig` holds the state machine. Each terminal
+keeps its filter, cursor and pending options across input and generation.
+`picker_catalog.zig` instantiates the picker with the rows, controls and
+selection intent defined by `app.model_offers` in the base package.
+The product runtime copies the active session's listing into an owned
+snapshot. `picker_host.zig` takes the frame lock only to publish the
+finished snapshot and update the UI.
+The snapshot owns its display strings and control vocabularies. A catalog
+refresh cannot change the account or option shown in an older frame.
+The terminal requests a fresh listing on open and at the input handoff.
+A completed account, Metask sign-in or OpenRouter model fetch updates an
+open picker before redraw, preserving its filter. With the picker closed,
+the live catalog alone takes the update. The runner retains no display page.
+The `/models` account menu belongs to one input phase. Its reasoning choice
+travels with the submitted `/model use` command and applies only after a
+successful switch, including a model known only to the session's proxy.
+The picker submits the opaque offer ID, revision, chosen scope and explicit
+option values through `app.model_routes.Session`. The runtime copies the
+new billing name before committing, binds the route and reports any save
+failure separately. The terminal can then distinguish a rejected switch
+from a live switch that could not be saved.
+`zig build test:picker` compiles the picker and view independently of the
+runner and kernel. `zig build subsystem:boundary` checks the shared
+`model_offers.zig` file along with the picker. Both use only the standard
+library. The view can also use the platform module and its UI helpers.
 
 `/model use <id>` still works. It resolves against the offer catalog first, so a
 model served by another provider or protocol switches in place; a name carried
@@ -1458,9 +1497,10 @@ session from then on.
 | `packages/ai/src/api/provider_login.zig` | the login entry both the CLI and `/login` call: typed refusals, then grant + durable import (#33), or the checked pasted key |
 | `packages/ai/src/api/login_worker.zig` | a prepared login on a worker thread: `AbortSignal` cancellation, bounded `Notify` transcript, atomic state (#67) |
 | `packages/ai/src/api/catalog_fetch.zig` | catalog GET, bounded and status-classified |
-| `packages/runner/src/model_picker.zig` | picker state machine (pure) |
+| `apps/cli/src/repl/model_picker.zig` | picker state machine (pure) |
 | `apps/cli/src/repl/model_picker_view.zig` | picker rendering |
-| `apps/cli/src/repl/picker_host.zig` | commit + rebind against the session |
+| `apps/cli/src/repl/picker_host.zig` | publish the snapshot and present route outcomes |
+| `packages/runner/src/app/model_routes.zig` | read the session catalog, submit a route or resolve a selector |
 | `packages/ai/src/api/auth_header.zig` | transport-side auth materialization |
 | `packages/base/src/util/json_merge.zig` | order-preserving JSON object merge |
 | `packages/base/src/util/json.zig` | canonical JSON string escaping and UTF-8 repair |

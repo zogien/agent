@@ -397,19 +397,30 @@ stable hash. The earlier metacodes name `<server>__<tool>` still selects the
 same tool in those lists and rules. Resources are read through
 `ListMcpResourcesTool` and `ReadMcpResourceTool`.
 
-When startup connects at most 30 MCP tools, they are in the tool list from the
-first request, and a reconnect of their server keeps them there. Otherwise, and
+When the schemas of the MCP tools startup connects come to at most 27,500
+estimated tokens (the serialized definition, about four ASCII characters per
+token), they are all in the tool list from the first request, and a reconnect of
+their server keeps them there. The size decides, not the count: forty small tools
+stay in the list, and a handful with large schemas are deferred. Otherwise, and
 for every tool of a server that connects later in the session, the tool is
 deferred: the prompt's `# Deferred tools` lists it, `ToolSearch` returns its
 schema at the end of the conversation, and the model calls it through
 `CallTool` with its name and arguments. The call is permissioned, hooked and
-shown under the tool's own name. The tool list never changes for a deferred
-tool, so the prompt cache holds.
+shown under the tool's own name.
+
+The tool list is fixed for a window: from the start of the session, or from a
+compaction, to the next compaction. A compaction already changes the whole
+prompt prefix, so it is where the list may change: every deferred tool that
+`ToolSearch` returned or `CallTool` called before it is in the tool list from
+the first request after it, while the resident MCP schemas stay within the same
+27,500-token budget (a discovered tool that does not fit stays deferred). Within
+a window the tools array and `# Deferred tools` are byte-identical from request
+to request, so the prompt cache holds.
 
 A call to a server's tool is permissioned as executing, like `Bash`, and as
 AgentCore permissions it: the server may change things outside this machine.
-`default`, `acceptEdits` and `auto` ask before it runs (`-p` has nobody to ask
-and denies it), `dontAsk` denies it, and `bypassPermissions` runs it. A
+`default` and `acceptEdits` ask before it runs (`-p` has nobody to ask and
+denies it), `dontAsk` denies it, and `auto` and `bypassPermissions` run it. A
 server's annotations (`readOnlyHint` and the rest) are its own claim and do
 not relax this. To let a trusted server's tools run without a prompt, allow
 the server: `{"permissions": {"allow": ["mcp__server"]}}` in a settings file,

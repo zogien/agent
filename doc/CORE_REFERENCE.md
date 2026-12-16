@@ -113,7 +113,7 @@ named module 按写下它的源文件算)和 `build.zig` 里每个 module 的 im
 `swarm/teammate_process` 和 `teamwork/command` 改用 cli 注入的窄接口(`teammate_process.Host`、`command.AppHost`)。
 越层 import 153,深层 import 2163,包间环缩成 base、ai、kernel、guard、coding。
 
-迁移 1.3a:cli 只经 named module `metacodes-internal` 访问下层。它的根文件 `src/internal.zig` 归 `facade`,
+迁移 1.3a 时，cli 曾只经 named module `metacodes-internal` 访问下层。它的根文件 `src/internal.zig` 归 `facade`,
 按目录层级重新导出 cli 用到的 371 个下层文件(`@import("metacodes-internal").core.agent_loop`),不进
 `metacodes-core`,Zig API 快照不变。cli 里再写相对路径 import 下层文件,同一个文件会落进两个 module,编译不过,
 `layer:check` 也会报新的深层 import。下层的 named module(`platform`、`hl`、`code_runtime`)只接在这个 module 上,
@@ -775,9 +775,8 @@ fail-closed 方言这类序列化期才发现的情况），
 transcript resume 恢复持久化的水位（没有该字段的旧记录一律未送达、下一次被接受的请求后自愈）；compact 预览提交时把 live 的水位按索引合并进
 替换集（仅 CAS 路径），在途的送达不会被过期预览覆盖。
 这避免 Read(image) 带并行兄弟时在 provider 看到之前就被 recent-N 阀清掉；已送达的图片照常清，阀对图片密集的
-历史仍有效（未送达的文本沿用历史行为——按数量保留，这是既有的通用问题，不在图像契约内）。图片永不被 `truncateLargeToolResults` 截断。provider 以 HTTP 400 且错误消息提到图片拒绝请求时（`model_error.failureRejectsImage`），agent_loop 用
-`result_projection.dropUndeliveredImages` 把活跃历史里所有未送达的图片（图像 tool_result 与用户 `.image` 块）换成
-`REJECTED_IMAGE_STUB`，保留 tool_use/tool_result 配对，本次 Run 仍以 `api_error` 结束，同一 Session 的下一个 Run 不再带这张图片。AgentCore 的
+历史仍有效（未送达的文本沿用历史行为——按数量保留，这是既有的通用问题，不在图像契约内）。图片永不被 `truncateLargeToolResults` 截断。在 `history_images == .native` 且 provider 以 HTTP 400 且错误体提到图片拒绝请求时（`model_error.rejectedImageMessage`），agent_loop 通过
+`rejected_image.recover` 把活跃历史里所有未送达的图片（图像 `tool_result` 与用户 `.image` 块）换成引用 provider 错误摘要（至多约 200 字节）的固定文本占位并保留 `tool_use`/`tool_result` 配对、不动已送达的历史图片；仅替换了工具图片时在同一 Run 内重试一次，涉及用户图片时不再静默重试而是改写 `model_error.message` 告知已移除并以 `api_error` 结束。AgentCore checkpoint 的 marker-11 消息尾（`ext_flag_delivered_images`）持久化已送达图片索引并在活跃 Run 耐久预算中预留其字节，避免恢复后的 Session 误删历史已接受图片。AgentCore 的
 `ToolEnvironment` 不 `promoteInline` 图片，payload cap 按视觉估算记，耐久预算按实际字节记，且
 `settleSuccess` 把仍存活的兄弟预留计入硬预算，结算不能吃掉并行工具已预留的空间。
 子 agent（Task / fork / 模型调用的 Skill）的 `BudgetedProvider` 与 `ToolEnvironment` 以
