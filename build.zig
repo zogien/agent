@@ -190,6 +190,12 @@ fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module) void {
 /// `/tmp` compatibility prerequisite. Keep that policy at test-run creation so
 /// new isolated suites cannot silently forget it.
 fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *std.Build.Module {
+    const internal = internalModule(b, mod, evaluation_shadow);
+    mod.addImport("metacodes-internal", internal);
+    return internal;
+}
+
+fn internalModule(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *std.Build.Module {
     const internal = b.createModule(.{
         .root_source_file = b.path("src/internal.zig"),
         .target = mod.resolved_target,
@@ -197,7 +203,6 @@ fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *
         .link_libc = mod.link_libc,
     });
     addPackages(b, internal, evaluation_shadow);
-    mod.addImport("metacodes-internal", internal);
     return internal;
 }
 

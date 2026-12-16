@@ -2183,6 +2183,54 @@ stood; a Host must not infer which by parsing the diagnostic. A message at the
 compact boundary can be rewound: the summary stays its preceding context, as
 in every request since the compaction.
 
+### A rejected image
+
+A provider can refuse a request because of an image in it (#1453). Neither
+control above helps then: `rollback_for_retry` keeps a tool result that holds
+the image, and `rewind_to_user_message` cannot name a tool result and drops
+everything after the message it rewinds to. AgentCore therefore removes the
+image itself when all of these hold: the provider answered HTTP 400, its error
+body mentions `image` (in any case), and the request carried at least one image
+no earlier accepted request had carried, a tool result image (a built-in `Read`
+of a picture) or an image part of the Run's input (`RUN_INPUT_PART_IMAGE`).
+
+Which image failed cannot be told, so every such image is replaced with a text
+record that quotes the provider's message (at most about 200 bytes). An image
+an earlier accepted request carried stays, and so do tool calls, their results'
+pairing and the rest of the history. The text is written once and never
+changes, so the cached prefix stays stable from there on. Like any other
+history change it is re-measured into `describe`'s `budget`, held by a
+checkpoint exported afterwards and written to a persisted transcript, so a
+restored Session sends the text as well.
+
+Which images an accepted request carried is durable too, so a restored Session
+never mistakes one of them for an unseen image. A checkpoint message that holds
+a delivered image (a user image of a delivered message, or a delivered image
+tool result) lists those blocks in its message trailer under compatibility
+marker 11; a restored Session, and the transcript it writes when it binds one,
+marks exactly those images delivered. A checkpoint with no delivered image
+keeps its marker 8, 9 or 10 bytes unchanged. A library that predates this
+refuses a checkpoint carrying the list instead of restoring it without it:
+AgentCore 0.22.0 rejects the unknown trailer flag with
+`STATUS_CHECKPOINT_CORRUPT`, and 0.21 and older reject marker 11 with
+`STATUS_CHECKPOINT_INCOMPATIBLE`. An incremental export does
+not reuse a saved message prefix whose image delivery changed since it was
+written.
+
+- When only tool result images were replaced, the request is sent again once in
+  the same Run. The model reads that it never saw the picture and continues.
+  If that request is refused too, the Run ends with `STOP_API_ERROR` as before.
+- When an image of the Run's input was among them, nothing is sent again: the
+  Run ends with `STOP_API_ERROR`, and its `model_error` keeps the category,
+  status and other fields of the 400 with the `message`
+  `The provider rejected an image (<provider message>). It has been removed
+  from this session; send your message again to continue.` The next Run of the
+  Session no longer carries the image.
+
+A 400 whose body does not mention an image, or one for a request that carried
+no image without an accepted request behind it, is reported as before and
+changes nothing.
+
 Support is discovered through Revision 32 itself (the slot is mandatory).
 
 ### Active-Run intent/result journal
@@ -3056,13 +3104,24 @@ name the model sees.
 7. A matching Session allow grant (`session_allow`).
 8. The permission mode. Built-ins use Core's classification
    (`builtin_classification`): `Write` and `Edit` edit, `Bash` executes, and
-   every other built-in reads. `full_access` allows everything and `dont_ask`
-   denies everything. `default` and `auto` allow reads and ask the rest;
-   `accept_edits` also allows `Write` and `Edit` inside the Workspace root and
-   asks for them outside it. In those three modes a read-only Bash command (or
-   one the Workspace sandbox really confines, when it is set to auto-allow
-   them) is allowed. Host, process and MCP Tools (`mode_fallback`) ask, except
-   that `dont_ask` denies them and `full_access` allows them.
+   every other built-in reads. `full_access` and `auto` allow everything the
+   earlier steps leave open, and `dont_ask` denies everything. `default` allows
+   reads and asks the rest; `accept_edits` also allows `Write` and `Edit`
+   inside the Workspace root and asks for them outside it. In `default` and
+   `accept_edits` a read-only Bash command (or one the Workspace sandbox really
+   confines, when it is set to auto-allow them) is allowed. Host, process and
+   MCP Tools (`mode_fallback`) ask in `default` and `accept_edits`; `dont_ask`
+   denies them and `auto` and `full_access` allow them.
+
+The settings disable bits do not enter the ABI: `disableBypassPermissionsMode` and
+`disableAutoMode` from a settings file have no effect on an ABI Session, and a Host that
+wants them to hold must not offer those modes itself. The deny, ask and allow rules that a
+Host passes in apply as before. Which modes a Host offers, and what it does with a mode
+update, is the Host's own policy. `auto` (code 3) is an
+allow-everything mode for every Tool kind: built-in, Host and MCP Tools run without a
+prompt, while the earlier steps (deny and ask rules, protected paths, the credential-store
+guard) still decide first. This changes the behavior of code 3 for ABI Hosts that
+previously received a prompt for each Tool call under `auto`.
 
 Under `dont_ask` a call that would ask is denied without calling the Host. A
 call that does ask calls the Host and records `callback` with its response.
@@ -3353,13 +3412,13 @@ key, a device code or a PKCE verifier.
 | Slot | Request | Result |
 |---|---|---|
 | `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "oauth_support", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
-| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
+| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response"\|"stored_session", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
 | `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","failure_step","account","gateway","models_json","verification_uri","user_code","models": null \| [{"id","max_input_tokens","max_output_tokens","efforts","effort_vocabulary"}]}` |
 | `submit_login_input(login, input, out_error)` | the pasted callback address, the API key, a key grant's code, or a Metask token response | none |
-| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>"\|null, "effort": "<level>"\|null, "action": "complete"\|"store"\|"finish"\|"rollback"}` | `{"provider":"metask","replaced","default_forgotten","default_error","default_unreadable"}`; a refusal after the checks also writes `{"error","step": "session"\|"auth_file_read"\|"auth_file_write"}` |
+| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>"\|null, "effort": "<level>"\|null, "action": "complete"\|"store"\|"choose"\|"finish"\|"rollback"}` | `{"provider":"metask","replaced","default_forgotten","default_error","default_unreadable"}`; a sign-in whose `auth.json` cannot be read, is a dangling link or is not a regular file is refused with step `auth_file_read` before anything is stored, and the session it would have replaced is not revoked; a refusal after the checks also writes `{"error","step": "session"\|"auth_file_read"\|"auth_file_write"}` |
 | `cancel_login(login, out_error)` | none | none |
 | `release_login(login)` | none | none |
-| `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
+| `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. A Metask logout whose `auth.json` is not a regular file or a link to one, or whose link target cannot be reached, fails with status 7 and a message saying the session was not revoked, before anything is revoked or removed; a symlinked `auth.json` is followed (its target, then the link), and a dangling link is removed alone on POSIX; on Windows a link target cannot be read here, so a dangling link is refused instead, with nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
 | `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"config_warning","shadowed_notice","provider","replaced"}`; a refusal also writes `{"config_warning","shadowed_notice","provider","error","cause"}`, where `error` is `UnknownProvider`, `ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`, `InvalidTokenResponse`, `MissingRefreshToken`, `MetaskGatewayMissing`, `MetaskGatewayNotOrigin`, `StoreOpenFailed`, `ClientRecordFailed` or `TokenStoreFailed` and `cause` names the failing step's own error or is null; Metask ignores `client_id` |
 
 The Zig SDK exposes `decodeAuthLogoutResult` and `decodeAuthImportResult`,
@@ -3404,18 +3463,21 @@ browser on another computer ended on; a refused one is named in
 `paste_refusal`. In `awaiting_input` it takes the key, which is checked with
 the provider and stored. Input in any other state is `INVALID_STATE`.
 
-A provider's sign-in stores its own result. A Metask sign-in stores nothing
-until `complete_login` names the model and reasoning level: a model
-`models_json` lists as served on `/v1/messages` and a level that model offers,
-anything else being `INVALID_ARGUMENT` with the sign-in still waiting. A
-sign-in cancelled while it waits is `cancelled` and stores nothing. It stores the session and the choice, forgets a stored `/model`
-default (`default_unreadable` says the stored default could not be read,
-rather than cleared), and revokes the Metask session it replaced, reporting the outcome as
-`replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
+A provider's sign-in stores its own result. A Metask sign-in with a model stores
+the session and the choice only once `complete_login` names a model and a level
+that the sign-in's list offers (`models_json`, served on `/v1/messages`), with
+any other choice being `INVALID_ARGUMENT` and the sign-in still waiting. A
+sign-in with a null `model` stores only the session (see below). A sign-in
+cancelled while it waits is `cancelled` and stores nothing. A completed sign-in
+forgets a stored `/model` default only when it stores a choice or is a new
+sign-in (`default_unreadable` says the stored default could not be read,
+rather than cleared), and revokes the Metask session it replaced, reporting the
+outcome as `replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
 `other_site`). `cancel_login` may be called from any thread and ends the wait
 at its next check; `release_login` cancels and frees the handle, after which
 the handle is invalid. Calls on one handle are otherwise serialized by the
-Host. `logout` revokes at the server first, then removes the stored files;
+Host. `logout` first checks that `auth.json` can be removed (a refusal
+revokes nothing), then revokes at the server, then removes the stored files;
 `revocation` is `revoked`, `nothing_stored`, `not_offered`, `failed` or
 `timed_out`. `import_token_response` stores a token response obtained
 elsewhere for a provider that signs in with OAuth.
@@ -3438,8 +3500,16 @@ from a token response obtained elsewhere, taken by `submit_login_input`.
 `api_key` takes a Metask key, lists the models its endpoint
 (`METACODES_BASE_URL`, else Metask's) answers, and `complete_login` stores
 the key with the choice in `auth.json`, without a session. `complete_login`
-with a null `model` stores only the session: no choice, and a stored `/model`
-default stays.
+with a null `model` stores only the session: no choice. A new sign-in (no Metask
+session stored before it) also drops `api_key`, `oauth`, `selected_model` and
+`reasoning_effort` from `auth.json` and forgets a stored `/model` default; a
+re-sign-in while a session is stored (`--reauth`) drops `api_key` and `oauth`
+and keeps the chosen model. `begin_login` with `method: "stored_session"` lists
+the models the stored sign-in kept on this machine, without OAuth and without a
+request. `complete_login` with `{"action":"choose","model","effort"}` writes only
+`selected_model` and `reasoning_effort` to `auth.json`, atomically (a temporary
+file, then a rename), keeps every other field, and sends nothing; a write that
+fails leaves the stored file as it was.
 
 ### Deferred Metask completion
 
@@ -4533,12 +4603,15 @@ letters, digits and `._+-`, not starting with `-` or `.`; any other value is
 prompt carries neither line.
 
 `defer_mcp_tools` (off by default) defers the Session's MCP tools as the CLI
-does: at the first Run with it on, when no more than 30 MCP tools are
-selected they all stay in the request for the Session's life, otherwise none
-do, and a tool selected later is deferred. A deferred tool is left out of the
+does: at the first Run with it on, when the schemas of the selected MCP tools
+come to at most 27,500 estimated tokens they all stay in the request for the
+Session's life, otherwise none do, and a tool selected later is deferred. A deferred tool is left out of the
 request's tools and listed by name under `# Deferred tools` in the system
 prompt; the model fetches its schema with `ToolSearch` and calls it through
-`CallTool`. It needs the Session to offer both, else it is
+`CallTool`. After a compaction, every deferred tool that `ToolSearch` returned
+or `CallTool` called before it is in the request's tools from the next request
+on, within the same budget, as in the CLI; the tools stay fixed until the
+following compaction. It needs the Session to offer both, else it is
 `invalid_run_policy` with `problem` `defer_mcp_tools`.
 
 `configured_mcp` (off by default) offers the servers
@@ -4803,7 +4876,7 @@ CLI's behavior asks for it:
 | Team tools | not admitted | with `--agent-teams` | `RuntimeConfigV1.enable_teams` |
 | Cron tools | not admitted | offered | naming them in `builtin_tools` |
 | The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
-| MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
+| MCP tools whose schemas exceed 27,500 estimated tokens | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
 | MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
 | Following configuration, login and `tools/list_changed` changes | not followed | before every request, between the requests of one Run too | `mcp->connect_configured` with `"mode":"auto"` before each Run; it takes effect from the next Run, since a Run keeps the connections and tools it started with |
 | HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |

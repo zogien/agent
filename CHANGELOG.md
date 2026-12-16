@@ -12,6 +12,85 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- With `defer_mcp_tools`, a compaction opens a new tool window: the deferred
+  tools that `ToolSearch` returned or `CallTool` called before it are in the
+  request's tools from the first request after it, within the 27,500-token
+  budget, and the tool list stays fixed until the next compaction
+  (upstream #1463).
+- With the `EXECUTE_CODE` preview, an `ExecuteCode` script can call a deferred
+  MCP tool whose schema `ToolSearch` returned by its own name,
+  `await tools["mcp__<server>__<tool>"](args)`, as well as through
+  `tools.CallTool`. The call goes through the same admission, hooks and
+  permissions as a model call of that tool, the tool stays out of the
+  request's tools, and `ToolSearch`'s result names this form when the request
+  offers `ExecuteCode` (upstream #1457).
+- `auth.begin_login` takes `"method": "stored_session"` for Metask: it lists
+  the models the stored sign-in kept on this machine, with no OAuth and no
+  request. On such a login, `auth.complete_login` takes
+  `{"action": "choose", "model", "effort"}`: it writes only `selected_model`
+  and `reasoning_effort` to `auth.json` (a temporary file, then a rename),
+  keeps every other field and sends nothing. Node and Python do not bind the
+  auth table yet (upstream #1543).
+
+### Changed
+
+- `defer_mcp_tools` decides residency by size: the selected MCP tools stay in
+  the request when their serialized schemas come to at most 27,500 estimated
+  tokens, and are all deferred otherwise. It used to be at most 30 tools,
+  whatever their size (upstream #1457).
+- Permission mode `auto` (`PERMISSION_AUTO`, code 3; `'auto'` in Node and
+  Python) runs `Write`, `Edit`, `Bash` and Host, process and MCP Tools without
+  a prompt. It used to ask for them as `default` does, allowing only reads and
+  read-only Bash. Deny and ask rules, protected paths and the credential-store
+  guard still decide first, and a settings file's `disableAutoMode` does not
+  apply to an ABI Session (upstream #1516).
+- A new Metask sign-in (none stored before it) completed with a null `model`
+  also drops `api_key`, `oauth`, `selected_model` and `reasoning_effort` from
+  `auth.json` and forgets a stored `/model` default; a re-sign-in keeps the
+  chosen model. `auth.complete_login` refuses a sign-in whose `auth.json`
+  cannot be read, is a dangling link or is not a regular file with step
+  `auth_file_read` before storing anything, and a Metask `auth.logout` refuses
+  such an `auth.json` with `STATUS_CORE_ERROR` before revoking or removing
+  anything (upstream #1543).
+- The `chatgpt-codex` provider's model list is generated from `openai/codex`
+  (`219674a3`): `gpt-6.3-astra` (272K-token window) is listed first, and
+  `gpt-6.1-terra` comes before `gpt-6.1-sol` (upstream #1505).
+
+### Fixed
+
+- After a provider refuses an image, a Run whose replaced images were all tool
+  results sends the request again once and continues; a Run whose input image
+  (`RUN_INPUT_PART_IMAGE`) was replaced ends with `STOP_API_ERROR` and the
+  `model_error` message `The provider rejected an image (<provider message>).
+  It has been removed from this session; send your message again to
+  continue.` The replacement text quotes the provider's message (at most about
+  200 bytes), and images an earlier accepted request carried stay. Checkpoints
+  keep which images were delivered (compatibility marker 11,
+  `ext_flag_delivered_images`), and the Run's durable budget reserves them, so
+  a restored Session never replaces an image the provider already accepted
+  (upstream #1459).
+- Before rolling back or finishing a Metask sign-in, `auth.complete_login`
+  compares the stored session and `auth.json` by file identity (volume and
+  file ID on Windows, device and inode on POSIX) as well as bytes and
+  timestamps, so a file another writer replaced with the same content is not
+  overwritten (upstream #1540).
+
+### Migration
+
+- A Host that offers `auto` and relied on its prompts for writes, Bash, or
+  Host and MCP Tools must offer `default` or `acceptEdits` instead, or pass ask
+  rules for the calls it wants to approve.
+- A checkpoint that holds a delivered image is written with the delivered
+  images flag. 0.22.0-fork.1 rejects it with `STATUS_CHECKPOINT_CORRUPT` and
+  0.21.1-fork.2 and older with `STATUS_CHECKPOINT_INCOMPATIBLE`; restore it
+  with this version or later.
+- A native Host that completes a new Metask sign-in with a null `model` and
+  wants a model chosen picks it afterwards with `begin_login`
+  `stored_session` and `complete_login` `choose`: the earlier
+  `selected_model` and stored `/model` default no longer survive it.
+
 ## 0.22.0-fork.1 — 2026-12-14
 
 ### Added

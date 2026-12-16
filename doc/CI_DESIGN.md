@@ -216,7 +216,7 @@ nothing.
 
 TTY cases drive the whole binary, so the closure cannot narrow them below
 the domains above. It drops a changed package file only when the binary
-(`apps/cli/src/main.zig`) cannot reach it. What narrows them further is
+(`apps/metacodes/main.zig`) cannot reach it. What narrows them further is
 `tests/tty/coverage.json`, which records the repository source files each
 case file (`tests/tty/cases/test_*.py`) ran. `tests/tty/coverage.py collect`
 writes it from a `metacodes-debug` built with `-Dtty-coverage`, which records
