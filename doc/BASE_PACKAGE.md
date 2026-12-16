@@ -59,15 +59,6 @@ and permission strings alive too. Serialize recording and budget checks
 across overlapping runs. Flush and release each recorder before releasing
 the configuration, which closes the output file.
 
-The interactive CLI and the headless runner use `next_step.Advice.fromFailure`
-with an SDK model error or a native model error view. An upstream failure code
-such as `insufficient_quota` takes priority over the HTTP category. A null
-result keeps the caller's usual guidance and needs no provider lookup.
-For other results, pass the current route, local environment file path and
-Metask site URL to `Advice.render`. It borrows these inputs and returns an
-owned line or null. Use `.interactive` for slash commands and `.print` with
-the invoked launcher name for command-line examples.
-
 When verifying a stored sign-in, call `platform.fs.regularFileIdentity`
 on the descriptor used to read the file. Compare the identity alongside
 the path metadata and content digest. An atomic replacement can preserve

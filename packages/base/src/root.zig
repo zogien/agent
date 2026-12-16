@@ -53,7 +53,6 @@ pub const util = struct {
 pub const wire_v1 = @import("wire_v1.zig");
 pub const transcript_continuation = "Your previous response was cut off by the token limit. Continue exactly where you left off, without repeating.";
 pub const kernel_command = @import("kernel_command.zig");
-pub const next_step = @import("next_step.zig");
 pub const version = @import("version.zig");
 pub const version_info = @import("version_info.zig");
 pub const platform = @import("platform");
