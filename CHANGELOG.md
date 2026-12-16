@@ -76,6 +76,9 @@ must do about it under `### Migration`.
   file ID on Windows, device and inode on POSIX) as well as bytes and
   timestamps, so a file another writer replaced with the same content is not
   overwritten (upstream #1540).
+- Node `session.exportCheckpoint()` reads checkpoint message trailers, so it
+  no longer fails with `Invalid checkpoint field length` on a Session with a
+  delivered image or with fields kept from an imported saved session.
 
 ### Migration
 
