@@ -51,6 +51,7 @@ const STOP_REASONS = {
   6: 'tool_loop', 7: 'checkpoint_budget_exhausted', 8: 'checkpoint_resource_limit',
   9: 'budget', 10: 'backgrounded',
 };
+const STOP_ABORTED = 3;
 const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
   0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
@@ -107,6 +108,23 @@ function loadNative(explicit) {
   );
   error.code = 'LIBRARY_NOT_FOUND';
   throw error;
+}
+
+function webSearchBackend(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new TypeError('webSearch must be an object');
+  for (const name of Object.keys(value)) {
+    if (!['baseUrl', 'model', 'apiKey', 'authScheme'].includes(name)) throw new TypeError(`webSearch has no option ${name}`);
+  }
+  const { baseUrl, model, apiKey, authScheme } = value;
+  if (typeof baseUrl !== 'string' || baseUrl === '') throw new TypeError('webSearch.baseUrl must be a non-empty string');
+  const backend = { base_url: baseUrl };
+  for (const [name, field, text] of [['model', 'model', model], ['apiKey', 'api_key', apiKey], ['authScheme', 'auth_scheme', authScheme]]) {
+    if (text === undefined) continue;
+    if (typeof text !== 'string' || text === '') throw new TypeError(`webSearch.${name} must be a non-empty string`);
+    backend[field] = text;
+  }
+  return backend;
 }
 
 // JSON for a value a handler returned. A value JSON.stringify throws on (a
@@ -654,10 +672,12 @@ class Session {
       allow = [],
       ask = [],
       deny = [],
+      webSearch,
       onEvent,
       onUiRequest,
       uiTimeoutMs,
     } = options;
+    const backend = webSearchBackend(webSearch);
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
     }
@@ -682,6 +702,7 @@ class Session {
         if (process.env[name]) { key = process.env[name]; break; }
       }
     }
+    if (backend && !key) throw new Error("webSearch needs the Session's apiKey");
     let selected = tools;
     if (!selected) {
       selected = [...runtime.tools, ...runtime.hostTools.map((hostTool) => hostTool.name)];
@@ -750,6 +771,18 @@ class Session {
         this.model = description.model;
         this._nextRunId = description.last_run_id + 1n;
         this._nextCompactId = description.last_compact_id + 1n;
+      } catch (error) { this.close(); throw error; }
+    }
+    if (backend) {
+      try {
+        this._native.sessionSetRoute(this._handle, JSON.stringify({
+          provider_kind_code: PROVIDERS[provider],
+          protocol_kind_code: protocol,
+          base_url: baseUrl,
+          api_key: key,
+          model: this.model,
+          web_search: backend,
+        }));
       } catch (error) { this.close(); throw error; }
     }
   }
@@ -958,25 +991,53 @@ class Session {
       const runId = integer64(requestedId === undefined ? this._nextRunId : requestedId, false);
       if (runId < this._nextRunId) throw new RangeError('runId must be positive and strictly increasing');
       this._nextRunId = runId + 1n;
-      this._active = { runId, nextInputId: 1n, state: new RunState(), onEvent, resolve, reject, error: null, calls: new Map() };
-      let token = 0;
+      let json, input, blocks, token = 0;
       try {
-        let json;
         if (constraints != null || requestGate != null) {
           if (constraints != null && (typeof constraints !== 'object' || Array.isArray(constraints))) throw new TypeError('constraints must be an object');
           if (requestGate != null && typeof requestGate !== 'function') throw new TypeError('requestGate must be a function');
           json = JSON.stringify(constraints || {});
-          if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
         }
-        this._native.sessionRun(this._handle, runId, copyInput(prompt), {
-          constraints: json, constraintId: token, turns, budget, timeCode, utcOffsetMinutes, blocks: copyContextBlocks(contextBlocks),
-        });
+        input = copyInput(prompt);
+        blocks = copyContextBlocks(contextBlocks);
       } catch (error) {
-        if (token) this._constraintCallbacks.delete(token);
-        this._active = null;
         reject(error);
+        return;
       }
+      if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
+      const active = { runId, nextInputId: 1n, state: new RunState(), onEvent, resolve, reject, error: null, calls: new Map(), started: false };
+      this._active = active;
+      // Start natively once the caller's synchronous code has run, so an abort
+      // made right after run() or stream() ends the Run before AgentCore sees it.
+      queueMicrotask(() => this._startRun(active, input, {
+        constraints: json, constraintId: token, turns, budget, timeCode, utcOffsetMinutes, blocks,
+      }));
     });
+  }
+
+  _startRun(active, input, options) {
+    if (active.cancel || !this._handle) {
+      if (options.constraintId) this._constraintCallbacks.delete(options.constraintId);
+      if (!this._handle) {
+        this._active = null;
+        active.reject(new Error('session is closed'));
+        return;
+      }
+      this._done({
+        status: 0, statusName: 'OK', stopReasonCode: STOP_ABORTED, checkpointOutcomeCode: 0,
+        compactionRecommended: false, durableUsageBytes: 0n, requiredCheckpointBytes: 0n, turns: 0, toolCalls: 0,
+        inputAccepted: 0, inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, diagnostic: '',
+      });
+      return;
+    }
+    active.started = true;
+    try {
+      this._native.sessionRun(this._handle, active.runId, input, options);
+    } catch (error) {
+      if (options.constraintId) this._constraintCallbacks.delete(options.constraintId);
+      this._active = null;
+      active.reject(error);
+    }
   }
 
   /** Run `prompt` and iterate over its events; `stream.result` resolves to the RunResult. */
@@ -1017,6 +1078,13 @@ class Session {
   _abort(active, reason = ABORT_USER_REQUEST) {
     if (!active || this._active !== active) return Promise.resolve({ status: 'already_finished' });
     if (active.cancel) return active.cancel;
+    if (!active.started) {
+      if (reason !== ABORT_USER_REQUEST && reason !== ABORT_TIMEOUT) {
+        return Promise.resolve({ status: 'failed', diagnostic: 'INVALID_ARGUMENT: unknown abort reason' });
+      }
+      active.cancel = new Promise(resolve => { active.finishCancel = resolve; });
+      return active.cancel;
+    }
     let pendingIds;
     try {
       pendingIds = this._native.sessionAbort(this._handle, active.runId, reason);
@@ -1234,6 +1302,7 @@ class Session {
 
   async closeAsync() {
     if (!this._handle) return;
+    if (this._active && !this._active.started) throw new Error('a Run is active on this session');
     await this._native.sessionDestroyAsync(this._handle);
     this._handle = null;
     this._constraintCallbacks.clear();
@@ -1243,6 +1312,7 @@ class Session {
   close() {
     if (!this._handle) return;
     if (this._exporting) throw new Error('checkpoint export in progress');
+    if (this._active && !this._active.started) throw new Error('a Run is active on this session');
     this._native.sessionDestroy(this._handle);
     this._constraintCallbacks.clear();
     this._handle = null;

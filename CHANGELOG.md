@@ -39,6 +39,22 @@ must do about it under `### Migration`.
   and `reasoning_effort` to `auth.json` (a temporary file, then a rename),
   keeps every other field and sends nothing. Node and Python do not bind the
   auth table yet (upstream #1543).
+- `session_control->set_route` takes an optional `web_search` object
+  `{"base_url", "model", "api_key", "auth_scheme"}`: the Anthropic Messages
+  endpoint the `WebSearch` tool sends its search request to. With it a Session
+  on OpenAI Chat Completions, Responses, Gemini or Bedrock offers `WebSearch`
+  too, and every search goes to the backend; without it only an Anthropic
+  route offers `WebSearch`. On the route's origin `model` and `api_key` may be
+  left out and follow the Session's model and credential, also after
+  `set_model` and `update_credential`; on another origin both are required
+  (`web_search_model_required`, `web_search_credential_required`). The result
+  and `describe` report it as `{"base_url", "model", "auth_scheme",
+  "credential": "own" | "route"}` without the key. It is not checkpointed, and
+  a `set_route` without it clears it. Node takes `webSearch: { baseUrl,
+  model, apiKey, authScheme }` and Python
+  `web_search=metacodes.WebSearchBackend(...)` when a Session is created (Node
+  also on restore) and pass it with `set_route` right after. Sub-agents do not
+  use the backend yet (upstream #1551).
 
 ### Changed
 
@@ -68,6 +84,22 @@ must do about it under `### Migration`.
 - The `chatgpt-codex` provider's model list is generated from `openai/codex`
   (`219674a3`): `gpt-6.3-astra` (272K-token window) is listed first, and
   `gpt-6.1-terra` comes before `gpt-6.1-sol` (upstream #1505).
+- A Metask sign-in's model list (`auth.complete_login`, and `begin_login`
+  `stored_session`) keeps the models the gateway serves only on Chat
+  Completions, which it used to drop, and still leaves out models served on
+  neither wire. `models->list_offers` for `metask` without `refresh` answers a
+  cold process with the list kept on this machine for the signed-in gateway:
+  a model served only on Chat Completions is offered as `openai_chat` at
+  `<gateway>/v1/chat/completions`, and a model listed on both wires resolves
+  to its Messages offer instead of an ambiguity error (upstream #1559).
+- Node starts a Run natively on the next microtask. An `abort()` in the same
+  synchronous code as `run()` or `stream()` ends it `aborted` before AgentCore
+  sees it: no events, `turns` 0, `transcriptOutcome` `none`, and the abort
+  resolves `{ status: 'cancelled' }`. `close()` and `closeAsync()` refuse
+  while such a Run waits to start. A Python stream starts its Run when
+  iteration begins: `stream.abort()` before that ends it `aborted` without
+  starting the Run, and a stream that is never iterated never runs (upstream
+  #1553).
 
 ### Fixed
 
@@ -90,12 +122,60 @@ must do about it under `### Migration`.
 - Node `session.exportCheckpoint()` reads checkpoint message trailers, so it
   no longer fails with `Invalid checkpoint field length` on a Session with a
   delivered image or with fields kept from an imported saved session.
+- A permission prompt names its call by the tool call id the admission
+  checked, instead of searching the latest assistant message for a call with
+  the same name and arguments. Two identical calls in one turn, a call whose
+  arguments a `PreToolUse` hook rewrote and a call made from `ExecuteCode` no
+  longer end the Run with `CALLBACK_FAILED` or `INTERNAL_ERROR` and poison the
+  Session; a prompt whose call still cannot be named denies only that call, as
+  its tool result (upstream #1548).
+- A `Task`, `Agent` or `TaskBatch` sub-agent's permission decision no longer
+  leaves a receipt in the parent Session that made the parent's next policy
+  decision outside the permission chain (an unknown tool, a `PreToolUse`
+  block) record `INTERNAL_ERROR` and poison the Session. Background and batch
+  sub-agents decide against the Run's detached snapshot, and a permission
+  prompt from a foreground sub-agent off the Run's thread denies that call
+  (upstream #1557).
+- Every sub-agent provider is built from one route: a background sub-agent
+  sends the `max_tokens` and context window from the provider's model listing
+  instead of the built-in 32,000 (upstream #1556), and foreground and
+  background sub-agents send the Session's request overrides from
+  `set_run_policy`, with the agent definition's own overrides on top (upstream
+  #1555).
+- `WebSearch` asks the Run's request gate before its first attempt and before
+  each connection retry, with that request's own bound. A refused attempt is
+  not sent: the tool returns an error result naming the request gate and the
+  Run goes on (upstream #1579).
+- Python `stream.abort()` stops only the Run that stream started and does
+  nothing once that Run has ended or when the Session refused to start it. It
+  used to abort whatever Run the Session had active (upstream #1552).
+- A Python abort made before AgentCore admitted the Run is no longer dropped
+  as `STALE_RUN`: the Run ends `aborted` without calling AgentCore, or the
+  abort is sent again at the Run's first event, before any provider request.
+  Repeated aborts reach AgentCore once (upstream #1553).
+
+### Security
+
+- Protected paths can no longer be written by spelling them differently. In
+  every mode a `Write`, `Edit` or `NotebookEdit` of `.ENV`, `.git\config`,
+  `.GIT/config`, `sub\.git\HEAD`, `.SSH\id_rsa`, `.env.`, `.env `,
+  `.env::$DATA` or `C:.env` asks, as `.env` and `.git/config` do;
+  `.docker/config.json` and `.kube/config` are protected; a write through a
+  symbolic link, a junction or a Windows short name into a protected directory
+  asks, and so does a write whose physical path cannot be worked out. The
+  check reads the path the tool opens (`NotebookEdit`'s `notebook_path`), so a
+  decoy argument or leading whitespace no longer changes the verdict. Deny and
+  ask path rules match both separators and any ASCII case on every platform;
+  allow rules still compare exactly outside Windows. A rule's directory anchor
+  must end at a segment boundary, and `//C:/...` rules match on Windows
+  (upstream #1558).
 
 ### Migration
 
 - A Host that offers `auto` and relied on its prompts for writes, Bash, or
-  Host and MCP Tools must offer `default` or `acceptEdits` instead, or pass ask
-  rules for the calls it wants to approve.
+  Host and MCP Tools offers `default` instead, which keeps every prompt, or
+  passes ask rules for the calls it wants to approve. `acceptEdits` keeps them
+  too, except for `Write` and `Edit` inside the Workspace root.
 - A checkpoint that holds a delivered image is written with the delivered
   images flag. 0.22.0-fork.1 rejects it with `STATUS_CHECKPOINT_CORRUPT` and
   0.21.1-fork.2 and older with `STATUS_CHECKPOINT_INCOMPATIBLE`; restore it
@@ -104,6 +184,9 @@ must do about it under `### Migration`.
   wants a model chosen picks it afterwards with `begin_login`
   `stored_session` and `complete_login` `choose`: the earlier
   `selected_model` and stored `/model` default no longer survive it.
+- A Python Host that starts a `stream()` and does not iterate it iterates it
+  or calls `run()` instead: until iteration begins, `session.abort()` does
+  nothing to the stream and `session.submit()` raises.
 
 ## 0.22.0-fork.1 — 2026-12-14
 

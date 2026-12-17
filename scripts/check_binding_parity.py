@@ -30,7 +30,7 @@ NODE_DEFERRALS = {
         "provider": "add_custom describe list probe remove_custom set_default",
         "runtime": "lock_process_spawn unlock_process_spawn",
         "session": "request_background run_shell",
-        "session_control": "reload_hooks export_state export_increment rollback_for_retry set_route set_reasoning_effort set_additional_directories",
+        "session_control": "reload_hooks export_state export_increment rollback_for_retry set_reasoning_effort set_additional_directories",
         "skill": "set_overrides",
         "team": "deliver_message read_inbox take_spawn",
         "teamwork": "interview prepare snapshot start",

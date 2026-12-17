@@ -135,6 +135,29 @@ Creation and restore both accept these host options.
   `terminalReserveBytes` as unsigned bigints or safe integers. Omit the
   profile to use AgentCore defaults.
 
+`webSearch` gives the built-in `WebSearch` tool a search backend of its own,
+`{ baseUrl, model, apiKey, authScheme }`: `baseUrl` is the full Anthropic
+Messages endpoint (https, or http on loopback). With it an OpenAI Chat
+Completions, Responses, Gemini or Bedrock Session offers `WebSearch` too, and
+every search goes to the backend; without it only an Anthropic Session offers
+`WebSearch`. On the Session's own origin `model` and `apiKey` may be left out,
+and the search follows the Session's model and credential; on another origin
+both are required. `authScheme` takes the values `set_route`'s `auth_scheme`
+takes; without it an own key is sent as `authorization: Bearer`. The Session
+passes it to AgentCore with `set_route` right after creation, so it needs
+`apiKey`. `describe().web_search` reports it without the key. Sub-agents do
+not use the backend yet: on an Anthropic route they still search on that
+route, and on any other route they have no `WebSearch`; a later release gives
+them the backend.
+
+```js
+const session = runtime.session('gpt-5', {
+  provider: 'openai',
+  apiKey: process.env.OPENAI_API_KEY,
+  webSearch: { baseUrl: 'https://search.example.com/v1/messages', model: 'search-model', apiKey: process.env.SEARCH_API_KEY },
+});
+```
+
 `await session.compact()` summarizes eligible history on a separate thread.
 Pass `{ compactId: 7 }` to choose the operation ID. AgentCore requires a
 nonzero unsigned 64-bit ID greater than the last admitted compact ID. After
@@ -242,7 +265,11 @@ Call `session.pollEvents()` while idle to deliver worker changes in order.
 every event of a Run arrives before its promise settles. `result.text` is the
 final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
-`session.abort()` stops the active run. `session.submit(text, { inputId: 42 })`
+`session.abort()` stops the active run; a stream's `abort()` stops only the run
+that stream started, as described under host tools below. An abort made right
+after `run()` or `stream()`, before AgentCore admitted the run, still ends it
+`aborted` without a request, after its `run_state` `starting` event.
+`session.submit(text, { inputId: 42 })`
 adds user input and returns its acceptance sequence. The `input_adopted`
 event carries `input_id: 42n`. IDs are nonzero unsigned 64-bit integers and
 must be unique within the Run. Omitting `inputId` assigns 1 for the first

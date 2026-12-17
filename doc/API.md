@@ -336,6 +336,7 @@ normative model; the entry points are:
 | `<state root>/.env` | the install's local configuration, read once at start and never `setenv`: a layer below the process environment for the names it may set — every registered profile's `env_aliases`, the variables `config.json` names (`providers.<id>.credentials[].env`, `provider_catalogs.<id>.credential_env`), `METACODES_PROVIDER`, `METACODES_MODEL`, `METACODES_PRESET`; a provider's aliases are read from it only when the environment sets none of them. Request addresses (`METACODES_BASE_URL`, `METASK_GATEWAY_URL`, `METASK_SITE_URL`, `METACODES_KEY_CHECK_URL`, `METACODES_KG_URL`, any `*_URL`) are refused; other names are ignored with one warning listing them. Its `METACODES_PRESET`, else its `METACODES_PROVIDER` (else the one provider whose key it holds), applies only when no flag or environment variable names a provider or a preset, the working directory remembers no preset, no `global_selection` is stored and no Metask sign-in exists (`--api-key`, `METASK_API_KEY`, a key or older sign-in in `auth.json`, the Metask session `oauth/metask.json`); keys of several providers and no name choose none, and the run lists them. A `.env` anywhere else, the working directory included, is never read. `metacodes install` writes `<state root>/.env.example` on every install and upgrade and never touches `.env` |
 | no usable credential | the headless command exits non-zero before making a model request. It prints the sign-in hint or the named provider's credential help. An incomplete Metask sign-in also exits before making a request. |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (on stderr) (#485) |
+| Metask session, chosen model | a start on the Metask session with a chosen model (`--model`, `METACODES_MODEL`, `--provider metask --model`, `.env` `METACODES_MODEL` or `auth.json` `selected_model`) binds it from the gateway's `GET <gateway>/v1/models` list (#1559), read once at start and handed to the session, so the start makes no second listing. A chosen model is listed even with `METACODES_NO_PROBE` set, as the session's own listing was before; only when the gateway does not answer with a model list does it bind from the list kept on this machine, and with neither it keeps the compiled route. The route is the wire the list offers the model on: a model whose entry offers only `capabilities.endpoints.chat_completions` (its `messages` endpoint `false`, absent or not a boolean) binds `openai_chat` at `<gateway>/v1/chat/completions` and never `/v1/messages`; a model the list offers on both wires keeps Messages; an entry that declares neither keeps Messages as before. The AgentCore offer list (`offers` without `refresh`) answers a cold process with the list kept for the signed-in gateway, so a TUI start picks the same wire. The API-key route is unchanged: it lists Messages models only, and a gateway answer `unsupported_endpoint` ends `-p` with `Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions` |
 | `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask, and says which it removed; `METASK_API_KEY` left in the shell or `.env` is named, never removed. `logout --provider metask` is the same (#499) |
 | `--channel <id>` | narrow to one endpoint/region/plan/account binding |
 | `--offer <offer-id>` | pin one exact reproducible route |
@@ -1118,7 +1119,7 @@ in one of five ways:
 
 | Class | Settings | How it changes |
 |---|---|---|
-| Idle-mutable | model, route (provider kind, OpenAI protocol, endpoint, auth scheme, dialect, credential and model together), permission mode, imported permission rules, prompt profile, reasoning effort, additional directories | `setModel`, `setRoute`, `setPermissionMode`, `updatePermissionRules`, `setPromptProfile`, `setReasoningEffort`, `setAdditionalDirectories`. Only while idle (`error.SessionBusy` otherwise). Input is validated before the Session changes; on error the previous value stays in force. The next Run uses the new value; a Session that inherits this one's permissions (`inheritPermissions`, #445) decides its next tool call with the new rules and directories, and refuses its own `updatePermissionRules`/`setAdditionalDirectories` (`error.PermissionsInherited`). |
+| Idle-mutable | model, route (provider kind, OpenAI protocol, endpoint, auth scheme, dialect, credential, model and `WebSearch`'s search backend together), permission mode, imported permission rules, prompt profile, reasoning effort, additional directories | `setModel`, `setRoute`, `setPermissionMode`, `updatePermissionRules`, `setPromptProfile`, `setReasoningEffort`, `setAdditionalDirectories`. Only while idle (`error.SessionBusy` otherwise). Input is validated before the Session changes; on error the previous value stays in force. The next Run uses the new value; a Session that inherits this one's permissions (`inheritPermissions`, #445) decides its next tool call with the new rules and directories, and refuses its own `updatePermissionRules`/`setAdditionalDirectories` (`error.PermissionsInherited`). |
 | Live-replaceable | API key (the provider credential) | `updateCredential`, idle or during a Run, from any thread or from the Session's own callbacks; never `error.SessionBusy`, and refused only for a poisoned Session or an invalid candidate. Create and restore apply the same rule to `SessionConfig.api_key` (1 to 16 KiB of printable ASCII; `error.InvalidCredentialByte`, `error.EmptyCredential`, `error.CredentialTooLong`). The candidate is validated and copied before anything changes; a refusal keeps the previous credential. A request reads the credential when it is sent (once it holds its connection slot), so every request sent after the call returns uses the new credential, retries, tool providers built earlier and requests still waiting for a connection included; one already sent keeps the old one. See [Credential updates](AGENTCORE_BINARY_ABI.md#credential-updates). |
 | Runtime generation | built-in tool set, static and process plugins, provider dialects | `RuntimeHost.replace`. Sessions created afterwards use the new generation; existing Sessions stay on theirs. To move a Session, persist it and restore it with `createRestoredSession` on the new generation. |
 | Fixed at create | workspace root/home/state root/shell, artifact store, run journal | Create a new Session, restoring the conversation from a checkpoint or transcript. |
@@ -1173,8 +1174,8 @@ Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
 to its log, which a default run does not show (the default log level is `err`;
 `--verbose` shows it). The mode is chosen once, when the session
 starts: a settings reload (for example `/add-dir` or a working-root change)
-keeps the mode in force. The AgentCore C ABI is unchanged:
-`permission_mode_code` 0 is still `default`, and an explicit `default` (from
+keeps the mode in force. The AgentCore C ABI's default is unchanged:
+`permission_mode_code` 1 is still `default`, and an explicit `default` (from
 `--permission default`, `/mode default` or the ABI) asks as before.
 
 Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`
@@ -1187,6 +1188,33 @@ being retired, and it does not reach `bypassPermissions` by Shift+Tab.
 asking. The protected paths, the `permissions.deny` and `permissions.ask`
 rules, the credential-store guard and `disableAutoMode` still apply in every
 mode. The Rust TUI's `/mode ` lists the five modes with a short description.
+
+A protected path is recognized however a call spells it. `/` and `\` both
+separate segments and names compare ASCII case-insensitively, so `.ENV`,
+`.git\config` and `.GIT/config` are `.env` and `.git/config`; a segment's
+trailing dots and spaces and an NTFS stream suffix (`:name`) are ignored, and
+`.docker/config.json` and `.kube/config` match the path's last two segments.
+The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
+`file_path`, NotebookEdit's `notebook_path`, trimmed, `~`-expanded and resolved
+against the working directory) and the physical path its longest existing
+prefix resolves to, so a symbolic link or a Windows short name into `.git`
+asks too; when no physical path can be worked out, the write asks.
+
+The `acceptEdits` working-directory check and the `permissions.deny`,
+`permissions.ask` and `permissions.allow` path rules (`Read(...)`, `Edit(...)`,
+`Write(...)`) read the path the tool opens, but they do not yet follow links
+the way the protected-path check does. On Linux and macOS they also compare
+the resolved path of a file that already exists (an allow rule and the
+working-directory check need both paths, a deny or ask rule either); a new
+file below a linked directory, or a link whose target cannot be resolved, is
+judged by the path as written. On Windows they do not follow symbolic links or
+junctions at all. Following links there, and failing closed when a link cannot
+be resolved, is tracked in
+[#1567](https://github.com/metask-ai/metacodes/issues/1567). Deny and ask path
+rules match as the protected paths do on every platform; an allow path rule
+matches as the host opens files: case-insensitively with both separators on
+Windows, and case-sensitively with `/` only elsewhere, where a differently
+spelled path asks instead.
 
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.
@@ -1404,7 +1432,8 @@ leaving every Host to rebuild them:
 - `command(.{ .set_route = route })` (issue #16, #445) moves the Session
   onto a route the Host's provider control plane bound. `Route.binding` is
   what the Session sends with (`AgentSession.Route`: provider kind, OpenAI
-  protocol, auth scheme, dialect, credential, model, base URL); the rest
+  protocol, auth scheme, dialect, credential, model, base URL, and
+  `web_search`, the search backend `WebSearch` uses, #1551); the rest
   says who the route is (`provider_id`, `channel_id`, `protocol`,
   `offer_id`, `credential_ref`, `scope`). `AgentSession.setRoute` swaps
   them together while idle, so no request goes out on a mix of the two
@@ -1413,8 +1442,10 @@ leaving every Host to rebuild them:
   never dropped. An accepted route is journaled as `config_changed`
   `{"model":...}` (the route's model) and then `{"route":{...}}`, as the
   CLI does, before its `command_result`; the credential is in neither. A
-  refused route (an invalid model or credential, a busy or poisoned
-  Session) changes nothing and journals no `config_changed`. Later
+  refused route (an invalid model or credential, a search backend that is
+  invalid or on another origin without its own key and model, a busy or
+  poisoned Session) changes nothing and journals no `config_changed`. The
+  journal never carries the search backend's key either. Later
   `set_model` names resolve for the new provider kind, and a teammate the
   Session spawns afterwards runs on its route (`TeammateSpawn.lead_route`,
   which `InheritLead` applies).
