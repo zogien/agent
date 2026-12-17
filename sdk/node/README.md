@@ -266,9 +266,12 @@ every event of a Run arrives before its promise settles. `result.text` is the
 final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
 `session.abort()` stops the active run; a stream's `abort()` stops only the run
-that stream started, as described under host tools below. An abort made right
-after `run()` or `stream()`, before AgentCore admitted the run, still ends it
-`aborted` without a request, after its `run_state` `starting` event.
+that stream started, as described under host tools below. A run starts natively
+at the next turn of the event loop, so an abort in the same synchronous code as
+`run()` or `stream()` ends it `aborted` before it starts: it has no events (no
+`run_state`), `turns` is 0 and `transcriptOutcome` is `none`. An abort that
+arrives later but before the run's first request still ends it `aborted`
+without a request, after its `run_state` `starting` event.
 `session.submit(text, { inputId: 42 })`
 adds user input and returns its acceptance sequence. The `input_adopted`
 event carries `input_id: 42n`. IDs are nonzero unsigned 64-bit integers and
