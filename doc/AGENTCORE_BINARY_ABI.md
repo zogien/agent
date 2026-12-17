@@ -620,6 +620,17 @@ the request-aware UI response encoder, and the bounded Skill-arguments
 encoder. `bindings/zig/src/root.zig` re-exports both layers beside raw API-table
 access.
 
+The [npm Zig entry point](../scripts/npm/main/README.md#zig) resolves the
+bundle for the build target and checks its package version and ABI
+revision. Both Zig build entry points check the
+SHA-256 of the static library and the three imported Zig sources against
+`manifest.json` before linking. They reject deployment targets older than
+the producer's glibc or macOS minimum in `target.zig_target`.
+Its `link(exe, dep)` helper exposes the existing `metask_agentcore` module as
+`agentcore` and links the static library with the manifest's system libraries
+and frameworks. Windows MSVC Debug and ReleaseSafe archives supply their own
+UBSan runtime. The helper prevents the executable from linking a second copy.
+
 `decodeCoreEvent` returns an owned `ParsedCoreEvent` whose value is either
 `known: CoreEvent` or `unknown: { tag, payload_json }`. This lets an older Host
 ignore or retain a valid observation event added by a newer ABI-v1 library.

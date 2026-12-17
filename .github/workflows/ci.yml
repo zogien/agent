@@ -49,6 +49,12 @@ jobs:
         run: git tag "fork/v$(node -p "require('./sdk/node/package.json').version")"
       - name: Build SDK archive
         run: zig build archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
+      - name: Link a Windows Debug consumer against the ReleaseSafe SDK
+        if: matrix.target == 'x86_64-windows-msvc'
+        shell: pwsh
+        run: |
+          $build = Get-Item -Path 'zig-out/agentcore/*/bindings/zig/build.zig'
+          zig build --build-file $build.FullName check -Dtarget=x86_64-windows-msvc -Doptimize=Debug
       - run: npm ci --prefix sdk/node --ignore-scripts
       - name: Build the native Node binding
         run: node sdk/node/scripts/build.js --target ${{ matrix.target }} --release --artifact zig-out/node-addons
@@ -132,12 +138,54 @@ jobs:
           pattern: pack-inputs-*
           merge-multiple: true
           path: ${{ runner.temp }}/inputs
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+      - run: node --test scripts/npm/zig.test.mjs
+      - run: zig test sdk/zig/build.zig
       - name: Pack and install-check npm packages
+        id: pack
         run: |
           version=$(node -p "require('./sdk/node/package.json').version")
           node scripts/npm/pack-release.mjs "$RUNNER_TEMP/inputs/agentcore-archives" "fork/v$version" "$GITHUB_SHA" "$RUNNER_TEMP/packages" "$RUNNER_TEMP/inputs/node-addons"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-zig-packages
+          path: |
+            ${{ runner.temp }}/packages/zogien-agent-sdk-${{ steps.pack.outputs.version }}.tgz
+            ${{ runner.temp }}/packages/zogien-agent-sdk-win32-x64-${{ steps.pack.outputs.version }}.tgz
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-package-integrities
           path: ${{ runner.temp }}/packages/release.json
           if-no-files-found: error
+
+  windows-zig-npm:
+    name: Run the installed Zig SDK (Windows x64 Debug)
+    needs: pack-npm
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-zig-packages
+          path: ${{ runner.temp }}/packages
+      - name: Install local tarballs and exercise the npm link helper
+        shell: pwsh
+        run: |
+          $packages = Get-ChildItem "$env:RUNNER_TEMP/packages" -Filter '*.tgz' -File
+          if ($packages.Count -ne 2) { throw "Expected the main and Windows x64 tarballs" }
+          Copy-Item -LiteralPath scripts/npm/zig-consumer -Destination "$env:RUNNER_TEMP/consumer" -Recurse
+          Set-Location "$env:RUNNER_TEMP/consumer"
+          Set-Content -LiteralPath package.json -Value '{"private":true}' -Encoding ascii
+          npm.cmd install --offline --ignore-scripts --no-audit --no-fund --no-package-lock --include=optional $packages.FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          zig build run -Dtarget=x86_64-windows-msvc -Doptimize=Debug --summary all

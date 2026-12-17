@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { stageMain } from "./stage-main.mjs";
 import {
   config,
   mainPackage,
@@ -165,37 +166,9 @@ function packPlatform(work, archive, platform, expected) {
 
 function packMain(work) {
   const root = path.join(work, "main");
-  mkdirSync(root);
-  const byHost = Object.fromEntries(config.platforms.map(({ os, cpu, target }, index) => [
-    `${os}-${cpu}`,
-    { package: packages[index].name, target },
-  ]));
-  writeJson(path.join(root, "platforms.json"), byHost);
-  for (const file of ["index.js", "index.d.ts", "location.js", "README.md"]) {
-    copyFileSync(new URL(`./main/${file}`, import.meta.url), path.join(root, file));
-  }
-  for (const file of ["checkpoint.js", "mcp.js"]) {
-    copyFileSync(new URL(`../../sdk/node/${file}`, import.meta.url), path.join(root, file));
-  }
-  for (const extension of ["js", "d.ts"]) {
-    copyFileSync(new URL(`../../sdk/node/index.${extension}`, import.meta.url), path.join(root, `binding.${extension}`));
-  }
   pack(root, mainTarball, {
-    name: mainPackage,
-    version,
-    description:
-      "AgentCore SDK: prebuilt bundles of the embeddable agent runtime (C ABI library, header, Zig and Rust bindings)",
-    main: "index.js",
-    types: "index.d.ts",
-    exports: {
-      ".": { types: "./index.d.ts", default: "./index.js" },
-      "./package.json": "./package.json",
-    },
-    files: ["index.js", "index.d.ts", "location.js", "binding.js", "binding.d.ts", "checkpoint.js", "mcp.js", "platforms.json"],
-    keywords: ["agent", "agent-runtime", "agentcore", "sdk", "c-abi", "zig"],
+    ...stageMain(root, version),
     ...repositoryMetadata,
-    engines: { node: ">=18" },
-    optionalDependencies,
     publishConfig,
   });
 }
@@ -232,6 +205,12 @@ function checkInstallation(work, abiRevision) {
   assert.equal(bundle.target, hostTarget);
   assert.equal(bundle.version, version);
   assert.equal(bundle.abiRevision, abiRevision);
+  for (const file of ["build.zig", "build.zig.zon", "main.zig"]) {
+    copyFileSync(new URL(`./zig-consumer/${file}`, import.meta.url), path.join(installation, file));
+  }
+  execFileSync("zig", ["build", "run", `-Dtarget=${hostTarget}`, "-Doptimize=ReleaseSafe"], {
+    cwd: installation, stdio: "inherit",
+  });
   assert(existsSync(bundle.sharedLibrary), "installed SDK shared library is missing");
   assert(existsSync(path.join(bundle.includeDir, "metask", "agentcore.h")), "SDK header is missing");
   assert(statSync(bundle.kgServiceExecutable).mode & 0o100, "installed KG service is missing or not executable");
