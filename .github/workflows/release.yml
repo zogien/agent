@@ -95,13 +95,16 @@ jobs:
           pattern: agentcore-*
           merge-multiple: true
           path: ${{ runner.temp }}/agentcore-archives
-      - name: Test npm publication retries
-        run: node --test scripts/npm/publish-release.test.mjs
+      - name: Test npm publication retries and Zig resolution
+        run: node --test scripts/npm/publish-release.test.mjs scripts/npm/zig.test.mjs
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: node-addon-*
           merge-multiple: true
           path: ${{ runner.temp }}/node-addons
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
       - name: Pack and install-check npm packages
         run: >-
           node scripts/npm/pack-release.mjs

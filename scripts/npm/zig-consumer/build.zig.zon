@@ -1,0 +1,10 @@
+.{
+    .name = .agent_sdk_consumer_check,
+    .version = "0.0.1",
+    .fingerprint = 0x12ecc5c3e078072c,
+    .minimum_zig_version = "0.16.0",
+    .paths = .{""},
+    .dependencies = .{
+        .agentcore = .{ .path = "node_modules/@zogien/agent-sdk" },
+    },
+}

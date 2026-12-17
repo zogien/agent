@@ -1679,6 +1679,10 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 
 ## AgentCore binary embedding
 
+Zig 0.16 Hosts can declare the installed npm package as a local dependency
+in `build.zig.zon`. The [Zig example](../scripts/npm/main/README.md#zig)
+shows how to link the prebuilt AgentCore library and import its typed SDK.
+
 Hosts explicitly connect configuration MCP with `mcp->connect_configured` and
 enable the Session's `configured_mcp` policy. Repeated calls retry connections,
 optionally forcing one `server`; Runs retain immutable connection snapshots.

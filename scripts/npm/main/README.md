@@ -37,6 +37,52 @@ npm installs the one that matches the machine:
 | Linux x64 (glibc)    | `@zogien/agent-sdk-linux-x64-gnu`    | `x86_64-linux-gnu`     |
 | Linux ARM64 (glibc)  | `@zogien/agent-sdk-linux-arm64-gnu`  | `aarch64-linux-gnu`    |
 
+## Zig
+
+Install this package with npm before running Zig 0.16.0. Add an entry to
+the `.dependencies` field in your project's `build.zig.zon`. The path is
+relative to that file. Adjust it if a workspace hoists the main package.
+
+```zig
+.agentcore = .{ .path = "node_modules/@zogien/agent-sdk" },
+```
+
+In `build.zig`, pass the same target and optimization mode as your executable.
+Call the helper on each executable or test that uses the SDK.
+
+```zig
+const dep = b.dependency("agentcore", .{ .target = target, .optimize = optimize });
+@import("agentcore").link(exe, dep);
+```
+
+In your application, use the `agentcore` import to access the prebuilt library.
+
+```zig
+const agentcore = @import("agentcore");
+
+pub fn main() !void {
+    _ = try agentcore.Api.discover();
+}
+```
+
+The build invokes Node.js to locate an installed bundle for the Zig target.
+It does not download packages or compile AgentCore. On Windows, select MSVC
+explicitly, for example `zig build -Dtarget=x86_64-windows-msvc`.
+For cross-compilation, [install the target package](#building-for-another-platform)
+or pass `.bundle_root = b.pathFromRoot("path/to/unpacked-sdk")` alongside
+`.target` and `.optimize`. The directory must contain the matching
+`manifest.json`, libraries and bindings.
+
+The build checks the ABI version, revision, table size and status. It verifies
+the SHA-256 of the static library and each Zig source it imports against the
+manifest. For Linux (glibc) and macOS, the deployment version in `-Dtarget`
+must meet the minimum recorded in `target.zig_target` by the SDK producer.
+For example, an SDK built for glibc 2.31 accepts `x86_64-linux-gnu.2.31`
+and newer glibc targets on the same architecture.
+
+Deploy runtime helpers for the features your application uses as described
+in the bundle README.
+
 ## Finding the bundle
 
 ```js

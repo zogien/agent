@@ -14,6 +14,10 @@ must do about it under `### Migration`.
 
 ### Added
 
+- Zig 0.16 applications can depend directly on the installed
+  `@zogien/agent-sdk` npm package. Its build helper selects the prebuilt
+  library for the application's target, checks the ABI and file hashes,
+  and reports incompatible glibc or macOS deployment targets before linking.
 - With `defer_mcp_tools`, a compaction opens a new tool window: the deferred
   tools that `ToolSearch` returned or `CallTool` called before it are in the
   request's tools from the first request after it, within the 27,500-token
@@ -82,6 +86,9 @@ must do about it under `### Migration`.
 
 ### Migration
 
+- To use the [npm Zig entry point](scripts/npm/main/README.md#zig), point
+  the Zig dependency at the main package and call `link(exe, dep)`.
+  Existing users of the standalone `bindings/zig` package can keep their setup.
 - A Host that offers `auto` and relied on its prompts for writes, Bash, or
   Host and MCP Tools must offer `default` or `acceptEdits` instead, or pass ask
   rules for the calls it wants to approve.

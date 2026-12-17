@@ -8,7 +8,7 @@
 
 const path = require("node:path");
 
-const { name: packageName } = require("./package.json");
+const { name: packageName, version } = require("./package.json");
 const PACKAGES = Object.freeze(require("./platforms.json"));
 
 function isMusl() {
@@ -69,4 +69,41 @@ function candidateLibraryPaths(explicit) {
   return [explicit ? path.resolve(explicit) : resolve().sharedLibrary];
 }
 
+function zigBundleRoot(target, explicit) {
+  const key = Object.keys(PACKAGES).find(key => PACKAGES[key].target === target);
+  if (!key) {
+    const supported = Object.values(PACKAGES).map(entry => entry.target);
+    throw new Error(`Unsupported AgentCore target ${target}. Select -Dtarget from ${supported.join(", ")}.`);
+  }
+  const [platform, arch] = key.split("-");
+  const root = explicit ? path.resolve(explicit) : resolve({ platform, arch }).root;
+  const manifest = require(path.join(root, "manifest.json"));
+  if (manifest.target.id !== target || manifest.version !== version)
+    throw new Error(
+      `Expected AgentCore ${target}@${version}, found ${manifest.target.id}@${manifest.version} at ${root}`,
+    );
+  const { ABI_REVISION } = require("./binding");
+  const expected = {
+    binary_abi_version: 1,
+    binary_abi_revision: ABI_REVISION,
+    binary_abi_table_size: 144,
+    binary_abi_status: "experimental",
+  };
+  for (const [field, value] of Object.entries(expected)) {
+    const actual = manifest.contract?.[field];
+    if (actual !== value)
+      throw new Error(`Expected AgentCore ${field}=${value}, found ${actual} at ${root}`);
+  }
+  return root;
+}
+
 module.exports = { resolve, packages: PACKAGES, addonPath, candidateLibraryPaths };
+
+if (require.main === module) {
+  try {
+    process.stdout.write(zigBundleRoot(process.argv[2], process.argv[3]));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}
