@@ -19,12 +19,7 @@ test("Zig resolves the requested target relative to the SDK and checks explicit 
   const entry = sdk.packages["win32-arm64"];
   const nested = path.join(root, "node_modules", entry.package);
   const external = path.join(dir, "external SDK");
-  const contract = {
-    binary_abi_version: 1,
-    binary_abi_revision: sdk.ABI_REVISION,
-    binary_abi_table_size: 144,
-    binary_abi_status: "experimental",
-  };
+  const contract = { binary_abi_revision: sdk.ABI_REVISION };
   const run = (...args) => spawnSync(process.execPath, [path.join(root, "location.js"), ...args], {
     cwd: dir, encoding: "utf8",
   });
@@ -53,15 +48,8 @@ test("Zig resolves the requested target relative to the SDK and checks explicit 
   reject([entry.target, external], /found x86_64-windows-msvc/);
   install(external, { version: "0.1.0-fork.2" });
   reject([entry.target, external], /found aarch64-windows-msvc@0.1.0-fork.2/);
-  for (const [field, invalid] of Object.entries({
-    binary_abi_version: 2,
-    binary_abi_revision: 0,
-    binary_abi_table_size: 160,
-    binary_abi_status: "stable",
-  })) {
-    install(external, { contract: { ...contract, [field]: invalid } });
-    reject([entry.target, external], new RegExp(field));
-  }
-  install(nested, { contract: { ...contract, binary_abi_table_size: undefined } });
-  reject([entry.target], /binary_abi_table_size/);
+  install(external, { contract: { binary_abi_revision: 0 } });
+  reject([entry.target, external], /binary_abi_revision/);
+  install(nested, { contract: {} });
+  reject([entry.target], /binary_abi_revision/);
 });

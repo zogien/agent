@@ -621,8 +621,8 @@ encoder. `bindings/zig/src/root.zig` re-exports both layers beside raw API-table
 access.
 
 The [npm Zig entry point](../scripts/npm/main/README.md#zig) resolves the
-bundle for the build target and checks the package version, ABI version,
-revision, table size and status. Both Zig build entry points check the
+bundle for the build target and checks its package version and ABI
+revision. Both Zig build entry points check the
 SHA-256 of the static library and the three imported Zig sources against
 `manifest.json` before linking. They reject deployment targets older than
 the producer's glibc or macOS minimum in `target.zig_target`.

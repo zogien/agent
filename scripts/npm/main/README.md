@@ -73,9 +73,9 @@ or pass `.bundle_root = b.pathFromRoot("path/to/unpacked-sdk")` alongside
 `.target` and `.optimize`. The directory must contain the matching
 `manifest.json`, libraries and bindings.
 
-The build checks the ABI version, revision, table size and status. It verifies
-the SHA-256 of the static library and each Zig source it imports against the
-manifest. For Linux (glibc) and macOS, the deployment version in `-Dtarget`
+The build checks that the bundle has this package's version and ABI revision.
+It verifies the SHA-256 of the static library and each Zig source it imports
+against the manifest. For Linux (glibc) and macOS, the deployment version in `-Dtarget`
 must meet the minimum recorded in `target.zig_target` by the SDK producer.
 For example, an SDK built for glibc 2.31 accepts `x86_64-linux-gnu.2.31`
 and newer glibc targets on the same architecture.

@@ -15,9 +15,11 @@ must do about it under `### Migration`.
 ### Added
 
 - Zig 0.16 applications can depend directly on the installed
-  `@zogien/agent-sdk` npm package. Its build helper selects the prebuilt
-  library for the application's target, checks the ABI and file hashes,
-  and reports incompatible glibc or macOS deployment targets before linking.
+  `@zogien/agent-sdk` npm package and call `link(exe, dep)`; see its
+  [Zig section](scripts/npm/main/README.md#zig). The build selects the
+  prebuilt library for the application's target and checks the package
+  version and ABI revision, then runs the same glibc, macOS and SHA-256
+  checks as `bindings/zig`.
 - With `defer_mcp_tools`, a compaction opens a new tool window: the deferred
   tools that `ToolSearch` returned or `CallTool` called before it are in the
   request's tools from the first request after it, within the 27,500-token
@@ -40,6 +42,11 @@ must do about it under `### Migration`.
 
 ### Changed
 
+- The Zig package in the SDK bundle (`bindings/zig`) stops the build when
+  `-Dtarget` asks for an older glibc or macOS than `target.zig_target` in
+  `manifest.json` records, or when the static library or an imported Zig
+  source does not match its SHA-256 there. It used to link without these
+  checks.
 - `defer_mcp_tools` decides residency by size: the selected MCP tools stay in
   the request when their serialized schemas come to at most 27,500 estimated
   tokens, and are all deferred otherwise. It used to be at most 30 tools,
@@ -86,9 +93,6 @@ must do about it under `### Migration`.
 
 ### Migration
 
-- To use the [npm Zig entry point](scripts/npm/main/README.md#zig), point
-  the Zig dependency at the main package and call `link(exe, dep)`.
-  Existing users of the standalone `bindings/zig` package can keep their setup.
 - A Host that offers `auto` and relied on its prompts for writes, Bash, or
   Host and MCP Tools must offer `default` or `acceptEdits` instead, or pass ask
   rules for the calls it wants to approve.

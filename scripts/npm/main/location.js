@@ -83,17 +83,9 @@ function zigBundleRoot(target, explicit) {
       `Expected AgentCore ${target}@${version}, found ${manifest.target.id}@${manifest.version} at ${root}`,
     );
   const { ABI_REVISION } = require("./binding");
-  const expected = {
-    binary_abi_version: 1,
-    binary_abi_revision: ABI_REVISION,
-    binary_abi_table_size: 144,
-    binary_abi_status: "experimental",
-  };
-  for (const [field, value] of Object.entries(expected)) {
-    const actual = manifest.contract?.[field];
-    if (actual !== value)
-      throw new Error(`Expected AgentCore ${field}=${value}, found ${actual} at ${root}`);
-  }
+  const revision = manifest.contract?.binary_abi_revision;
+  if (revision !== ABI_REVISION)
+    throw new Error(`Expected AgentCore binary_abi_revision=${ABI_REVISION}, found ${revision} at ${root}`);
   return root;
 }
 
