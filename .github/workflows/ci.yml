@@ -28,14 +28,17 @@ jobs:
             target: x86_64-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-linux-gnu
-          - runner: macos-latest
+          # Cross-built like the release; hosted arm64 macOS runners are often unavailable.
+          - runner: macos-15-intel
             target: aarch64-macos
+            cross: true
           - runner: macos-15-intel
             target: x86_64-macos
           - runner: windows-latest
             target: x86_64-windows-msvc
           - runner: windows-latest
             target: aarch64-windows-msvc
+            cross: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -67,12 +70,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Test the native Node binding
-        if: matrix.target != 'aarch64-windows-msvc'
+        if: ${{ !matrix.cross }}
         env:
           METACODES_NODE_SDK_REQUIRE_LIB: '1'
         run: node --test sdk/node/test/metacodes.test.js
       - name: Test the Python SDK with the built library
-        if: matrix.target != 'aarch64-windows-msvc'
+        if: ${{ !matrix.cross }}
         shell: python
         env:
           METACODES_PY_SDK_REQUIRE_LIB: '1'
@@ -89,9 +92,9 @@ jobs:
           library = manifest_path.parent / manifest["shared_library"]["path"]
           os.environ["METACODES_AGENTCORE_LIB"] = str(library.resolve(strict=True))
           subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "sdk/python/tests"], check=True)
-      - name: Build the Windows ARM64 test harness
-        if: matrix.target == 'aarch64-windows-msvc'
-        run: zig build test:harness -Dtarget=aarch64-windows-msvc -Doptimize=ReleaseSafe
+      - name: Build the ARM64 test harness
+        if: matrix.cross
+        run: zig build test:harness -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.target == 'aarch64-windows-msvc'
         with:
@@ -105,6 +108,45 @@ jobs:
             zig-out/agentcore/*/bin/metacodes-kgd.exe
             zig-out/agentcore/*/vendor/tinykg/*
           if-no-files-found: error
+      # A tar keeps the executable bits that upload-artifact drops.
+      - name: Archive the arm64 macOS test inputs
+        if: matrix.target == 'aarch64-macos'
+        run: >-
+          tar -cf zig-out/macos-arm64-bindings.tar
+          sdk/node/prebuilds/darwin-arm64
+          zig-out/bin/mock_mcp_server
+          zig-out/agentcore/*/manifest.json
+          zig-out/agentcore/*/bin/metacodes-kgd
+          zig-out/agentcore/*/vendor/tinykg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.target == 'aarch64-macos'
+        with:
+          name: macos-arm64-bindings
+          path: zig-out/macos-arm64-bindings.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-arm64-tests:
+    needs: sdk
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos-arm64-bindings
+      - run: tar -xf macos-arm64-bindings.tar
+        id: bindings
+      - run: node --test sdk/node/test/metacodes.test.js
+        env:
+          METACODES_NODE_SDK_REQUIRE_LIB: '1'
+      - run: python3 -X faulthandler -m unittest discover -s sdk/python/tests
+        if: ${{ !cancelled() && steps.bindings.outcome == 'success' }}
+        env:
+          METACODES_PY_SDK_REQUIRE_LIB: '1'
+          METACODES_AGENTCORE_LIB: ${{ github.workspace }}/sdk/node/prebuilds/darwin-arm64/libmetask_agentcore.dylib
+          PYTHONPATH: sdk/python/src
 
   windows-arm64-tests:
     needs: sdk
