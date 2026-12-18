@@ -4,7 +4,10 @@ The [Node SDK](../sdk/node/README.md) maps revision 35 to Node-API 8. Known
 protocol `u64` and `i64` fields are JavaScript `bigint`, including IDs in
 callbacks and permission replies. A portable Node checkpoint directory carries
 the ABI checkpoint stream and the logical Session's content-addressed tool
-results. The host supplies workspace, credentials, permissions and tool
+results, read from and restored into the directories `describe` reports as
+`artifacts`: `root` holds `tool-results/sha256/` (null without an artifact
+store) and `earlier_root` is a saved Session's read-only fallback (else null).
+The host supplies workspace, credentials, permissions and tool
 registrations on restore. Restore also takes the current host's model capabilities,
 durable budget and journal mode. The checkpoint supplies the prompt profile.
 Node maps the per-operation `limits` option on export and restore to

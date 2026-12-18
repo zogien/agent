@@ -3555,6 +3555,8 @@ const AbiSession = struct {
             null;
         const session_provider = self.core_session.provider.provider();
         const max_input_tokens = core.context_caps.boundedInputTokens(session_provider.maxInputTokens(), session_provider, null);
+        const artifact_root = try a.dupe(u8, self.core_session.artifact_root);
+        const earlier_artifact_root = try a.dupe(u8, self.core_session.earlier_artifact_root);
         return .{
             .arena = description_arena,
             .session_id = lease.session_id,
@@ -3604,6 +3606,8 @@ const AbiSession = struct {
                 .auth_scheme = try session_route.authSchemeText(a, backend.auth_scheme),
                 .own_credential = backend.api_key != null,
             } else null,
+            .artifact_root = artifact_root,
+            .earlier_artifact_root = earlier_artifact_root,
         };
     }
 
@@ -8855,6 +8859,10 @@ const SessionDescriptionJson = struct {
         auth_scheme: ?[]const u8,
         credential: []const u8,
     },
+    artifacts: struct {
+        root: ?[]const u8,
+        earlier_root: ?[]const u8,
+    },
 };
 
 const RestoreReportJson = struct {
@@ -9024,6 +9032,10 @@ fn encodeSessionDescription(
             .auth_scheme = search.auth_scheme,
             .credential = if (search.own_credential) "own" else "route",
         } else null,
+        .artifacts = .{
+            .root = if (description.artifact_root.len != 0) description.artifact_root else null,
+            .earlier_root = if (description.earlier_artifact_root.len != 0) description.earlier_artifact_root else null,
+        },
     };
     const encoded = stringifyJson(output_allocator, dto) catch
         return error.OutOfMemory;
@@ -16200,6 +16212,16 @@ test "Revision 6 AgentCore restore is atomic and continues logical operation IDs
         exported.total_bytes,
         description.budget.durable_usage_bytes,
     );
+    try std.testing.expect(description.artifact_root.len != 0);
+    try std.testing.expectEqualStrings(restored.session.core_session.artifact_root, description.artifact_root);
+    const description_json = try encodeSessionDescription(std.testing.allocator, &description);
+    defer std.testing.allocator.free(description_json);
+    var described = try std.json.parseFromSlice(struct {
+        artifacts: struct { root: ?[]const u8, earlier_root: ?[]const u8 },
+    }, std.testing.allocator, description_json, .{ .ignore_unknown_fields = true });
+    defer described.deinit();
+    try std.testing.expectEqualStrings(description.artifact_root, described.value.artifacts.root.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), described.value.artifacts.earlier_root);
 
     var continued_checkpoint = TestCheckpointBuffer{ .allocator = std.testing.allocator };
     defer continued_checkpoint.deinit();

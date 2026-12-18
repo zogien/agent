@@ -368,7 +368,9 @@ its final 32 bytes, which store the digest itself.
 Export an idle Session to a new directory with an existing parent. The v1
 directory contains `manifest.json`, `checkpoint.bin` and `blobs/<sha256>.blob`.
 It captures committed artifacts for this logical Session, including any retained
-from earlier turns. `missingArtifacts` lists the `sha256:` artifact IDs that the
+from earlier turns, from the directories `describe().artifacts` reports; restore
+installs them into the restored Session's `artifacts.root`. `missingArtifacts`
+lists the `sha256:` artifact IDs that the
 checkpoint references but the Session store no longer holds; after restore,
 `ReadArtifact` reports those as not found. An export or restore holds an
 operating-system lock beside its target. Another live writer is refused, and a

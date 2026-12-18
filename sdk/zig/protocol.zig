@@ -913,6 +913,15 @@ pub const SessionDescription = struct {
         manifest: ?PromptManifest,
     },
     web_search: ?SessionWebSearch = null,
+    artifacts: ?SessionArtifacts = null,
+};
+
+/// Directories holding the Session's `tool-results/sha256/<hex>.blob` files.
+pub const SessionArtifacts = struct {
+    /// Null when the Session has no artifact store.
+    root: ?[]const u8 = null,
+    /// Read-only fallback of a saved Session; null otherwise.
+    earlier_root: ?[]const u8 = null,
 };
 
 pub const WebSearchCredential = enum { own, route };

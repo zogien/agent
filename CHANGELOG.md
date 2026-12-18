@@ -55,6 +55,10 @@ must do about it under `### Migration`.
   `web_search=metacodes.WebSearchBackend(...)` when a Session is created (Node
   also on restore) and pass it with `set_route` right after. Sub-agents do not
   use the backend yet (upstream #1551).
+- `session_control->describe` reports `artifacts`: `{"root", "earlier_root"}`,
+  the directories holding the Session's `tool-results/sha256/` blobs. `root`
+  is null without an artifact store; `earlier_root` is a saved Session's
+  read-only fallback, else null (#66).
 
 ### Changed
 
@@ -103,6 +107,11 @@ must do about it under `### Migration`.
 
 ### Fixed
 
+- Node `exportCheckpoint` and `restoreSession` read and install tool-result
+  blobs in the directories `describe` reports. When `settings.stateDir` or
+  `METACODES_HOME` chose the state root, or the Session saved its transcript,
+  export listed every artifact in `missingArtifacts`, and restore put the
+  blobs where `ReadArtifact` does not look (#66).
 - After a provider refuses an image, a Run whose replaced images were all tool
   results sends the request again once and continues; a Run whose input image
   (`RUN_INPUT_PART_IMAGE`) was replaced ends with `STOP_API_ERROR` and the

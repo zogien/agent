@@ -269,6 +269,9 @@ pub const SessionDescription = struct {
     abandoned_run_notice: ?[]const u8 = null,
     transcript: TranscriptDescription = .{},
     web_search: ?WebSearchDescription = null,
+    /// Where `tool-results/` lives, and the read-only fallback; empty when absent.
+    artifact_root: []const u8 = "",
+    earlier_artifact_root: []const u8 = "",
 
     pub fn deinit(self: *SessionDescription) void {
         self.arena.deinit();
