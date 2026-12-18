@@ -14,6 +14,9 @@ must do about it under `### Migration`.
 
 ### Added
 
+- GitHub Releases now include [Python wheels](sdk/python/README.md#install-from-github-releases)
+  and SHA-256 checksums for Linux (glibc), macOS and Windows on x86-64 and
+  ARM64. Each wheel includes the native library and runtime tools.
 - Zig 0.16 applications can depend directly on the installed
   `@zogien/agent-sdk` npm package and call `link(exe, dep)`; see its
   [Zig section](scripts/npm/main/README.md#zig). The build selects the

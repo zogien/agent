@@ -249,11 +249,13 @@ to synchronize the Zig, Python and Node declarations.
 An ordinary build produces `X.Y.Z-dev+<commit12>` and appends `.dirty`
 when the checkout has changes. A fork release declares `X.Y.Z-fork.N` and
 uses a matching `fork/vX.Y.Z-fork.N` tag on a clean commit. The archive and
-npm packages use the version without the tag prefix. The optional Python
-wheel uses the PEP 440 version `X.Y.Z+fork.N`.
+npm packages use the version without the tag prefix. The Python wheels use
+the PEP 440 version `X.Y.Z+fork.N`.
 
-The [release workflow](../.github/workflows/release.yml) builds the platform
-archives and publishes them to GitHub Releases and npm. The
+The [release workflow](../.github/workflows/release.yml) attaches the SDK archive,
+[Python wheel](python/README.md#install-from-github-releases) and their SHA-256
+files for each target to [GitHub Releases](https://github.com/zogien/agent/releases).
+It publishes the npm packages separately. The
 [upstream release design](../doc/RELEASE_AUTOMATION_DESIGN.md) records the
 historical MetaCodes process.
 

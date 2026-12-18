@@ -43,6 +43,15 @@ jobs:
           version: 0.16.0
       - name: Build SDK archive
         run: zig build archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
+      - name: Build Python wheel from the SDK
+        shell: bash
+        run: python sdk/python/build_wheel.py --release --bundle zig-out/agentcore/* --out zig-out/wheels
+      - name: Upload Python wheel and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: python-wheel-${{ matrix.target }}
+          path: zig-out/wheels/
+          if-no-files-found: error
       - run: npm ci --prefix sdk/node --ignore-scripts
       - run: node sdk/node/scripts/build.js --target ${{ matrix.target }} --release --artifact zig-out/node-addons
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -70,6 +79,27 @@ jobs:
           pattern: agentcore-*
           merge-multiple: true
           path: dist
+      - name: Download Python wheels
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: python-wheel-*
+          merge-multiple: true
+          path: dist
+      - name: Verify all six Python wheels
+        working-directory: dist
+        shell: python
+        run: |
+          import hashlib
+          from pathlib import Path
+
+          wheels = list(Path.cwd().glob("metacodes-*.whl"))
+          if len(wheels) != 6:
+              raise SystemExit(f"Expected six Python wheels, found {len(wheels)}")
+          for wheel in wheels:
+              digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+              expected = f"{digest}  {wheel.name}\n".encode("ascii")
+              if wheel.with_suffix(".whl.sha256").read_bytes() != expected:
+                  raise SystemExit(f"Invalid SHA-256 sidecar for {wheel.name}")
       - name: Create GitHub release
         env:
           GH_REPO: ${{ github.repository }}

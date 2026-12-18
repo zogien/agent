@@ -34,6 +34,7 @@ EPOCH = (2026, 1, 1, 0, 0, 0)
 sys.path.insert(0, str(REPO / "scripts"))
 import agentcore_contract  # noqa: E402  (repository tooling; the wheel does not ship it)
 import agentcore_release  # noqa: E402
+import release_archive
 
 SUMMARY = "Embed the metacodes agent runtime (AgentCore C ABI) in Python"
 
@@ -98,7 +99,7 @@ def build(bundle: Path, out_dir: Path, tag_override: str = "", formal: bool = Fa
             "Name: %s" % PACKAGE,
             "Version: %s" % version,
             "Summary: %s" % SUMMARY,
-            "Home-page: https://github.com/metask-ai/metacodes",
+            "Home-page: https://github.com/zogien/agent",
             "Author: Metask Lab",
             "License: MIT",
             "Requires-Python: >=3.9",
@@ -127,6 +128,9 @@ def build(bundle: Path, out_dir: Path, tag_override: str = "", formal: bool = Fa
             info.external_attr = (0o100000 | mode) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, data)
+    if formal:
+        checksum = f"{release_archive.sha256_file(target)}  {target.name}\n"
+        target.with_suffix(".whl.sha256").write_bytes(checksum.encode("ascii"))
     return target
 
 
@@ -135,7 +139,7 @@ def main(argv=None) -> int:
     parser.add_argument("--bundle", required=True, type=Path, help="AgentCore bundle directory (holds manifest.json)")
     parser.add_argument("--out", required=True, type=Path, help="output directory for the wheel")
     parser.add_argument("--platform-tag", default="", help="override the wheel platform tag")
-    parser.add_argument("--release", action="store_true", help="formal release: refuse a development bundle")
+    parser.add_argument("--release", action="store_true", help="require a tagged fork bundle and write a SHA-256 sidecar")
     args = parser.parse_args(argv)
     print(build(args.bundle.resolve(), args.out, args.platform_tag, args.release))
     return 0

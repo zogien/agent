@@ -315,6 +315,10 @@ class PackageInputsTest(Tree):
         git(self.root, "tag", f"fork/v{version}")
         result = self.build(bundle, formal=True)
         self.assertEqual(result.name, f"metacodes-0.13.0+fork.2-py3-none-{TAG}.whl")
+        self.assertEqual(
+            result.with_suffix(".whl.sha256").read_bytes(),
+            f"{release_archive.sha256_file(result)}  {result.name}\n".encode("ascii"),
+        )
         (self.root / "LICENSE").write_text("changed", encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "clean bundle"):
             self.build(bundle, formal=True)
@@ -387,18 +391,74 @@ class NodeBundleTest(unittest.TestCase):
         self.assertIn("not the file its manifest pins", self.verify(tampered).stderr)
 
 
+class WheelPlatformTest(unittest.TestCase):
+    def test_wheel_platforms_distinguish_all_six_sdk_targets(self):
+        for architecture, mac, win in (("x86_64", "x86_64", "amd64"), ("aarch64", "arm64", "arm64")):
+            for os_name, abi, triple, expected in (
+                ("linux", "gnu", "linux.5.10...6.19-gnu.2.31", f"manylinux_2_31_{architecture}"),
+                ("macos", "none", "macos.13.0...15.6-none", f"macosx_13_0_{mac}"),
+                ("windows", "msvc", "windows.win10...win11_dt-msvc", f"win_{win}"),
+            ):
+                target = dict(architecture=architecture, os=os_name, abi=abi, zig_target=f"{architecture}-{triple}")
+                with self.subTest(target=target):
+                    self.assertEqual(build_wheel.platform_tag(target), expected)
+
+
 class ForkReleaseWorkflowTest(unittest.TestCase):
-    def test_release_publishes_the_pushed_fork_tag(self):
+    def setUp(self):
         try:
             import yaml
         except ImportError:  # requirements-dev.txt
             self.skipTest("PyYAML is not installed")
-        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
-        self.assertEqual(workflow.get("on", workflow.get(True)), {"push": {"tags": ["fork/v*-fork.*"]}})
-        steps = workflow["jobs"]["publish"]["steps"]
-        publish = next(step for step in steps if step.get("name") == "Create GitHub release")
+        self.workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        self.jobs = self.workflow["jobs"]
+        self.publish = self.jobs["publish"]["steps"]
+
+    def test_release_publishes_the_pushed_fork_tag(self):
+        self.assertEqual(self.workflow.get("on", self.workflow.get(True)), {"push": {"tags": ["fork/v*-fork.*"]}})
+        publish = next(step for step in self.publish if step.get("name") == "Create GitHub release")
         self.assertEqual(publish["env"]["RELEASE_TAG"], "${{ github.ref_name }}")
         self.assertIn('gh release create "$RELEASE_TAG" --verify-tag', publish["run"])
+
+    def test_release_keeps_wheels_out_of_the_npm_archive_inputs(self):
+        sdk = self.jobs["sdk"]["steps"]
+        build = next(step["run"] for step in sdk if "build_wheel.py" in step.get("run", ""))
+        self.assertIn("--release", build)
+        upload = next(step["with"] for step in sdk if step.get("with", {}).get("path") == "zig-out/wheels/")
+        name = upload["name"].replace("${{ matrix.target }}", "x86_64-linux-gnu")
+        self.assertEqual(upload["if-no-files-found"], "error")
+        downloads = [step["with"] for step in self.publish if "download-artifact" in step.get("uses", "")]
+        self.assertTrue(any(Path(name).match(item["pattern"]) and item["path"] == "dist" for item in downloads))
+        for step in self.jobs["pack-npm"]["steps"]:
+            if "download-artifact" in step.get("uses", ""):
+                self.assertFalse(Path(name).match(step["with"]["pattern"]))
+
+    def test_wheel_verification_rejects_missing_damaged_and_mispaired_files(self):
+        check = next(step for step in self.publish if step.get("working-directory") == "dist")
+        self.assertEqual(check["shell"], "python")
+        with tempfile.TemporaryDirectory() as tmp:
+            def verify():
+                return subprocess.run([sys.executable, "-I", "-c", check["run"]], cwd=tmp, capture_output=True)
+
+            for target in self.jobs["sdk"]["strategy"]["matrix"]["include"]:
+                wheel = Path(tmp) / f"metacodes-{target['target']}.whl"
+                wheel.write_bytes(wheel.name.encode())
+                checksum = f"{release_archive.sha256_file(wheel)}  {wheel.name}\n"
+                wheel.with_suffix(".whl.sha256").write_bytes(checksum.encode())
+            good = verify()
+            self.assertEqual(good.returncode, 0, good.stderr)
+            first, other, *_ = sorted(Path(tmp).glob("*.whl"))
+            sidecar = first.with_suffix(".whl.sha256")
+            original = sidecar.read_bytes()
+            sidecar.unlink()
+            self.assertNotEqual(verify().returncode, 0)
+            sidecar.write_bytes(other.with_suffix(".whl.sha256").read_bytes())
+            self.assertNotEqual(verify().returncode, 0)
+            sidecar.write_bytes(original)
+            first.write_bytes(b"corrupt")
+            self.assertNotEqual(verify().returncode, 0)
+            first.unlink()
+            self.assertNotEqual(verify().returncode, 0)
 
 
 class LockedBundleTest(unittest.TestCase):

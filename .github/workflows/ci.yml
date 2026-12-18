@@ -52,6 +52,9 @@ jobs:
         run: git tag "fork/v$(node -p "require('./sdk/node/package.json').version")"
       - name: Build SDK archive
         run: zig build archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
+      - name: Build Python wheel from the SDK
+        shell: bash
+        run: python sdk/python/build_wheel.py --release --bundle zig-out/agentcore/* --out zig-out/wheels
       - name: Link a Windows Debug consumer against the ReleaseSafe SDK
         if: matrix.target == 'x86_64-windows-msvc'
         shell: pwsh
@@ -74,24 +77,9 @@ jobs:
         env:
           METACODES_NODE_SDK_REQUIRE_LIB: '1'
         run: node --test sdk/node/test/metacodes.test.js
-      - name: Test the Python SDK with the built library
+      - name: Test the installed Python wheel
         if: ${{ !matrix.cross }}
-        shell: python
-        env:
-          METACODES_PY_SDK_REQUIRE_LIB: '1'
-          PYTHONPATH: sdk/python/src
-        run: |
-          import json
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          manifest_path, = Path("zig-out/agentcore").glob("*/manifest.json")
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-          library = manifest_path.parent / manifest["shared_library"]["path"]
-          os.environ["METACODES_AGENTCORE_LIB"] = str(library.resolve(strict=True))
-          subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "sdk/python/tests"], check=True)
+        run: python sdk/python/check_wheel.py zig-out/wheels
       - name: Build the ARM64 test harness
         if: matrix.cross
         run: zig build test:harness -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
@@ -103,6 +91,7 @@ jobs:
             sdk/node/prebuilds/win32-arm64/*.node
             sdk/node/prebuilds/win32-arm64/*.dll
             sdk/node/prebuilds/win32-arm64/*.exe
+            zig-out/wheels/*.whl
             zig-out/bin/mock_mcp_server.exe
             zig-out/agentcore/*/manifest.json
             zig-out/agentcore/*/bin/metacodes-kgd.exe
@@ -114,6 +103,7 @@ jobs:
         run: >-
           tar -cf zig-out/macos-arm64-bindings.tar
           sdk/node/prebuilds/darwin-arm64
+          zig-out/wheels/*.whl
           zig-out/bin/mock_mcp_server
           zig-out/agentcore/*/manifest.json
           zig-out/agentcore/*/bin/metacodes-kgd
@@ -141,12 +131,9 @@ jobs:
       - run: node --test sdk/node/test/metacodes.test.js
         env:
           METACODES_NODE_SDK_REQUIRE_LIB: '1'
-      - run: python3 -X faulthandler -m unittest discover -s sdk/python/tests
+      - name: Test the installed Python wheel
         if: ${{ !cancelled() && steps.bindings.outcome == 'success' }}
-        env:
-          METACODES_PY_SDK_REQUIRE_LIB: '1'
-          METACODES_AGENTCORE_LIB: ${{ github.workspace }}/sdk/node/prebuilds/darwin-arm64/libmetask_agentcore.dylib
-          PYTHONPATH: sdk/python/src
+        run: python3 sdk/python/check_wheel.py zig-out/wheels
 
   windows-arm64-tests:
     needs: sdk
@@ -160,12 +147,9 @@ jobs:
       - run: node --test sdk/node/test/metacodes.test.js
         env:
           METACODES_NODE_SDK_REQUIRE_LIB: '1'
-      - run: python -X faulthandler -m unittest discover -s sdk/python/tests
+      - name: Test the installed Python wheel
         if: ${{ !cancelled() && steps.bindings.outcome == 'success' }}
-        env:
-          METACODES_PY_SDK_REQUIRE_LIB: '1'
-          METACODES_AGENTCORE_LIB: ${{ github.workspace }}/sdk/node/prebuilds/win32-arm64/metask_agentcore.dll
-          PYTHONPATH: sdk/python/src
+        run: python sdk/python/check_wheel.py zig-out/wheels
 
   pack-npm:
     name: Pack and verify seven npm packages

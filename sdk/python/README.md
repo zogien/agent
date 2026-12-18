@@ -1,8 +1,33 @@
 # metacodes for Python
 
-Embed the [metacodes](https://github.com/metask-ai/metacodes) agent runtime in a
+Embed the [AgentCore](https://github.com/zogien/agent) runtime in a
 Python program. The package calls the AgentCore C ABI through `ctypes`: no
 compiler, no third-party dependencies, Python 3.9 or newer.
+
+## Install from GitHub Releases
+
+Download the `metacodes-…-py3-none-<platform>.whl` file and its
+`.whl.sha256` from the same [fork release](https://github.com/zogien/agent/releases).
+Choose the architecture of your Python interpreter.
+
+| Platform | x86-64 | ARM64 |
+| --- | --- | --- |
+| Linux (glibc 2.31+) | `manylinux_2_31_x86_64` | `manylinux_2_31_aarch64` |
+| macOS 13+ | `macosx_13_0_x86_64` | `macosx_13_0_arm64` |
+| Windows | `win_amd64` | `win_arm64` |
+
+For example, on Linux x86-64, run these commands in a directory containing
+only the selected wheel and its checksum, with your virtual environment active.
+
+```sh
+sha256sum --check metacodes-*.whl.sha256
+python -m pip install --no-index ./metacodes-*.whl
+```
+
+The wheel includes the native library and runtime tools. The fork tag
+`fork/vX.Y.Z-fork.N` maps to Python version `X.Y.Z+fork.N`.
+
+## Example
 
 ```python
 import metacodes
@@ -403,7 +428,7 @@ network, no API key. Without a library they skip, unless
 ## Status
 
 Experimental, like the AgentCore ABI it wraps: the package pins one exact ABI
-revision and follows it. Not yet published to PyPI; build the wheel as above.
+revision and follows it. The fork distributes wheels through GitHub Releases.
 The [coverage manifest](abi-coverage.json) records the remaining Python gaps.
 MCP needs a connector that retains connections across ctypes callbacks, handles
 cancellation and streams tool results. Manual compaction, skills and checkpoint

@@ -20,7 +20,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/metask-ai/metacodes"
+Homepage = "https://github.com/zogien/agent"
 
 [tool.setuptools.packages.find]
 where = ["src"]

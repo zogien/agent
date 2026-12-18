@@ -38,6 +38,18 @@ class KgServiceExecutableTest(unittest.TestCase):
         kgd = self.touch("_lib", KGD)
         self.assertEqual(metacodes.kg_service_executable(str(library)), str(kgd.resolve()))
 
+    @unittest.skipUnless(os.environ.get("METACODES_PY_SDK_TEST_INSTALLED") == "1", "requires an installed wheel")
+    def test_installed_wheel_loads_its_own_library_and_helpers(self) -> None:
+        package = Path(metacodes.__file__).resolve().parent
+        self.assertTrue(package.is_relative_to(Path(sys.prefix).resolve()))
+        self.assertEqual(_native.load().path.resolve(), package / "_lib" / _native._library_file_name())
+        self.assertEqual(metacodes.kg_service_executable(), str(package / "_lib" / KGD))
+        suffix = ".exe" if sys.platform == "win32" else ""
+        tools = ("_lib/rg", "_lib/metacodes-kgd", "_lib/metacodes-fs-helper", "vendor/tinykg/tinykg", "vendor/tinykg/tinykgd")
+        for tool in tools:
+            path = package / (tool + suffix)
+            self.assertTrue(path.is_file() and os.access(path, os.X_OK), path)
+
     def test_none_without_the_service_or_the_library(self) -> None:
         library = self.root / "lib" / _native._library_file_name()
         self.assertIsNone(metacodes.kg_service_executable(str(library)))
