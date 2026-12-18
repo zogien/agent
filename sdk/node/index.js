@@ -628,7 +628,7 @@ class Runtime {
     host.workspaceHome = path.resolve(options.workspaceHome || host.workspace);
     this._restores++;
     try {
-      const session = await restoreSnapshot(this._native, directory, host.workspaceHome, read => new Session(this, '', host, read));
+      const session = await restoreSnapshot(this._native, directory, read => new Session(this, '', host, read));
       this.sessions.add(session);
       return session;
     } finally { this._restores--; }
@@ -719,7 +719,6 @@ class Session {
     this._active = null;
     this._constraintCallbacks = new Map();
     this._nextConstraintId = 1;
-    this._workspaceHome = path.resolve(workspaceHome || workspace);
     this._exporting = false;
     this.restoreReport = null;
     const journal = ['ephemeral', 'durable_workspace'].indexOf(options.runJournalMode ?? 'ephemeral');

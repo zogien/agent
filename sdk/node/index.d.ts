@@ -284,6 +284,7 @@ export interface SessionDescription extends Record<string, unknown> {
   policy_generation: bigint;
   catalog_generation: bigint;
   conversation: { message_count: bigint; compact_boundary: bigint };
+  artifacts?: { root: string | null; earlier_root: string | null };
 }
 
 export interface CheckpointLimits {

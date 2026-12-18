@@ -134,13 +134,11 @@ async function referencedArtifacts(checkpoint) {
   return hashes;
 }
 
-function sessionParts(id) {
-  if (!SESSION_ID.test(id)) throw new Error('Invalid snapshot session ID');
-  return ['.metacodes', 'agentcore', 'sessions', id, 'tool-results', 'sha256'];
-}
+const CAS_PARTS = ['tool-results', 'sha256'];
 
 async function exportSnapshot(session, target, limits) {
-  const id = session.describe().session_id;
+  const { session_id: id, artifacts } = session.describe();
+  const stores = [artifacts?.root, artifacts?.earlier_root].filter(Boolean).map(dir => path.resolve(dir));
   const dest = path.resolve(target);
   return exclusive(session._native, dest + '.lock', async () => {
     await fsp.lstat(dest).then(() => { throw new Error('Snapshot destination already exists'); },
@@ -155,20 +153,23 @@ async function exportSnapshot(session, target, limits) {
       } finally { await file.close(); }
       const checkpoint = await transfer(binary, null, report.totalBytes);
       const blobs = [];
-      const source = await directory(session._workspaceHome, sessionParts(id)).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-      });
+      const present = new Set();
       const blobDir = await directory(stage, ['blobs'], true);
       let total = 0;
-      for (const name of source ? (await fsp.readdir(source)).sort() : []) {
-        const hash = name.endsWith('.blob') && name.slice(0, -5);
-        if (!hash || !DIGEST.test(hash)) continue;
-        const entry = await transfer(path.join(source, name), path.join(blobDir, name), Math.min(MAX_BLOB, MAX_STORE - total));
-        if (entry.sha256 !== hash) throw new Error('Artifact digest mismatch ' + name);
-        total += entry.size;
-        blobs.push(entry);
+      for (const store of stores) {
+        const source = await directory(store, CAS_PARTS).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        for (const name of source ? (await fsp.readdir(source)).sort() : []) {
+          const hash = name.endsWith('.blob') && name.slice(0, -5);
+          if (!hash || !DIGEST.test(hash) || present.has(hash)) continue;
+          const entry = await transfer(path.join(source, name), path.join(blobDir, name), Math.min(MAX_BLOB, MAX_STORE - total));
+          if (entry.sha256 !== hash) throw new Error('Artifact digest mismatch ' + name);
+          total += entry.size;
+          blobs.push(entry);
+          present.add(hash);
+        }
       }
-      const present = new Set(blobs.map(entry => entry.sha256));
       const missingArtifacts = [...await referencedArtifacts(binary)]
         .filter(hash => !present.has(hash)).sort().map(hash => 'sha256:' + hash);
       await fsp.writeFile(path.join(stage, 'manifest.json'), JSON.stringify({ version: 1, sessionId: id, checkpoint, blobs }), { flag: 'wx', mode: 0o600 });
@@ -183,42 +184,43 @@ function validate(entry, limit) {
       !Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > limit) throw new Error('Invalid snapshot manifest entry');
 }
 
-async function restoreSnapshot(native, source, home, createSession) {
-  const root = await fsp.realpath(source);
-  const manifest = await regular(path.join(root, 'manifest.json'), 16 * 1024 * 1024);
-  let data;
-  try { data = JSON.parse(await manifest.readFile('utf8')); }
-  finally { await manifest.close(); }
-  if (data.version !== 1 || typeof data.sessionId !== 'string' || !Array.isArray(data.blobs)) throw new Error('Invalid snapshot manifest');
-  const parts = sessionParts(data.sessionId);
-  validate(data.checkpoint, MAX_CHECKPOINT);
-  const hashes = new Set();
-  let total = 0;
-  for (const entry of data.blobs) {
-    validate(entry, Math.min(MAX_BLOB, MAX_STORE - total));
-    if (hashes.has(entry.sha256)) throw new Error('Duplicate artifact');
-    hashes.add(entry.sha256);
-    total += entry.size;
-  }
-  const blobs = await directory(root, ['blobs']);
-  const base = await directory(await fsp.realpath(home), parts.slice(0, 3), true);
-  return exclusive(native, path.join(base, data.sessionId + '.restore.lock'), async () => {
-    const stage = await fsp.mkdtemp(path.join(base, '.restore-'));
-    const installed = [];
-    let session;
+// Feeds the native restore exactly the manifest's bytes, then checks their digest.
+async function readSession(file, expected, createSession) {
+  const input = await regular(file, expected.size);
+  try {
+    const digest = createHash('sha256');
+    let size = 0;
+    const read = (buffer, length) => {
+      const count = fs.readSync(input.fd, buffer, 0, Math.min(length, expected.size - size));
+      digest.update(buffer.subarray(0, count));
+      size += count;
+      return count;
+    };
+    const session = createSession(read);
     try {
-      const binary = path.join(stage, 'checkpoint.bin');
-      await transfer(path.join(root, 'checkpoint.bin'), binary, data.checkpoint.size, data.checkpoint);
-      for (const entry of data.blobs) {
+      const rest = Buffer.allocUnsafe(65536);
+      while (read(rest, rest.length));
+      if (size !== expected.size || digest.digest('hex') !== expected.sha256) throw new Error('Snapshot integrity check failed');
+      return session;
+    } catch (error) {
+      session.close();
+      throw error;
+    }
+  } finally { await input.close(); }
+}
+
+async function installBlobs(native, store, source, entries) {
+  await fsp.mkdir(store, { recursive: true, mode: 0o700 });
+  return exclusive(native, store + '.restore.lock', async () => {
+    const stage = await fsp.mkdtemp(path.join(path.dirname(store), '.restore-'));
+    const installed = [];
+    try {
+      for (const entry of entries) {
         const name = entry.sha256 + '.blob';
-        await transfer(path.join(blobs, name), path.join(stage, name), entry.size, entry);
+        await transfer(path.join(source, name), path.join(stage, name), entry.size, entry);
       }
-      const input = await fsp.open(binary, 'r');
-      try { session = createSession((buffer, length) => fs.readSync(input.fd, buffer, 0, length)); }
-      finally { await input.close(); }
-      if (session.restoreReport.session_id !== data.sessionId) throw new Error('Checkpoint session ID mismatch');
-      const cas = await directory(base, parts.slice(3), true);
-      for (const entry of data.blobs) {
+      const cas = await directory(store, CAS_PARTS, true);
+      for (const entry of entries) {
         const name = entry.sha256 + '.blob';
         const dest = path.join(cas, name);
         try {
@@ -229,13 +231,45 @@ async function restoreSnapshot(native, source, home, createSession) {
           await transfer(dest, null, entry.size, entry);
         }
       }
-      return session;
     } catch (error) {
-      if (session) session.close();
       for (const file of installed) await fsp.unlink(file);
       throw error;
     } finally { await fsp.rm(stage, { recursive: true, force: true }); }
   });
+}
+
+async function restoreSnapshot(native, source, createSession) {
+  const root = await fsp.realpath(source);
+  const manifest = await regular(path.join(root, 'manifest.json'), 16 * 1024 * 1024);
+  let data;
+  try { data = JSON.parse(await manifest.readFile('utf8')); }
+  finally { await manifest.close(); }
+  if (data.version !== 1 || typeof data.sessionId !== 'string' || !Array.isArray(data.blobs)) throw new Error('Invalid snapshot manifest');
+  if (!SESSION_ID.test(data.sessionId)) throw new Error('Invalid snapshot session ID');
+  validate(data.checkpoint, MAX_CHECKPOINT);
+  const hashes = new Set();
+  let total = 0;
+  for (const entry of data.blobs) {
+    validate(entry, Math.min(MAX_BLOB, MAX_STORE - total));
+    if (hashes.has(entry.sha256)) throw new Error('Duplicate artifact');
+    hashes.add(entry.sha256);
+    total += entry.size;
+  }
+  const blobs = await directory(root, ['blobs']);
+  // Refuse a damaged snapshot before the native restore opens its logical Session.
+  await transfer(path.join(root, 'checkpoint.bin'), null, data.checkpoint.size, data.checkpoint);
+  for (const entry of data.blobs) await transfer(path.join(blobs, entry.sha256 + '.blob'), null, entry.size, entry);
+  const session = await readSession(path.join(root, 'checkpoint.bin'), data.checkpoint, createSession);
+  try {
+    if (session.restoreReport.session_id !== data.sessionId) throw new Error('Checkpoint session ID mismatch');
+    const store = session.describe().artifacts?.root;
+    if (store) await installBlobs(native, path.resolve(store), blobs, data.blobs);
+    else if (data.blobs.length) throw new Error('Restored session has no artifact store');
+    return session;
+  } catch (error) {
+    session.close();
+    throw error;
+  }
 }
 
 module.exports = { exportSnapshot, restoreSnapshot };

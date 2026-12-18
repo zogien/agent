@@ -1308,6 +1308,9 @@ class PythonSdkTest(unittest.TestCase):
             with metacodes.Runtime(tools=()) as runtime:
                 session = self.session(runtime, provider)
                 description = session.describe()
+                artifact_root = description["artifacts"]["root"].replace("\\", "/")
+                self.assertTrue(artifact_root.endswith("/agentcore/sessions/" + description["session_id"]), artifact_root)
+                self.assertIsNone(description["artifacts"]["earlier_root"])
                 self.assertEqual(session.list_tasks(), {"tasks": []})
                 self.assertEqual(session.list_jobs()["teamwork"], {"pending_run_id": None, "runs": []})
                 with self.assertRaises(metacodes.AgentCoreError) as refused:

@@ -635,6 +635,20 @@ test('checkpoint export ignores artifact receipts quoted in conversation text', 
   assert.deepEqual((await session.exportCheckpoint(path.join(workspace(t), 'snapshot'))).missingArtifacts, []);
 });
 
+// Runtime settings and METACODES_HOME are process-wide, so each case runs in its own process.
+for (const scenario of ['state-dir', 'metacodes-home', 'saved-session']) {
+  test('checkpoint artifacts follow the session state root: ' + scenario, { skip }, async t => {
+    const cwd = workspace(t);
+    const env = { ...process.env, HOME: cwd, USERPROFILE: cwd, CODEX_HOME: cwd,
+      CLAUDE_CONFIG_DIR: cwd, XDG_CONFIG_HOME: cwd, APPDATA: cwd, LOCALAPPDATA: cwd,
+      METACODES_AGENTCORE_LIB: metacodes.candidateLibraryPaths().find(p => fs.existsSync(p)) };
+    delete env.METACODES_HOME;
+    delete env.METACODES_SESSIONS_DIR;
+    if (scenario !== 'state-dir') fs.mkdirSync(env.METACODES_HOME = path.join(cwd, 'metacodes-home'));
+    await promisify(execFile)(process.execPath, [path.join(__dirname, 'fixtures/checkpoint-roots.js'), scenario], { cwd, env });
+  });
+}
+
 test('the Host selects a new session id', { skip }, async (t) => {
   const newSessionId = '1234567890abcdef12345678';
   const provider = await withProvider(t, [['text', 'selected']]);
