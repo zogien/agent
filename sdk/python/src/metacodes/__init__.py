@@ -48,7 +48,7 @@ from ._native import (
     permission_mode_code,
 )
 
-__version__ = "0.22.0+fork.1"
+__version__ = "0.22.0+fork.2"
 
 __all__ = [
     "ABI_REVISION",

@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.22.0-fork.2 — 2026-12-18
+
 ### Added
 
 - Zig 0.16 applications can depend directly on the installed
