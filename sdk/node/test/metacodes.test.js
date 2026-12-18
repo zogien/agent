@@ -1847,7 +1847,8 @@ test('a checkpoint lock left by an exited writer does not block a retry, but a l
   const held = path.join(parent, 'held');
   const holder = spawn(process.execPath, ['-e', `
     const { Runtime } = require(${JSON.stringify(require.resolve('..'))});
-    new Runtime({ tools: [] })._native.lockPath(${JSON.stringify(held + '.lock')});
+    // Keep the handle: its finalizer releases the lock when it is collected.
+    globalThis.lock = new Runtime({ tools: [] })._native.lockPath(${JSON.stringify(held + '.lock')});
     process.stdout.write('locked\\n');
     setInterval(() => {}, 1000);
   `], { stdio: ['ignore', 'pipe', 'inherit'] });
