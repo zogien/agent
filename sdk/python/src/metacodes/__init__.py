@@ -29,6 +29,7 @@ from ._client import (
     ToolContext,
     ToolError,
     UiRequest,
+    WebSearchBackend,
     stream_tool,
     tool,
 )
@@ -75,6 +76,7 @@ __all__ = [
     "ToolContext",
     "ToolError",
     "UiRequest",
+    "WebSearchBackend",
     "candidate_library_paths",
     "kg_service_executable",
     "stream_tool",

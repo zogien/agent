@@ -1015,9 +1015,7 @@
   "session_control.set_reasoning_effort": {
     "deferred": "The SDK exposes no host option for this ABI member."
   },
-  "session_control.set_route": {
-    "deferred": "The SDK exposes no host option for this ABI member."
-  },
+  "session_control.set_route": "Session.__init__.web_search",
   "session_create_config_v1.new_session_id": "Session.__init__.new_session_id",
   "session_create_config_v1.run_control_flags": {
     "deferred": "The SDK exposes no host option for this ABI member."

@@ -191,6 +191,13 @@ export interface ModelCapability {
   maxTokens?: number;
 }
 
+export interface WebSearchBackend {
+  baseUrl: string;
+  model?: string;
+  apiKey?: string;
+  authScheme?: string;
+}
+
 export interface SessionOptions {
   mcpSelection?: readonly McpSelector[];
   team?: TeamConfig;
@@ -222,6 +229,7 @@ export interface SessionOptions {
   ask?: string[];
   deny?: string[];
   modelCapabilities?: readonly ModelCapability[];
+  webSearch?: WebSearchBackend;
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
   uiTimeoutMs?: number;

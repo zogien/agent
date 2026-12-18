@@ -223,8 +223,10 @@ existing authenticated home state directory.
   `--verbose` sends the whole build output to the terminal instead, and
   passes `--verbose` on to a unit whose `install --help` names it
   (`install.ps1 -Verbose` does the same on Windows). For a published
-  release, `install.sh` prints only `downloading metacodes <version>...`;
-  the target and release base, a missing SDK, the note about a separate
+  release, `install.sh` prints only `downloading metacodes <version>...`
+  and, when stderr is a terminal, curl's progress bar (`wget
+  --show-progress` where wget has it) for the release and SDK archives, not
+  for `SHA256SUMS`; the target and release base, a missing SDK, the note about a separate
   state root and other launchers on PATH need `--verbose`. `install.ps1`
   prints only that a new terminal is needed when it added the install to the
   user PATH. The install is
