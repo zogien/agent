@@ -12,6 +12,71 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Changed
+
+- A `TaskBatch` sub-agent and a foreground `Task` sub-agent can call host
+  Tools; before, such a call failed as `unknown_tool` under every mode. They
+  decide as the Run does: under `auto` (code 3) and `bypass_permissions` (code
+  5, the SDKs' `full_access`) a host or MCP Tool call runs, and a call that
+  needs approval is asked of the Host by a single foreground sub-agent and
+  denied in a `TaskBatch` sub-agent or a foreground sub-agent running in
+  parallel with other calls. A background `Task` and a teammate cannot call a
+  host Tool: the call fails as `unknown_tool` (upstream #1626).
+
+### Fixed
+
+- A Metask Session whose route still names Messages for a model the gateway
+  now serves only on Chat Completions, for example one bound from a kept
+  model list older than the gateway, no longer fails on it. When a model
+  request of a Run on the sign-in gateway's Messages route is refused with
+  `unsupported_endpoint`, AgentCore lists the gateway's models once. If the
+  current list offers the model on Chat Completions and not on Messages, the
+  same request is sent once more to `<gateway>/v1/chat/completions` and the
+  rest of the Run goes there; after the Run the Session's route is that Chat
+  Completions route, with the Session's search backend (`web_search`) kept,
+  even when the retry there failed. A `notification` event says the Session
+  now sends the model to Chat Completions, and when the Session offered
+  `WebSearch` through Messages and has no search backend, it adds that
+  `WebSearch` is not available there and that a search backend brings it
+  back. A list the gateway does not give, a list that still offers the model
+  on Messages, or a refused retry ends the Run with the refusal, as before; a
+  Run retries at most once. A credential that is not the stored sign-in
+  token, a sub-agent's model and every other route are never moved. Known
+  gaps, which upstream plans to handle in 0.23.1: the retry on Chat
+  Completions does not ask the request gate; a Run can in rare cases be
+  reported `aborted`; a search backend on the gateway's origin without its
+  own `model` fails after the move; a refused move is tried again on every
+  Run; and a Skill's Run and compaction requests are not moved
+  (upstream #1571).
+- `session_control->set_route` without `dialect` on a Metask route (the
+  stored sign-in's gateway, the Metask key gateway, or a route with a stored
+  Metask catalog) now binds the `metask` dialect as `create` does, instead of
+  clearing it. The Node, Python and Zig SDKs' `webSearch` / `web_search`
+  option no longer drops the Session's Metask dialect and catalog, so
+  requests keep the catalog's `max_tokens` and the chosen effort. A `dialect`
+  the Host names is used as given, and `"dialect":{}` clears it
+  (upstream #1621).
+- With the `teamwork` preview, a teamwork seat or auditor check that started
+  while a Host Run was going no longer keeps that Run's permission decider and
+  uses it after the Run has freed it; seats and the auditor now decide through
+  the Session's own decider. The auditor now uses the permission mode the
+  Session had at `prepare`: a mode the Host sets after `prepare`, such as
+  `bypass_permissions`, no longer applies to the auditor's calls
+  (upstream #1623).
+
+### Migration
+
+- The upstream #1571 move does not go through `set_route`, so nothing reports
+  it to the Host except the `notification` event, and a Host's own copy of the
+  route still names Messages. A Host that calls `set_route` with that copy
+  moves the Session back to Messages, and the next refusal moves it again.
+  After the notification, read the route or `list_offers` again, or do not
+  set the old route back.
+- `session_control->set_route` without `dialect` on a Metask route now binds
+  the `metask` dialect instead of clearing it (upstream #1621). A Host that
+  called it without `dialect` to drop the dialect passes `"dialect":{}`
+  instead.
+
 ## 0.22.0-fork.2 — 2026-12-18
 
 ### Added
