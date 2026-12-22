@@ -30,6 +30,7 @@ from ._client import (
     ToolError,
     UiRequest,
     WebSearchBackend,
+    current_tool_context,
     stream_tool,
     tool,
 )
@@ -79,6 +80,7 @@ __all__ = [
     "WebSearchBackend",
     "candidate_library_paths",
     "kg_service_executable",
+    "current_tool_context",
     "stream_tool",
     "permission_mode_code",
     "tool",

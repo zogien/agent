@@ -20,8 +20,7 @@ comptime {
 // 是 packages/base 包声明的依赖;主构建经 base 包取 metacodes-base、platform 和同一个 hl 模块
 // (doc/BASE_PACKAGE.md)。tree-sitter 已于 2026-07-13 整体移除。
 var g_code_mod: ?*std.Build.Module = null;
-var g_formal_kernel_sha256: ?[]const u8 = null;
-var g_project_kernel_sha256: ?[]const u8 = null;
+var g_lean_kernel_sha256: ?[]const u8 = null;
 var g_sandbox_helper_install: ?*std.Build.Step = null;
 var g_sandbox_helper_path: ?[]const u8 = null;
 fn addHl(b: *std.Build, mod: *std.Build.Module) void {
@@ -55,7 +54,7 @@ fn codeModule(b: *std.Build) *std.Build.Module {
         code.addAfterIncludePath(b.path("packages/base/src/code/compat"));
         // The embedded engine and bridge are private implementation details;
         // AgentCore shared libraries export only their declared public ABI.
-        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-include", b.pathFromRoot("packages/base/src/code/quickjs_port.h") };
+        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-fno-sanitize=function", "-include", b.pathFromRoot("packages/base/src/code/quickjs_port.h") };
         code.addCSourceFiles(.{
             .root = quickjs,
             .files = &.{ "quickjs.c", "cutils.c", "dtoa.c", "libregexp.c", "libunicode.c" },
@@ -73,8 +72,7 @@ fn addProjectHarnessOptions(b: *std.Build, mod: *std.Build.Module, evaluation_sh
     if (slot.* == null) {
         const project_harness_options = b.addOptions();
         project_harness_options.addOption(bool, "evaluation_shadow", evaluation_shadow);
-        project_harness_options.addOption(?[]const u8, "formal_kernel_expected_sha256", g_formal_kernel_sha256);
-        project_harness_options.addOption(?[]const u8, "project_kernel_expected_sha256", g_project_kernel_sha256);
+        project_harness_options.addOption(?[]const u8, "lean_kernel_expected_sha256", g_lean_kernel_sha256);
         slot.* = project_harness_options.createModule();
     }
     mod.addImport("project_harness_build_options", slot.*.?);
@@ -216,6 +214,7 @@ pub fn addTestRunArtifact(
     // steps regardless, but state the doctrine here so a future caching change
     // cannot silently turn cached test binaries into stale green evidence.
     run.has_side_effects = true;
+    run.setEnvironmentVariable("METACODES_KG_AUTOSTART", "0");
     if (sourcePath(b, artifact.root_module)) |root| {
         run.setEnvironmentVariable("METACODES_TEST_ROOT", std.fs.path.dirnamePosix(root) orelse "");
     }
@@ -417,6 +416,10 @@ fn stageQuickJsSources(b: *std.Build) std.Build.LazyPath {
     return out;
 }
 
+fn shipsSandboxHelper(target: std.Target) bool {
+    return target.os.tag == .linux or target.os.tag == .macos;
+}
+
 pub fn parseJsonFile(b: *std.Build, comptime T: type, path: []const u8) T {
     const bytes = b.build_root.handle.readFileAlloc(b.graph.io, path, b.allocator, .limited(1024 * 1024)) catch |err|
         std.debug.panic("cannot read {s}: {t}", .{ path, err });
@@ -497,26 +500,21 @@ const StagedLeanKernel = struct {
 };
 
 pub const StagedLeanKernelArtifacts = struct {
-    formal_bin: std.Build.LazyPath,
-    formal_provenance: std.Build.LazyPath,
-    formal_receipt: std.Build.LazyPath,
-    project_bin: std.Build.LazyPath,
-    project_provenance: std.Build.LazyPath,
+    bin: std.Build.LazyPath,
+    provenance: std.Build.LazyPath,
+    receipt: std.Build.LazyPath,
 };
 
 pub const StagedLeanKernels = struct {
-    formal: ?StagedLeanKernel = null,
-    project: ?StagedLeanKernel = null,
+    kernel: ?StagedLeanKernel = null,
     artifacts: ?StagedLeanKernelArtifacts = null,
     unavailable_reason: ?[]const u8 = null,
 };
 
 fn wireLeanKernelTestInputs(run: *std.Build.Step.Run, staged: StagedLeanKernels) void {
-    for ([_]?StagedLeanKernel{ staged.formal, staged.project }) |maybe| {
-        const kernel = maybe orelse continue;
-        run.step.dependOn(kernel.install_step);
-        run.setEnvironmentVariable(kernel.path_variable, kernel.installed_path);
-    }
+    const kernel = staged.kernel orelse return;
+    run.step.dependOn(kernel.install_step);
+    run.setEnvironmentVariable(kernel.path_variable, kernel.installed_path);
 }
 
 /// The `lake` the kernel scripts run: `$LAKE`, else PATH, else elan's default
@@ -667,15 +665,10 @@ fn stageLeanKernels(
         // staged kernel inherits the failure instead of skipping.
         const env = &b.graph.environ_map;
         return .{
-            .formal = if (env.get("METACODES_TEST_FORMAL_KERNEL_PATH") != null) null else .{
+            .kernel = if (env.get("METACODES_TEST_LEAN_KERNEL_PATH") != null) null else .{
                 .install_step = fail,
                 .installed_path = "",
-                .path_variable = "METACODES_TEST_FORMAL_KERNEL_PATH",
-            },
-            .project = if (env.get("METACODES_TEST_PROJECT_KERNEL_PATH") != null) null else .{
-                .install_step = fail,
-                .installed_path = "",
-                .path_variable = "METACODES_TEST_PROJECT_KERNEL_PATH",
+                .path_variable = "METACODES_TEST_LEAN_KERNEL_PATH",
             },
             .unavailable_reason = reason,
         };
@@ -683,54 +676,33 @@ fn stageLeanKernels(
     const lake = findLake(b).?;
     const bash = findBash(b).?;
     const dir: std.Build.InstallDir = .{ .custom = "libexec/metacodes" };
-    // The executable resolves `<prefix>/libexec/metacodes/<kernel>[.exe]`
-    // (packages/base/src/util/toolchain.zig); the scripts run under Git Bash on Windows.
     const exe_suffix = if (target.result.os.tag == .windows) ".exe" else "";
-    const formal_name = b.fmt("metacodes-formal-kernel{s}", .{exe_suffix});
-    const project_name = b.fmt("metacodes-project-kernel{s}", .{exe_suffix});
+    const kernel_name = b.fmt("metacodes-lean-kernel{s}", .{exe_suffix});
 
-    const formal = addKernelScript(b, bash, "build formal kernel", "lean-formal-kernel", "scripts/build-formal-kernel.sh", lake);
-    const formal_bin = formal.addOutputFileArg(formal_name);
-    const formal_provenance = formal.addOutputFileArg(b.fmt("{s}.provenance.json", .{formal_name}));
-    const formal_receipt = formal.addOutputFileArg(b.fmt("{s}.build-receipt.json", .{formal_name}));
-    addLeanSourceInputs(b, formal);
+    const kernel = addKernelScript(b, bash, "build lean kernel", "lean-kernel", "scripts/build-lean-kernel.sh", lake);
+    const kernel_bin = kernel.addOutputFileArg(kernel_name);
+    const kernel_provenance = kernel.addOutputFileArg(b.fmt("{s}.provenance.json", .{kernel_name}));
+    const kernel_receipt = kernel.addOutputFileArg(b.fmt("{s}.build-receipt.json", .{kernel_name}));
+    addLeanSourceInputs(b, kernel);
 
-    const project = addKernelScript(b, bash, "build project kernel", "lean-project-kernel", "scripts/build-project-harness-kernel.sh", lake);
-    const project_bin = project.addOutputFileArg(project_name);
-    const project_provenance = project.addOutputFileArg(b.fmt("{s}.provenance.json", .{project_name}));
-    addLeanSourceInputs(b, project);
-    // Both scripts drive Lake in the same control-plane/lean/.lake.
-    project.step.dependOn(&formal.step);
-
-    const install_formal = b.addInstallFileWithDir(formal_bin, dir, formal_name);
-    const install_formal_provenance = b.addInstallFileWithDir(formal_provenance, dir, b.fmt("{s}.provenance.json", .{formal_name}));
-    const install_formal_receipt = b.addInstallFileWithDir(formal_receipt, dir, b.fmt("{s}.build-receipt.json", .{formal_name}));
-    install_formal.step.dependOn(&install_formal_provenance.step);
-    install_formal.step.dependOn(&install_formal_receipt.step);
-    const install_project = b.addInstallFileWithDir(project_bin, dir, project_name);
-    const install_project_provenance = b.addInstallFileWithDir(project_provenance, dir, b.fmt("{s}.provenance.json", .{project_name}));
-    install_project.step.dependOn(&install_project_provenance.step);
-    stage_step.dependOn(&install_formal.step);
-    stage_step.dependOn(&install_project.step);
+    const install_kernel = b.addInstallFileWithDir(kernel_bin, dir, kernel_name);
+    const install_provenance = b.addInstallFileWithDir(kernel_provenance, dir, b.fmt("{s}.provenance.json", .{kernel_name}));
+    const install_receipt = b.addInstallFileWithDir(kernel_receipt, dir, b.fmt("{s}.build-receipt.json", .{kernel_name}));
+    install_kernel.step.dependOn(&install_provenance.step);
+    install_kernel.step.dependOn(&install_receipt.step);
+    stage_step.dependOn(&install_kernel.step);
 
     const env = &b.graph.environ_map;
     return .{
-        .formal = if (env.get("METACODES_TEST_FORMAL_KERNEL_PATH") != null) null else .{
-            .install_step = &install_formal.step,
-            .installed_path = b.getInstallPath(dir, formal_name),
-            .path_variable = "METACODES_TEST_FORMAL_KERNEL_PATH",
-        },
-        .project = if (env.get("METACODES_TEST_PROJECT_KERNEL_PATH") != null) null else .{
-            .install_step = &install_project.step,
-            .installed_path = b.getInstallPath(dir, project_name),
-            .path_variable = "METACODES_TEST_PROJECT_KERNEL_PATH",
+        .kernel = if (env.get("METACODES_TEST_LEAN_KERNEL_PATH") != null) null else .{
+            .install_step = &install_kernel.step,
+            .installed_path = b.getInstallPath(dir, kernel_name),
+            .path_variable = "METACODES_TEST_LEAN_KERNEL_PATH",
         },
         .artifacts = .{
-            .formal_bin = formal_bin,
-            .formal_provenance = formal_provenance,
-            .formal_receipt = formal_receipt,
-            .project_bin = project_bin,
-            .project_provenance = project_provenance,
+            .bin = kernel_bin,
+            .provenance = kernel_provenance,
+            .receipt = kernel_receipt,
         },
     };
 }
@@ -738,6 +710,8 @@ fn stageLeanKernels(
 const aggregate_test_exclusions = [_][]const u8{
     // Has a dedicated ABI artifact/consumer gate with a different module graph.
     "component/agentcore_abi_test.zig",
+    // Dedicated AgentCore ABI DNS-abort L2 test (imports agentcore-abi + agentcore-sdk + metacodes-core).
+    "component/agentcore_dns_abort_test.zig",
     // Consumes AgentCore wrapper modules (session_budget/mcp_session/
     // model_skill_tool) through metacodes-core (lib.zig root). The aggregate
     // suite imports cc (main.zig root); one compilation cannot own the same
@@ -879,6 +853,9 @@ pub fn createAgentCoreAbiModule(b: *std.Build, options: AgentCoreAbiModuleOption
     addAgentCorePackages(b, mod);
     mod.addImport("metask_agentcore_types", options.types_mod);
     mod.addImport("metask_agentcore_protocol", options.protocol_mod);
+    const abi_options = b.addOptions();
+    abi_options.addOption(bool, "export_entry", true);
+    mod.addOptions("agentcore_abi_options", abi_options);
     if (options.target.result.os.tag == .windows)
         mod.linkSystemLibrary("advapi32", .{ .use_pkg_config = .no });
     if (options.target.result.os.tag == .windows and options.target.result.abi == .msvc)
@@ -1072,12 +1049,9 @@ pub fn build(b: *std.Build) void {
     });
     const target_was_explicit = b.user_input_options.contains("target");
     const optimize = b.standardOptimizeOption(.{});
-    g_formal_kernel_sha256 = b.option([]const u8, "formal-kernel-sha256", "SHA-256 of the adjacent formal governance kernel");
-    if (g_formal_kernel_sha256) |value| if (!isLowerSha256(value))
-        @panic("-Dformal-kernel-sha256 must be 64 lowercase hex characters");
-    g_project_kernel_sha256 = b.option([]const u8, "project-kernel-sha256", "SHA-256 of the adjacent project governance kernel");
-    if (g_project_kernel_sha256) |value| if (!isLowerSha256(value))
-        @panic("-Dproject-kernel-sha256 must be 64 lowercase hex characters");
+    g_lean_kernel_sha256 = b.option([]const u8, "lean-kernel-sha256", "SHA-256 of the adjacent Lean governance kernel");
+    if (g_lean_kernel_sha256) |value| if (!isLowerSha256(value))
+        @panic("-Dlean-kernel-sha256 must be 64 lowercase hex characters");
     // TinyKG source remains outside the Metacodes graph. Normal builds select a
     // checked-in, manifest-pinned target binary. A maintainer may override it
     // with an absolute path plus digest. Native staging validates version and a
@@ -1093,23 +1067,29 @@ pub fn build(b: *std.Build) void {
     // A small trusted executor opens native tool files inside the platform
     // sandbox and passes the resulting fd back. Library hosts receive the
     // same helper in their bundle; neither path depends on Python or PATH.
-    const sandbox_helper_mod = b.createModule(.{
-        .root_source_file = b.path("packages/guard/src/sandbox_helper_root.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-        .link_libc = true,
-    });
-    addPackageFileImports(b, sandbox_helper_mod, "guard");
-    const sandbox_helper_exe = b.addExecutable(.{
-        .name = "metacodes-fs-helper",
-        .root_module = sandbox_helper_mod,
-    });
-    sandbox_helper_exe.link_data_sections = needsCoffTlsDataSections(target.result);
-    const install_sandbox_helper = b.addInstallArtifact(sandbox_helper_exe, .{ .pdb_dir = .disabled });
-    g_sandbox_helper_install = &install_sandbox_helper.step;
-    g_sandbox_helper_path = b.getInstallPath(.bin, sandbox_helper_exe.out_filename);
-    const sandbox_helper_step = b.step("sandbox:helper", "Build and install the native filesystem sandbox helper");
-    sandbox_helper_step.dependOn(&install_sandbox_helper.step);
+    const sandbox_helper_step = b.step("sandbox:helper", "Build and install the native filesystem sandbox helper (Linux and macOS)");
+    const sandbox_helper_exe: ?*std.Build.Step.Compile = if (shipsSandboxHelper(target.result)) helper: {
+        const sandbox_helper_mod = b.createModule(.{
+            .root_source_file = b.path("packages/guard/src/sandbox_helper_root.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+            .strip = true,
+        });
+        addPackageFileImports(b, sandbox_helper_mod, "guard");
+        const exe_helper = b.addExecutable(.{
+            .name = "metacodes-fs-helper",
+            .root_module = sandbox_helper_mod,
+        });
+        const install_sandbox_helper = b.addInstallArtifact(exe_helper, .{ .pdb_dir = .disabled });
+        g_sandbox_helper_install = &install_sandbox_helper.step;
+        g_sandbox_helper_path = b.getInstallPath(.bin, exe_helper.out_filename);
+        sandbox_helper_step.dependOn(&install_sandbox_helper.step);
+        break :helper exe_helper;
+    } else helper: {
+        sandbox_helper_step.dependOn(&b.addFail("the filesystem sandbox helper is built only for Linux and macOS").step);
+        break :helper null;
+    };
 
     var staged_tinykg: ?StagedTinyKg = null;
     var staged_tinykgd: ?StagedTinyKgd = null;
@@ -1349,7 +1329,7 @@ pub fn build(b: *std.Build) void {
 
     // replay_server 二进制(Stage 7):从 cassette 起 mock,供 e2e replay。测试专用。
     // 三端可编:曾经的三个 Windows blocker 已清(socket server→platform/net、
-    // args→iterateAllocator、cassette 文件 IO→pfs)。TTY ui_tools 用例依赖它。
+    // args→iterateAllocator、cassette 文件 IO→pfs)。
     const replay_mod = b.createModule(.{
         .root_source_file = b.path("tests/_harness/replay_server.zig"),
         .target = target,
@@ -1542,7 +1522,7 @@ pub fn build(b: *std.Build) void {
     const provider_test_step = b.step("test:provider", "Test the provider offer kernel in isolation (issue #16)");
     provider_test_step.dependOn(&addTestRunArtifact(b, provider_test).step);
 
-    // subsystem:boundary —— the provider kernel, the picker and the MCP client
+    // subsystem:boundary —— the provider kernel and the MCP client
     // may import only what their doc comments say, and so may every file they
     // reach; nothing metacodes-core reaches from `src/lib.zig` may import the
     // application side beyond a baseline that only shrinks (#448), and no
@@ -1570,7 +1550,7 @@ pub fn build(b: *std.Build) void {
     });
     const subsystem_boundary_step = b.step(
         "subsystem:boundary",
-        "Enforce the provider, picker, MCP client, metacodes-core and host import boundaries (#16, #405, #445, #448)",
+        "Enforce the provider, MCP client, metacodes-core and host import boundaries (#16, #405, #445, #448)",
     );
     subsystem_boundary_step.dependOn(&subsystem_boundary_run.step);
     subsystem_boundary_step.dependOn(&addTestRunArtifact(b, subsystem_boundary_unit).step);
@@ -1751,6 +1731,7 @@ pub fn build(b: *std.Build) void {
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
+    const windows_path_env_test_cmd = checks_outputs.windows_path_env_test_cmd;
     const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "packages", "tests" }, .check = true });
     const gate_coverage = if (@import("builtin").os.tag == .windows)
         b.addSystemCommand(&.{ "cmd", "/C", "echo scripts/test_coverage_audit.sh is bash-only; skipped on Windows" })
@@ -1792,6 +1773,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
+    gate_static_step.dependOn(&windows_path_env_test_cmd.step);
     gate_static_step.dependOn(&gate_diff_check.step);
     const update_contract = b.option(bool, "update-contract", "test:contract: rewrite the snapshots under tests/contract instead of comparing") orelse false;
     const contract_step = b.step("test:contract", "Compare the external contracts with their snapshots under tests/contract: ABI, Zig API, provider requests, events, on-disk formats");
@@ -2073,6 +2055,29 @@ pub fn build(b: *std.Build) void {
     agentcore_package_test_step.dependOn(&dispatcher_metadata_run.step);
     units_test_step.dependOn(&dispatcher_metadata_run.step);
 
+    const agentcore_dns_abort_mod = b.createModule(.{
+        .root_source_file = b.path("tests/component/agentcore_dns_abort_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    agentcore_dns_abort_mod.addImport("harness", test_harness_mod);
+    agentcore_dns_abort_mod.addImport("metacodes-core", core_mod);
+    agentcore_dns_abort_mod.addImport("agentcore-abi", agentcore_abi_test_mod);
+    agentcore_dns_abort_mod.addImport("agentcore-sdk", agentcore_outputs.agentcore_sdk_mod);
+    addPlatform(b, agentcore_dns_abort_mod);
+    const agentcore_dns_abort_test = addRecordedTest(b, .{
+        .name = "agentcore-dns-abort",
+        .root_module = agentcore_dns_abort_mod,
+        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+    });
+    const agentcore_dns_abort_run = addTestRunArtifact(b, agentcore_dns_abort_test);
+    agentcore.isolateHome(agentcore_dns_abort_run, "agentcore-dns-abort");
+    const agentcore_dns_abort_step = b.step("test:agentcore-dns-abort", "Run the AgentCore ABI DNS-abort cancellation L2 suite");
+    agentcore_dns_abort_step.dependOn(&agentcore_dns_abort_run.step);
+    agentcore_package_test_step.dependOn(&agentcore_dns_abort_run.step);
+    units_test_step.dependOn(&agentcore_dns_abort_run.step);
+
     // Focused Skill Runtime gate. Keep this work independently
     // runnable instead of forcing every unrelated spike/component artifact
     // through the broad `test` graph.
@@ -2135,6 +2140,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/capability_gate_test.zig",
         "tests/component/compact_summary_test.zig",
         "tests/component/compound_perm_test.zig",
+        "tests/component/credential_read_masking_test.zig",
         "tests/component/connection_keepalive_test.zig",
         "tests/component/diagnostics_test.zig",
         "tests/component/dialect_matrix_test.zig",
@@ -2158,6 +2164,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/schema_validation_test.zig",
         "tests/component/sealed_publication_test.zig",
         "tests/component/self_evolution_test.zig",
+        "tests/component/session_autotitle_test.zig",
         "tests/component/skill_fileref_test.zig",
         "tests/component/stream_retry_test.zig",
         "tests/component/subagent_agentdef_fields_test.zig",

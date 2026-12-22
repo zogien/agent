@@ -12,6 +12,45 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- ABI revision 36: a background sub-agent (`Task` or `Agent` with
+  `run_in_background`) can call the Session's Host tools, and so can one that
+  a model-invoked or forked Skill starts. The Session's callback flag
+  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4; `CALLBACK_FLAGS_ALL` is now 7)
+  turns this on. The callback may run after the Run that started the job has
+  returned; it carries that Run's `run_id` and the job's id in the new
+  `RunContextV1.job_id`. A call that needs approval is denied without asking
+  the Host. The job ends `failed` when a Host tool returns `HOST_FATAL`, and
+  the Session is poisoned. Destroying the Session or calling `stop_all` from
+  such a callback returns `BUSY` (upstream #1642).
+- A `destroy` or `stop_all` admitted while a background job is starting or
+  running calls `on_event` with
+  `{"background_host_calls_closing":{"reason":"destroy"}}` (or
+  `"stop_background"`) on the calling thread, after it aborts the background
+  jobs and before it waits for their threads (upstream #1642).
+- Python: the `Session` takes `background_host_tools`, default `True`, and
+  `metacodes.current_tool_context()` returns the `ToolContext` of the handler
+  running on the thread. `ToolContext` has a new `job_id`, `None` on the
+  Run's own path.
+- Node: the Session option `backgroundHostTools` defaults to `true`, and a
+  handler's context has a new `jobId`, `null` on the Run's own path. Aborting
+  a Run leaves a background sub-agent's Host calls pending, and
+  `abortOnTimeout` fails only the background call that timed out. `close`,
+  `closeAsync`, `stopBackgroundWork` and `stopBackgroundWorkAsync` answer the
+  background calls still waiting for a handler and abort their `signal`.
+- A Run whose route leaves out some of the `set_run_policy`
+  `request_overrides` delivers one `request_overrides_unsent` event before its
+  first provider request: `{"fields":[...],"protocol":"...","message":"..."}`.
+  `fields` names which of `temperature`, `top_p`, `prompt_cache_key`,
+  `parallel_tool_calls` and `response_format` the requests go without. A
+  Session reports a set again only after it changed. Before, these overrides
+  were left out without a word (upstream #1686).
+- A permission request for an MCP tool carries the server's name in
+  `tool.server`, and one for a command that writes a stored password to a file
+  or exports a keychain carries `"reason":"credential_to_file"`
+  (upstream #1659).
+
 ### Changed
 
 - A `TaskBatch` sub-agent and a foreground `Task` sub-agent can call host
@@ -20,8 +59,34 @@ must do about it under `### Migration`.
   5, the SDKs' `full_access`) a host or MCP Tool call runs, and a call that
   needs approval is asked of the Host by a single foreground sub-agent and
   denied in a `TaskBatch` sub-agent or a foreground sub-agent running in
-  parallel with other calls. A background `Task` and a teammate cannot call a
-  host Tool: the call fails as `unknown_tool` (upstream #1626).
+  parallel with other calls. A teammate cannot call a host Tool: the call
+  fails as `unknown_tool` (upstream #1626).
+- Sub-agents (`Task`, `Agent`, `TaskBatch`, in the foreground and in the
+  background) use the `web_search` backend `set_route` gives a Session. On any
+  route they offer `WebSearch` and search at the backend with its key, or with
+  the route's credential when it has none. A backend without `model` searches
+  with the sub-agent's `model` override when it has one, otherwise with the
+  Session's model. Before, a sub-agent on an OpenAI, Gemini or Bedrock route
+  had no `WebSearch`, and one on an Anthropic route searched on the route
+  itself (upstream #1641).
+- Session create, restore, `initialize` and `set_route` refuse a `base_url`
+  whose path ends in another protocol's endpoint than the selected provider
+  and protocol use, for example an OpenAI Responses Session with
+  `…/v1/chat/completions`. Create, restore and `initialize` return
+  `INVALID_ARGUMENT` with a diagnostic naming both protocols and create no
+  Session; `set_route` returns `INVALID_ARGUMENT` with
+  `{"error":"invalid_base_url","base_url":…,"problem":"protocol_mismatch"}`
+  and the Session keeps its route. Before, the request went out as given. A
+  `base_url` without an endpoint path is used as before (upstream #1682).
+- The Zig SDK's `PermissionMode.parseName` accepts `full_access` and
+  `full-access`, as the kernel and the Python, Node and Rust SDKs do
+  (upstream #1644).
+
+### Removed
+
+- The Windows bundle, and with it the Windows npm platform package, no longer
+  carries `bin/metacodes-fs-helper.exe`; nothing on Windows ever ran it
+  (upstream #1637).
 
 ### Fixed
 
@@ -63,9 +128,83 @@ must do about it under `### Migration`.
   Session had at `prepare`: a mode the Host sets after `prepare`, such as
   `bypass_permissions`, no longer applies to the auditor's calls
   (upstream #1623).
+- A foreground sub-agent, a speculative prefetch or an internal tool check no
+  longer leaves a permission receipt in the parent Run. Before, a sub-agent
+  that reused a parent `tool_call_id`, a forked Skill that started a `Task`,
+  or an aborted stream could poison the Session with `STATUS_INTERNAL_ERROR`
+  (upstream #1598).
+- `session_abort` while a model request is still resolving DNS or connecting
+  ends the Run promptly with `STOP_ABORTED` on every provider route, without
+  waiting for the OS resolver, retrying or poisoning the Session
+  (upstream #1285).
+- A tool call whose `tool_call_id` is empty or longer than 1024 bytes is
+  refused before any permission check. The model receives a recoverable
+  `invalid_args` error and the Run continues; before, the Session could be
+  poisoned (upstream #1585).
+- Permission path rules (`Read(...)`, `Edit(...)`, `Write(...)`) and the
+  `acceptEdits` working-directory boundary follow symbolic links and Windows
+  junctions by physical path, and fail closed on a dangling link or a path
+  that cannot be resolved (upstream #1567).
+- A PreToolUse hook that gives no complete verdict blocks the tool call: it
+  times out, its shell cannot be started, its output passes 4 KB, or the Run
+  is stopped while it runs. Before, the call went ahead. A `notification`
+  event names the hook and the cause, and a hook's time limit starts when its
+  command starts (upstream #1676).
+- A Bash or Monitor call that reads a stored password no longer asks in full
+  access, and its output is hidden from the Host, the transcript and the
+  tool-result artifacts in every permission mode. A call that writes a stored
+  password to a file or exports a keychain asks in every mode, full access
+  included, and cannot be made "always allow" (upstream #1659).
+- With the `teamwork` preview, seats and the completion auditor check path
+  rules and file grants against each seat's own worktree, never inherit the
+  lead Session's additional directories and never prompt the Host
+  (upstream #1622).
+- `set_run_policy` reports a sub-agent registry failure instead of swallowing
+  it, and then changes neither the Session policy nor the registry. A call
+  that changes `request_overrides` after `jobs->stop_all` returns
+  `STATUS_INVALID_STATE` (upstream #1570).
+- `auth.begin_login` with `method: "stored_session"` returns `STATUS_OK` at
+  once and fetches the gateway's model list on a library thread when none is
+  cached, instead of refusing with `STATUS_INVALID_STATE`. Wait with
+  `poll_login`, cancel with `cancel_login` (upstream #1620, #1624).
+- `set_route` zeroes the memory its JSON was parsed into, so copies of the
+  route's and search backend's keys are not left in freed memory, and a
+  replaced route no longer leaves dangling auth header names
+  (upstream #1588, #1589).
+- `transcript->list_sessions` and `resolve_session_id` title a session with
+  the first text the user typed instead of the rendered context blocks or a
+  Skill's invocation record (upstream #1690).
+- Bash `file_changes` no longer reports `lost: true` in development builds
+  when `PATH` has no `rg` or `RG_BIN` is a relative path (upstream #1592).
 
 ### Migration
 
+- ABI revision 36. `metask_agentcore_run_context_v1` stays 56 bytes, but its
+  last 16 bytes were `reserved[2]` and are now the `job_id` `bytes_view`.
+  Rebuild against the revision-36 header, bindings and SDK; a revision-35
+  library is refused at discovery.
+- Without `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` a background sub-agent is no
+  longer offered the Host tools. A Zig, C or Rust Host that wants them sets
+  the flag in `SessionCallbacksV1.flags`. Python and Node set it by default;
+  opt out with `background_host_tools=False` or `backgroundHostTools: false`.
+- A Host tool that checks `RunContextV1` for identity accepts a non-empty
+  `job_id`, a background sub-agent's call; an empty one is the Run's own path.
+- A Host whose callback thread blocks until `destroy` or `stop_all` returns
+  answers its pending background Host calls on
+  `background_host_calls_closing`. The Python and Node SDKs need no change.
+- Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
+- A Host that passes a full endpoint in `base_url` makes it agree with the
+  protocol it selects, or passes one without an endpoint path. A `set_route`
+  refusal with `"problem":"protocol_mismatch"` is a route to correct, not a
+  malformed URL.
+- A Host that shows the request overrides it set shows
+  `request_overrides_unsent.message`, so its user knows the route does not
+  carry them.
+- A Host that shows permission requests shows `reason` when present and offers
+  no "always allow" for `credential_to_file`; it names an MCP tool
+  `mcp__<server>__<name>` from `tool.server` and `tool.name`.
+- The result of a command that reads a stored password is a note saying the
+  output is hidden, not the output.
 - The upstream #1571 move does not go through `set_route`, so nothing reports
   it to the Host except the `notification` event, and a Host's own copy of the
   route still names Messages. A Host that calls `set_route` with that copy

@@ -16,4 +16,5 @@ pub const installed_files = [_]InstalledFile{
     .{ .source = "sdk/rust/src/lib.rs", .bundle_path = "bindings/rust/src/lib.rs" },
     .{ .source = "sdk/rust/src/raw.rs", .bundle_path = "bindings/rust/src/raw.rs" },
     .{ .source = "sdk/rust/examples/link_probe.rs", .bundle_path = "bindings/rust/examples/link_probe.rs" },
+    .{ .source = "sdk/rust/tests/background_host.rs", .bundle_path = "bindings/rust/tests/background_host.rs" },
 };

@@ -28,12 +28,15 @@ The API key comes from `api_key=`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `base_url=` is the full endpoint; empty means the
 provider's official one. An OpenAI-compatible server is addressed with
-`provider="openai"` and its full URL.
+`provider="openai"` and its full URL. A `base_url` ending in another
+protocol's endpoint path than the one `provider` and `openai_protocol` select,
+such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises
+`AgentCoreError` (`INVALID_ARGUMENT`) whose diagnostic names both protocols.
 
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
-with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 35.
+with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 36.
 
 Set `metacodes.Runtime(progress_updates=True)` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -142,10 +145,9 @@ model and credential; on another origin both are required. `auth_scheme`
 takes the values `set_route`'s `auth_scheme` takes; without it an own key is
 sent as `authorization: Bearer`. The Session passes it to AgentCore with
 `set_route` right after creation, so it needs `api_key`.
-`describe()["web_search"]` reports it without the key. Sub-agents do not use
-the backend yet: on an Anthropic route they still search on that route, and on
-any other route they have no `WebSearch`; a later release gives them the
-backend.
+`describe()["web_search"]` reports it without the key. Sub-agents (`Task`,
+`Agent`, `TaskBatch`) search at the same backend; without `model` they search
+with their own model.
 
 ```python
 session = runtime.session(
@@ -222,6 +224,12 @@ listener can redraw a board from `event["teamwork_snapshot"]` on startup or
 `event["teamwork_event"]["snapshot"]` after a change. Call
 `session.poll_events()` while idle to deliver worker changes in order.
 
+A Python tool handler can ask who it is serving with
+`metacodes.current_tool_context()`: a `ToolContext` with `session_id`, `run_id`
+and `job_id`. `job_id` is the background sub-agent job that made the call, and
+`None` for a call on the Run's own path. A background sub-agent's call needs
+the Session's `background_host_tools=True` (the default).
+
 `session.run(prompt, on_event=callback)` delivers the same events to a
 callback. `RunResult.text` is the final answer rebuilt from the
 `output_segment_*` events (commentary and discarded output are excluded); the
@@ -287,9 +295,18 @@ that showed output the run tells you what to take back: the attempt's
 `{"index", "turn", "group", "bytes"}` names the thinking shown while that
 segment was open, and a `retry_notice` follows before a short wait.
 
+`session.set_run_policy({"request_overrides": {...}})` sets `temperature`,
+`top_p`, `prompt_cache_key`, `parallel_tool_calls` and `response_format`. Those
+the Session's route leaves out (Anthropic Messages takes none of them) are named
+once, before the next run's first request, in a `request_overrides_unsent`
+event `{"fields", "protocol", "message"}`; it comes again only when that set
+changes. Event tags this package does not know reach `on_event` unchanged.
+
 `session.close()`, and leaving a `with` block, aborts a run that is still going
 and waits for it first. That includes a `stream()` the loop stopped early with
-`break`.
+`break`. A background sub-agent's Host tool call can still be running after its
+Run returned; `close()` waits for that call to return as well, and a Host call
+that never returns keeps it waiting.
 
 Abort is cooperative, so a tool or `on_ui_request` that blocks keeps
 `close()` waiting too. An `on_ui_request` waiting for the thread that is

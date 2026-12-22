@@ -3,7 +3,6 @@
 //! 字段（全部可选，缺失用默认）：
 //!   {
 //!     "model": "claude-sonnet-4-20250514",
-//!     "permission_mode": "prompt",
 //!     "max_turns": 50,
 //!     "verbose": false,
 //!     "no_theme": false
@@ -15,6 +14,9 @@
 const std = @import("std");
 const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
 const pfs = @import("platform").fs;
+const ppaths = @import("platform").paths;
+const log = @import("metacodes-base").util.log;
+const session_autotitle = @import("session_autotitle.zig");
 const util_json = @import("metacodes-base").util.json;
 const json_merge = @import("metacodes-base").util.json_merge;
 const Features = @import("metacodes-ai").preview.Features;
@@ -22,15 +24,14 @@ const Feature = @import("metacodes-ai").preview.Feature;
 
 pub const FileConfig = struct {
     model: ?[]const u8 = null,
-    permission_mode: ?[]const u8 = null,
     max_turns: ?u32 = null,
     verbose: ?bool = null,
     no_theme: ?bool = null,
+    auto_title: ?bool = null,
     preview: ?Features = null,
 
     pub fn deinit(self: FileConfig, allocator: std.mem.Allocator) void {
         if (self.model) |m| allocator.free(m);
-        if (self.permission_mode) |p| allocator.free(p);
     }
 };
 
@@ -116,11 +117,6 @@ pub fn saveToFile(config: FileConfig, allocator: std.mem.Allocator, path: []cons
         try util_json.serializeString(v, &buf, arena);
         try fields.append(arena, .{ .key = "model", .json = buf.items });
     }
-    if (config.permission_mode) |v| {
-        var buf: std.ArrayList(u8) = .empty;
-        try util_json.serializeString(v, &buf, arena);
-        try fields.append(arena, .{ .key = "permission_mode", .json = buf.items });
-    }
     if (config.max_turns) |v| {
         try fields.append(arena, .{
             .key = "max_turns",
@@ -132,6 +128,9 @@ pub fn saveToFile(config: FileConfig, allocator: std.mem.Allocator, path: []cons
     }
     if (config.no_theme) |v| {
         try fields.append(arena, .{ .key = "no_theme", .json = if (v) "true" else "false" });
+    }
+    if (config.auto_title) |v| {
+        try fields.append(arena, .{ .key = "auto_title", .json = if (v) "true" else "false" });
     }
     if (config.preview) |v| {
         try fields.append(arena, .{ .key = "preview", .json = try previewJson(arena, v) });
@@ -182,9 +181,6 @@ fn parseJson(allocator: std.mem.Allocator, data: []const u8) !FileConfig {
     if (util_json.extractStringField(data, "model")) |v| {
         cfg.model = try allocator.dupe(u8, v);
     }
-    if (util_json.extractStringField(data, "permission_mode")) |v| {
-        cfg.permission_mode = try allocator.dupe(u8, v);
-    }
     cfg.max_turns = parseUintField(data, "max_turns");
     cfg.verbose = parseBoolField(data, "verbose");
     cfg.no_theme = parseBoolField(data, "no_theme");
@@ -196,8 +192,34 @@ fn parseJson(allocator: std.mem.Allocator, data: []const u8) !FileConfig {
     defer parsed.deinit();
     if (parsed.value == .object) {
         if (parsed.value.object.get("preview")) |value| cfg.preview = parsePreview(value);
+        if (parsed.value.object.get("auto_title")) |value| {
+            if (value == .bool) cfg.auto_title = value.bool;
+        }
     }
     return cfg;
+}
+
+pub fn autoTitleEnvOverride() ?bool {
+    var buf: [64]u8 = undefined;
+    return switch (ppaths.envRaw("METACODES_AUTO_TITLE", &buf)) {
+        .unset, .empty => null,
+        .too_long => {
+            log.warn("config", "ignoring invalid METACODES_AUTO_TITLE", .{});
+            return null;
+        },
+        .value => |raw| session_autotitle.parseEnvBool(raw) orelse {
+            log.warn("config", "ignoring invalid METACODES_AUTO_TITLE", .{});
+            return null;
+        },
+    };
+}
+
+pub fn isTtySkipModelEnv() bool {
+    var buf: [64]u8 = undefined;
+    return switch (ppaths.envRaw("TTY_SKIP_MODEL", &buf)) {
+        .value => |raw| std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "1"),
+        else => false,
+    };
 }
 
 fn parsePreview(value: std.json.Value) ?Features {
@@ -263,6 +285,28 @@ fn parseBoolField(data: []const u8, field: []const u8) ?bool {
     return null;
 }
 
+pub fn ignoredNotice(gpa: std.mem.Allocator, state_root: []const u8) error{OutOfMemory}!?[]u8 {
+    const path = homePath(gpa, state_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer gpa.free(path);
+    const path_z = try gpa.dupeZ(u8, path);
+    defer gpa.free(path_z);
+    const data = readWhole(gpa, path_z) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer gpa.free(data);
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, data, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object or !parsed.value.object.contains("permission_mode")) return null;
+    return try std.fmt.allocPrint(gpa, "{s}: permission_mode is ignored; set the start mode with --permission or permissions.defaultMode in .claude/settings.json", .{path});
+}
+
 fn homePath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "config.json" });
@@ -287,7 +331,6 @@ test "FileConfig: save + load roundtrip" {
 
     const src = FileConfig{
         .model = "claude-test",
-        .permission_mode = "auto",
         .max_turns = 25,
         .verbose = true,
         .no_theme = false,
@@ -298,7 +341,6 @@ test "FileConfig: save + load roundtrip" {
     defer loaded.deinit(testing.allocator);
 
     try testing.expectEqualStrings("claude-test", loaded.model.?);
-    try testing.expectEqualStrings("auto", loaded.permission_mode.?);
     try testing.expect(loaded.max_turns.? == 25);
     try testing.expect(loaded.verbose.? == true);
     try testing.expect(loaded.no_theme.? == false);
@@ -313,8 +355,35 @@ test "FileConfig: partial fields" {
     const loaded = try loadFromFile(testing.allocator, path);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqualStrings("only-model", loaded.model.?);
-    try testing.expect(loaded.permission_mode == null);
     try testing.expect(loaded.max_turns == null);
+}
+
+test "config.json permission_mode is not read, survives a save, and is named in one notice" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try testing.expect(try ignoredNotice(testing.allocator, root) == null);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = "{\"model\":\"m\",\"permission_mode\":\"bypassPermissions\"}" });
+
+    const loaded = try loadFromHome(testing.allocator, root);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqualStrings("m", loaded.model.?);
+    try saveToHome(.{ .model = "n", .max_turns = 3 }, testing.allocator, root);
+
+    const notice = (try ignoredNotice(testing.allocator, root)).?;
+    defer testing.allocator.free(notice);
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "config.json" });
+    defer testing.allocator.free(path);
+    const expected = try std.fmt.allocPrint(testing.allocator, "{s}: permission_mode is ignored; set the start mode with --permission or permissions.defaultMode in .claude/settings.json", .{path});
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, notice);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = "{\"model\":\"m\",\"nested\":{\"permission_mode\":\"auto\"}}" });
+    try testing.expect(try ignoredNotice(testing.allocator, root) == null);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = "not json" });
+    try testing.expect(try ignoredNotice(testing.allocator, root) == null);
 }
 
 test "FileConfig: parseJson handles formatted JSON" {
@@ -392,4 +461,32 @@ test "an unreadable existing document is never treated as empty" {
 
     try std.testing.expectError(error.ConfigUnreadable, readWhole(a, dir_z));
     try std.testing.expectError(error.ConfigUnreadable, saveToFile(.{ .model = "x" }, a, dir_path));
+}
+
+test "FileConfig: auto_title reads only root boolean field and ignores nested keys" {
+    const a = std.testing.allocator;
+
+    const root_false = try parseJson(a, "{\"auto_title\":false,\"model\":\"m\"}");
+    defer root_false.deinit(a);
+    try testing.expectEqual(@as(?bool, false), root_false.auto_title);
+
+    const root_true = try parseJson(a, "{\"auto_title\":true}");
+    defer root_true.deinit(a);
+    try testing.expectEqual(@as(?bool, true), root_true.auto_title);
+
+    const nested_only = try parseJson(a, "{\"other\":{\"auto_title\":false},\"model\":\"m\"}");
+    defer nested_only.deinit(a);
+    try testing.expectEqual(@as(?bool, null), nested_only.auto_title);
+
+    const wrong_type = try parseJson(a, "{\"auto_title\":\"false\"}");
+    defer wrong_type.deinit(a);
+    try testing.expectEqual(@as(?bool, null), wrong_type.auto_title);
+
+    var path_buf: [512]u8 = undefined;
+    const path = tt.path(&path_buf, "config-autotitle-roundtrip.json");
+    defer pfs.unlinkPath(path.ptr) catch {};
+    try saveToFile(.{ .auto_title = false }, a, path);
+    const loaded = try loadFromFile(a, path);
+    defer loaded.deinit(a);
+    try testing.expectEqual(@as(?bool, false), loaded.auto_title);
 }

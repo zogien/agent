@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 35 or
+    if (wire.ABI_REVISION != 36 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -1174,7 +1174,7 @@ pub fn main(init: std.process.Init) !void {
     api.bufferRelease()(&descriptor);
     const responses_server = try Server.start(init.io, &.{ RESPONSES_FINAL_SSE, RESPONSES_FINAL_SSE, RESPONSES_FINAL_SSE });
     defer responses_server.stop();
-    const responses_url = try responses_server.url(a);
+    const responses_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/responses", .{responses_server.port});
     session_host.provider_kind_code = wire.PROVIDER_OPENAI;
     session_host.protocol_kind_code = wire.OPENAI_PROTOCOL_RESPONSES;
     session_host.base_url = sdk.bytesView(responses_url);
@@ -1412,7 +1412,7 @@ pub fn main(init: std.process.Init) !void {
     runtime = null;
     try webSearchBackend(a, init.io, api, workspace);
 
-    std.debug.print("AgentCore source-free consumer: Revision 35 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, WebSearch backend, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 36 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, WebSearch backend, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice

@@ -16,7 +16,8 @@ A persisted session lives under `<sessions root>/projects/<cwd hash>/<session id
 
 1. Explicit runtime/CLI override (`--sessions-dir <dir>` or `RuntimeSettingsV1.sessions_dir`).
 2. Environment variable `METACODES_SESSIONS_DIR`.
-3. Fallback to the resolved `<state root>` (`--state-dir` / `RuntimeSettingsV1.state_dir` > `METACODES_HOME` > install record > `~/.metacodes`).
+3. Environment variable `METASK_HOME` (resolves to `$METASK_HOME/sessions`; must be an absolute path and rejects unsupported Windows verbatim paths).
+4. Fallback to the resolved `<state root>` (`--state-dir` / `RuntimeSettingsV1.state_dir` > `METACODES_HOME` > install record > `~/.metacodes`; switching the unset default to `~/.metask/sessions` ships with first-run migration in a follow-up change).
 
 Product-specific configuration and state — credentials, OAuth sessions, `.env`, `config.json` (including MCP server configuration), `models.toml`, learned `context_caps.json`, TinyKG stores (`kg/` and per-project KG pointers), `memory/` (`memdir`), paste placeholders, logs, and teamwork state — remain under `<state root>` so two products with separate `<state root>` directories can share one `<sessions root>` without sharing configuration or credentials.
 
@@ -39,6 +40,7 @@ Every contract-aware write records three provenance fields at the top level of `
 | `format_version` | unsigned integer (`u32`) | Format generation of the session directory. Current value is `1`. Missing on disk means `1`. `0` is invalid. |
 | `writer_product` | string | Identifier of the **last product that wrote** the session: `"metacodes"` for CLI/TUI/runner, `"metacodes-agentcore"` by default for AgentCore ABI hosts, or the host's configured `RuntimeSettingsV1.writer_product` (up to `METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1` = 128 bytes of UTF-8 without control characters). |
 | `kernel_version` | string | SemVer of the MetaCodes kernel that last wrote the session (`packages/base/src/version.zig` / `build.zig.zon`). |
+| `auto_title` | optional string | Concise LLM-generated session title written atomically under `Writer.flush_mutex` once after the first completed assistant turn when no `custom_title` exists. Never overwrites a non-empty `custom_title`. Effective title resolution order is `custom_title` > `auto_title` > `title_guess`, and clearing `custom_title` to `""` falls back to `auto_title` before `title_guess`. (PR-2b ships the engine and `meta.json` schema only with AgentCore ABI rev 36 unchanged and `AbiSession.auto_title_enabled = false`; interactive TUI/ABI hosts enable it in PR-4 / ABI rev 37.) |
 
 Listing and session resolution (`transcript->list_sessions`, `transcript->resolve_session_id`, `transcript.listSessions`) expose `format_version`, `writer_product`, and `kernel_version` on each session entry (and `writer_product` / `kernel_version` may be empty strings for legacy files that predate this contract).
 

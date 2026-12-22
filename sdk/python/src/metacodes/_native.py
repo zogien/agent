@@ -17,7 +17,7 @@ from typing import Final, Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 35
+ABI_REVISION = 36
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -59,7 +59,8 @@ STATUS_NAMES = {
     36: "TRANSCRIPT_FORMAT_UNSUPPORTED",
 }
 STATUS_OK = 0
-CALLBACK_FLAGS_ALL = 3
+CALLBACK_FLAGS_ALL = 7
+CALLBACK_FLAG_BACKGROUND_HOST_TOOLS = 4
 CALLBACK_FLAG_EXTENDED_EVENTS = 2
 CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
 STATUS_CALLBACK_FAILED = 8
@@ -220,7 +221,7 @@ class RunContext(ctypes.Structure):
         ("session", ctypes.c_void_p),
         ("run_id", ctypes.c_uint64),
         ("session_id", BytesView),
-        ("reserved", ctypes.c_uint64 * 2),
+        ("job_id", BytesView),
     ]
 
 
@@ -1060,7 +1061,8 @@ def load(library: Optional[str] = None) -> Library:
         tried.append(str(path))
     raise FileNotFoundError(
         "AgentCore shared library not found. Install a wheel that bundles it, "
-        "install metacodes with its SDK, or set METACODES_AGENTCORE_LIB. Tried: "
+        "or set METACODES_AGENTCORE_LIB, or METACODES_AGENTCORE_SDK to an AgentCore bundle. "
+        "Tried: "
         + ", ".join(tried)
     )
 

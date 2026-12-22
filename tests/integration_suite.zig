@@ -30,6 +30,9 @@ test {
     _ = @import("component/check_gate_test.zig");
     _ = @import("component/compact_summary_test.zig");
     _ = @import("component/compound_perm_test.zig");
+    _ = @import("component/credential_read_masking_test.zig");
+    _ = @import("component/empty_path_env_test.zig");
+    _ = @import("component/job_spool_dir_test.zig");
     _ = @import("component/connection_keepalive_test.zig");
     _ = @import("component/context_window_recovery_test.zig");
     _ = @import("component/credential_route_scope_test.zig");
@@ -116,6 +119,7 @@ test {
     _ = @import("component/sealed_publication_test.zig");
     _ = @import("component/sealed_skill_test.zig");
     _ = @import("component/self_evolution_test.zig");
+    _ = @import("component/session_autotitle_test.zig");
     _ = @import("component/session_host_requests_test.zig");
     _ = @import("component/session_host_submission_test.zig");
     _ = @import("component/session_host_test.zig");

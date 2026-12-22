@@ -28,10 +28,8 @@ metacodes-<version>-<target-id>/
 │   ├── metacodes-fs-helper[.exe]       trusted native filesystem executor
 │   └── rg[.exe]                        role=runtime_asset (ripgrep, Glob/Grep)
 ├── libexec/metacodes/
-│   ├── metacodes-formal-kernel[.exe]   role=runtime_asset (formal_kernel)
-│   │   + .provenance.json, .build-receipt.json
-│   └── metacodes-project-kernel[.exe]  role=runtime_asset (project_kernel)
-│       + .provenance.json
+│   └── metacodes-lean-kernel[.exe]     role=runtime_asset (lean_kernel)
+│       + .provenance.json, .build-receipt.json
 ├── vendor/tinykg/
 │   ├── tinykg[.exe]                    role=runtime_asset (memory / task control plane)
 │   ├── tinykg.provenance.json          staging receipt (scripts/stage_tinykg_binary.py)
@@ -58,7 +56,7 @@ metacodes-<version>-<target-id>/
 | `vendor/tinykg/tinykg[.exe]` | runtime asset | `scripts/stage_tinykg_binary.py` from `vendor/tinykg/manifest.json` | digest; `doctor --strict`; `tinykg version` equals `components[tinykg].version` (`release:verify`) |
 | `vendor/tinykg/tinykg.provenance.json` | staging receipt | same script | listed in `files[]`; `components[tinykg].provenance_path` |
 | `vendor/tinykg/tinykgd[.exe]` + receipt | runtime asset | the same bundle, role `daemon` | digest pinned by the executable under the release layout; `doctor --strict`; same version and source commit as `tinykg` (`release/manifest_contract.zig`) |
-| `libexec/metacodes/metacodes-{formal,project}-kernel[.exe]` + sidecars | runtime assets | `zig build kernels:stage` (scripts/build-{formal,project-harness}-kernel.sh: axiom audit, native smoke, `check_kernel_self_contained.py`) | digest pinned by the executable (`-D{formal,project}-kernel-sha256`); `doctor --strict` resolves each adjacent and its own loader accepts the sidecar |
+| `libexec/metacodes/metacodes-lean-kernel[.exe]` + sidecars | runtime assets | `zig build kernels:stage` (scripts/build-lean-kernel.sh: axiom audit, native smoke, `check_kernel_self_contained.py`) | digest pinned by the executable (`-Dlean-kernel-sha256`); `doctor --strict` resolves each adjacent and its own loader accepts the sidecar |
 | `share/licenses/*` | licence texts and notices | repository files, `THIRD_PARTY_NOTICES.md` generated | every `components[].license_path` exists and is non-empty; the notices name every runtime asset |
 | `share/doc/*` | operator documentation | repository files | listed in `files[]` |
 | `manifest.json` | the contract | `scripts/release_manifest.zig` | `release/manifest_contract.zig` (schema, identity, files, components, compatibility) |

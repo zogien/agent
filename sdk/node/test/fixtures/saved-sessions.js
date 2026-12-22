@@ -131,8 +131,7 @@ async function savedSessions() {
 }
 
 if (process.argv[2] === 'no-root') {
-  delete process.env.HOME;
-  delete process.env.USERPROFILE;
+  for (const name of ['HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'METACODES_HOME', 'METASK_HOME']) delete process.env[name];
   const runtime = new Runtime({ tools: [] });
   try {
     assert.throws(() => runtime.session('mock-model', { ...openOptions, persistTranscript: true }), status('INVALID_STATE'));

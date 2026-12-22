@@ -116,6 +116,7 @@ pub const fixed_artifact_files = [_][]const u8{
     "bindings/rust/src/lib.rs",
     "bindings/rust/src/raw.rs",
     "bindings/rust/examples/link_probe.rs",
+    "bindings/rust/tests/background_host.rs",
     "README.md",
 };
 
@@ -146,7 +147,7 @@ pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
     if (!std.mem.eql(u8, manifest.build.optimize, expected.optimize)) return error.OptimizeMismatch;
     if (manifest.build.strip != expected.strip) return error.StripMismatch;
     if (manifest.contract.binary_abi_version != 1 or
-        manifest.contract.binary_abi_revision != 35 or
+        manifest.contract.binary_abi_revision != 36 or
         manifest.contract.binary_abi_table_size != 144)
         return error.AbiMismatch;
     if (!std.mem.eql(u8, manifest.contract.binary_abi_status, "experimental")) return error.AbiStatusMismatch;
@@ -174,21 +175,31 @@ fn isLowerHex(bytes: []const u8) bool {
     return true;
 }
 
-/// What the build stages for a target beside `bin/rg[.exe]`: the filesystem
-/// helper, the KG service, the TinyKG pair it provisions and their receipts.
-pub fn stagedFiles(windows: bool) [6][]const u8 {
-    return if (windows) .{
-        "bin/metacodes-fs-helper.exe",          "bin/metacodes-kgd.exe",
-        "vendor/tinykg/tinykg.exe",             "vendor/tinykg/tinykgd.exe",
-        "vendor/tinykg/tinykg.provenance.json", "vendor/tinykg/tinykgd.provenance.json",
-    } else .{
-        "bin/metacodes-fs-helper",              "bin/metacodes-kgd",
-        "vendor/tinykg/tinykg",                 "vendor/tinykg/tinykgd",
-        "vendor/tinykg/tinykg.provenance.json", "vendor/tinykg/tinykgd.provenance.json",
+/// What the build stages for a target beside `bin/rg[.exe]`: the KG service,
+/// the TinyKG pair it provisions and their receipts, then the filesystem
+/// helper, which Windows bundles do not ship.
+pub fn stagedFiles(windows: bool) []const []const u8 {
+    return if (windows) &.{
+        "bin/metacodes-kgd.exe",
+        "vendor/tinykg/tinykg.exe",
+        "vendor/tinykg/tinykgd.exe",
+        "vendor/tinykg/tinykg.provenance.json",
+        "vendor/tinykg/tinykgd.provenance.json",
+    } else &.{
+        "bin/metacodes-kgd",
+        "vendor/tinykg/tinykg",
+        "vendor/tinykg/tinykgd",
+        "vendor/tinykg/tinykg.provenance.json",
+        "vendor/tinykg/tinykgd.provenance.json",
+        "bin/metacodes-fs-helper",
     };
 }
 
-const staged_file_count = stagedFiles(false).len;
+/// `stagedFiles` indices of the TinyKG CLI and daemon.
+pub const staged_tinykg = 1;
+pub const staged_tinykgd = 2;
+
+const max_staged_files = @max(stagedFiles(false).len, stagedFiles(true).len);
 
 pub fn validateManifestFiles(
     files: []const FileEntry,
@@ -196,7 +207,9 @@ pub fn validateManifestFiles(
     shared_library_path: []const u8,
     ripgrep_path: []const u8,
 ) Error!void {
-    var seen = [_]bool{false} ** (fixed_artifact_files.len + 3 + staged_file_count);
+    const staged = stagedFiles(std.mem.endsWith(u8, ripgrep_path, ".exe"));
+    var seen_buffer = [_]bool{false} ** (3 + fixed_artifact_files.len + max_staged_files);
+    const seen = seen_buffer[0 .. 3 + fixed_artifact_files.len + staged.len];
     for (files) |file| {
         const index = artifactFileIndex(file.path, library_path, shared_library_path, ripgrep_path) orelse
             return error.UnexpectedFile;
@@ -212,7 +225,7 @@ pub fn validateManifestFiles(
 /// ship with the bundle instead of being an ambient environment assumption.
 pub fn validateRuntimeAssets(assets: []const RuntimeAsset, ripgrep_path: []const u8) Error!void {
     const staged = stagedFiles(std.mem.endsWith(u8, ripgrep_path, ".exe"));
-    const expected = [_][2][]const u8{ .{ "ripgrep", ripgrep_path }, .{ "tinykg", staged[2] }, .{ "tinykgd", staged[3] } };
+    const expected = [_][2][]const u8{ .{ "ripgrep", ripgrep_path }, .{ "tinykg", staged[staged_tinykg] }, .{ "tinykgd", staged[staged_tinykgd] } };
     if (assets.len != expected.len) return error.InvalidRuntimeAssets;
     for (assets, expected) |asset, want| {
         if (!std.mem.eql(u8, asset.name, want[0]) or
@@ -271,11 +284,11 @@ fn artifactFileIndex(
     if (std.mem.eql(u8, path, library_path)) return 0;
     if (std.mem.eql(u8, path, shared_library_path)) return 1;
     if (std.mem.eql(u8, path, ripgrep_path)) return 2;
-    for (stagedFiles(std.mem.endsWith(u8, ripgrep_path, ".exe")), 3..) |staged, index| {
+    if (findFixed(&fixed_artifact_files, path)) |index| return index + 3;
+    for (stagedFiles(std.mem.endsWith(u8, ripgrep_path, ".exe")), 3 + fixed_artifact_files.len..) |staged, index| {
         if (std.mem.eql(u8, path, staged)) return index;
     }
-    const index = findFixed(&fixed_artifact_files, path) orelse return null;
-    return index + 3 + staged_file_count;
+    return null;
 }
 
 fn findFixed(comptime expected: []const []const u8, actual: []const u8) ?usize {
@@ -290,7 +303,7 @@ const macos_library_path = "lib/libmetask_agentcore.a";
 const macos_shared_path = "lib/libmetask_agentcore.dylib";
 const posix_ripgrep_path = "bin/rg";
 const windows_ripgrep_path = "bin/rg.exe";
-const valid_files = makeValidFiles();
+const valid_files = makeValidFiles(false);
 const valid_runtime_assets = [_]RuntimeAsset{ .{
     .name = "ripgrep",
     .version = "15.2.0",
@@ -317,14 +330,15 @@ const valid_runtime_assets = [_]RuntimeAsset{ .{
     .role = "knowledge-graph daemon metacodes-kgd supervises",
 } };
 
-fn makeValidFiles() [fixed_artifact_files.len + 3 + staged_file_count]FileEntry {
-    var files: [fixed_artifact_files.len + 3 + staged_file_count]FileEntry = undefined;
-    files[0] = .{ .path = macos_library_path, .sha256 = hash };
-    files[1] = .{ .path = macos_shared_path, .sha256 = hash };
-    files[2] = .{ .path = posix_ripgrep_path, .sha256 = hash };
-    for (stagedFiles(false), 3..) |path, index|
+fn makeValidFiles(comptime windows: bool) [3 + fixed_artifact_files.len + stagedFiles(windows).len]FileEntry {
+    const targets = if (windows)
+        [_][]const u8{ "lib/metask_agentcore.lib", "lib/metask_agentcore.dll", windows_ripgrep_path }
+    else
+        [_][]const u8{ macos_library_path, macos_shared_path, posix_ripgrep_path };
+    var files: [3 + fixed_artifact_files.len + stagedFiles(windows).len]FileEntry = undefined;
+    for (targets ++ fixed_artifact_files, 0..) |path, index|
         files[index] = .{ .path = path, .sha256 = hash };
-    for (fixed_artifact_files, 3 + staged_file_count..) |path, index|
+    for (stagedFiles(windows), 3 + fixed_artifact_files.len..) |path, index|
         files[index] = .{ .path = path, .sha256 = hash };
     return files;
 }
@@ -367,7 +381,7 @@ fn validManifest() Manifest {
         .contract = .{
             .binary_abi_status = "experimental",
             .binary_abi_version = 1,
-            .binary_abi_revision = 35,
+            .binary_abi_revision = 36,
             .binary_abi_table_size = 144,
         },
         .shared_library = valid_shared_library,
@@ -539,12 +553,12 @@ test "manifest contract rejects toolchain target optimize and ABI drift" {
 
 test "manifest file set validates dynamic library name hashes and exact entries" {
     try validateManifestFiles(&valid_files, macos_library_path, macos_shared_path, posix_ripgrep_path);
-    var windows_files = makeValidFiles();
-    windows_files[0].path = "lib/metask_agentcore.lib";
-    windows_files[1].path = "lib/metask_agentcore.dll";
-    windows_files[2].path = windows_ripgrep_path;
-    for (stagedFiles(true), 3..) |path, index| windows_files[index].path = path;
+    const windows_files = makeValidFiles(true);
     try validateManifestFiles(&windows_files, windows_files[0].path, windows_files[1].path, windows_ripgrep_path);
+    for ([_][]const u8{ "bin/metacodes-fs-helper.exe", "bin/metacodes-fs-helper" }) |helper| {
+        const with_helper = windows_files ++ [_]FileEntry{.{ .path = helper, .sha256 = hash }};
+        try std.testing.expectError(error.UnexpectedFile, validateManifestFiles(&with_helper, windows_files[0].path, windows_files[1].path, windows_ripgrep_path));
+    }
     try std.testing.expectEqualStrings(hash, fileSha256(&valid_files, macos_library_path).?);
     try std.testing.expect(fileSha256(&valid_files, "lib/missing.lib") == null);
     try std.testing.expectError(error.MissingFile, validateManifestFiles(valid_files[0 .. valid_files.len - 1], macos_library_path, macos_shared_path, posix_ripgrep_path));

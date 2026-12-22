@@ -107,14 +107,15 @@ pub const MergedSettings = struct {
 
     /// Whether these settings let anything run in mode `m`.
     /// `disableBypassPermissionsMode` and `disableAutoMode` (any layer) are
-    /// hard constraints; historical aliases are judged by what they mean
+    /// hard constraints, and `disableBypassPermissionsMode` (or a broken
+    /// layer) refuses `auto` too; historical aliases are judged by what they mean
     /// (`bypass` is bypass_permissions). The single rule behind both
     /// `PermissionContext.modeAllowed` (setters refuse such a mode) and
     /// `decision.effectiveMode` (a decision never runs under it).
     pub fn allowsMode(self: *const MergedSettings, m: mode_mod.Mode) bool {
         return switch (mode_mod.canonical(m)) {
             .bypass_permissions => !self.isBypassDisabled(),
-            .auto => !self.isAutoModeDisabled(),
+            .auto => !self.isAutoModeDisabled() and !self.isBypassDisabled(),
             else => true,
         };
     }
@@ -273,6 +274,81 @@ pub fn isProtectedPath(path: []const u8) bool {
     return false;
 }
 
+pub fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool {
+    if (sessions_root.len == 0 or path.len == 0) return false;
+    const root_kind = sessionPathRootKind(sessions_root);
+    const path_kind = sessionPathRootKind(path);
+    if (root_kind == .relative or root_kind != path_kind) return false;
+    var sfa = std.heap.stackFallback(4096, std.heap.page_allocator);
+    const alloc = sfa.get();
+    var root_segs = collectSessionSegments(alloc, sessions_root, root_kind) catch return true;
+    defer root_segs.deinit(alloc);
+    var path_segs = collectSessionSegments(alloc, path, path_kind) catch return true;
+    defer path_segs.deinit(alloc);
+    const root_items = root_segs.items;
+    const path_items = path_segs.items;
+    if (root_items.len == 0 or path_items.len < root_items.len + 3) return false;
+    for (root_items, path_items[0..root_items.len], 0..) |expected, got, i| {
+        const matches = if (root_kind == .drive and i == 0)
+            std.ascii.eqlIgnoreCase(got, expected)
+        else
+            segmentNames(got, expected);
+        if (!matches) return false;
+    }
+    if (!segmentNames(path_items[root_items.len], "projects")) return false;
+    const leaf = path_items[path_items.len - 1];
+    return segmentNames(leaf, "meta.json") or segmentNames(leaf, "session.lock");
+}
+
+const SessionPathRootKind = enum { relative, posix, drive, unc };
+
+fn stripSessionVerbatim(path: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, path, "\\\\?\\")) return path;
+    if (path.len >= 8 and std.ascii.eqlIgnoreCase(path[4..8], "UNC\\")) return path[8..];
+    return path[4..];
+}
+
+fn sessionPathRootKind(path: []const u8) SessionPathRootKind {
+    if (std.mem.startsWith(u8, path, "\\\\?\\")) {
+        if (path.len >= 8 and std.ascii.eqlIgnoreCase(path[4..8], "UNC\\")) return .unc;
+        const rest = path[4..];
+        if (rest.len >= 2 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':') return .drive;
+        return .relative;
+    }
+    if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') {
+        if (path.len >= 3 and isPathSeparator(path[2])) return .drive;
+        return .relative;
+    }
+    if (path.len >= 2 and isPathSeparator(path[0]) and isPathSeparator(path[1])) return .unc;
+    if (path.len >= 1 and path[0] == '/') return .posix;
+    return .relative;
+}
+
+fn collectSessionSegments(
+    alloc: std.mem.Allocator,
+    path: []const u8,
+    root_kind: SessionPathRootKind,
+) error{OutOfMemory}!std.ArrayList([]const u8) {
+    const trimmed = stripSessionVerbatim(path);
+    const min_pop: usize = switch (root_kind) {
+        .drive => 1,
+        .unc => 2,
+        .posix, .relative => 0,
+    };
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+    var it = std.mem.tokenizeAny(u8, trimmed, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (out.items.len > min_pop) _ = out.pop();
+            continue;
+        }
+        try out.append(alloc, seg);
+    }
+    return out;
+}
+
 fn hasProtectedSegment(path: []const u8, name: []const u8) bool {
     var segments = SegmentsBackward{ .path = path };
     while (segments.next()) |segment| {
@@ -325,28 +401,47 @@ fn openedNameMatches(segment: []const u8, name: []const u8) bool {
     const stream_start = std.mem.indexOfScalar(u8, segment, ':') orelse segment.len;
     const opened = std.mem.trimEnd(u8, segment[0..stream_start], ". ");
     var index: usize = 0;
-    for (name) |expected| {
-        if (index >= opened.len) return false;
-        const folded = foldedByte(opened[index..]);
-        if (folded.byte != std.ascii.toLower(expected)) return false;
+    var matched: usize = 0;
+    while (index < opened.len) {
+        const folded = foldedLetters(opened[index..]);
+        if (folded.ascii.len > name.len - matched) return false;
+        for (folded.ascii, name[matched..][0..folded.ascii.len]) |got, expected| {
+            if (got != std.ascii.toLower(expected)) return false;
+        }
+        matched += folded.ascii.len;
         index += folded.len;
     }
-    return index == opened.len;
+    return matched == name.len;
 }
 
-const FoldedByte = struct { byte: u8, len: usize };
+const FoldedLetters = struct { ascii: []const u8, len: usize };
 
-fn foldedByte(rest: []const u8) FoldedByte {
-    const lookalikes = [_]struct { utf8: []const u8, ascii: u8 }{
-        .{ .utf8 = "\u{130}", .ascii = 'i' },
-        .{ .utf8 = "\u{131}", .ascii = 'i' },
-        .{ .utf8 = "\u{17F}", .ascii = 's' },
-        .{ .utf8 = "\u{212A}", .ascii = 'k' },
+const lowered_bytes: [256]u8 = blk: {
+    var table: [256]u8 = undefined;
+    for (&table, 0..) |*byte, value| byte.* = std.ascii.toLower(@intCast(value));
+    break :blk table;
+};
+
+fn foldedLetters(rest: []const u8) FoldedLetters {
+    const lookalikes = [_]struct { utf8: []const u8, ascii: []const u8 }{
+        .{ .utf8 = "\u{130}", .ascii = "i" },
+        .{ .utf8 = "\u{131}", .ascii = "i" },
+        .{ .utf8 = "\u{17F}", .ascii = "s" },
+        .{ .utf8 = "\u{212A}", .ascii = "k" },
+        .{ .utf8 = "\u{DF}", .ascii = "ss" },
+        .{ .utf8 = "\u{1E9E}", .ascii = "ss" },
+        .{ .utf8 = "\u{FB00}", .ascii = "ff" },
+        .{ .utf8 = "\u{FB01}", .ascii = "fi" },
+        .{ .utf8 = "\u{FB02}", .ascii = "fl" },
+        .{ .utf8 = "\u{FB03}", .ascii = "ffi" },
+        .{ .utf8 = "\u{FB04}", .ascii = "ffl" },
+        .{ .utf8 = "\u{FB05}", .ascii = "st" },
+        .{ .utf8 = "\u{FB06}", .ascii = "st" },
     };
     for (lookalikes) |lookalike| {
-        if (std.mem.startsWith(u8, rest, lookalike.utf8)) return .{ .byte = lookalike.ascii, .len = lookalike.utf8.len };
+        if (std.mem.startsWith(u8, rest, lookalike.utf8)) return .{ .ascii = lookalike.ascii, .len = lookalike.utf8.len };
     }
-    return .{ .byte = std.ascii.toLower(rest[0]), .len = 1 };
+    return .{ .ascii = lowered_bytes[rest[0]..][0..1], .len = 1 };
 }
 
 // ============================================================================
@@ -456,6 +551,7 @@ pub fn brokenLayer(source: Source) Layer {
         .ask = &.{},
         .deny = &.{},
         .disable_bypass_permissions_mode = true,
+        .disable_auto_mode = true,
         .default_mode = .default,
     };
 }
@@ -732,6 +828,27 @@ test "#1558 isProtectedPath folds the non-ASCII letters whose case mapping is AS
     try expectProtected(false, "/proj/.g\u{EF}t/config");
 }
 
+test "isProtectedPath folds the letters a case-insensitive volume reads as several ASCII letters" {
+    for ([_][]const u8{
+        "/home/u/.pro\u{FB01}le",
+        "/home/u/.bash_pro\u{FB01}le",
+        "/home/u/.zpro\u{FB01}le",
+        "/home/u/.\u{DF}h/authorized_keys",
+        "/home/u/.\u{1E9E}H/id_rsa",
+        "/home/u/.kube/con\u{FB01}g",
+        "/home/u/.docker/con\u{FB01}g.json",
+        "/proj/.git/con\u{FB01}g",
+        "/home/u/.\u{17F}\u{17F}h/id_rsa",
+    }) |path| try expectProtected(true, path);
+    for ([_][]const u8{
+        "/home/u/.pro\u{FB02}le",
+        "/home/u/.\u{DF}sh/id_rsa",
+        "/home/u/.kube/con\u{FB01}gs",
+        "/home/u/.pro\u{FB01}",
+        "/proj/\u{FB06}uff",
+    }) |path| try expectProtected(false, path);
+}
+
 test "#1558 isProtectedPath matches a multi-segment entry by the path's trailing segments" {
     for ([_][]const u8{
         ".docker/config.json",
@@ -749,6 +866,64 @@ test "#1558 isProtectedPath matches a multi-segment entry by the path's trailing
         "/home/u/kube/config",
         "/home/u/.kube",
     }) |path| try expectProtected(false, path);
+}
+
+test "isProtectedSessionPath protects meta.json and session.lock under sessions_root/projects only" {
+    try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(isProtectedSessionPath("/shared/sessions/", "/shared/sessions/projects/abcd/meta.json"));
+    try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/session.lock"));
+    try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/tmp/../projects/abcd/0001/meta.json"));
+    try testing.expect(isProtectedSessionPath("C:\\shared\\sessions", "c:/shared/sessions/PROJECTS/abcd/0001/META.JSON"));
+    try testing.expect(isProtectedSessionPath("C:\\shared\\sessions", "\\\\?\\C:\\shared\\sessions\\projects\\abcd\\0001\\session.lock.:$DATA"));
+    try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/meta.json. "));
+    try testing.expect(!isProtectedSessionPath("", "/shared/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "shared/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/../other/0001/meta.json"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "/shared/sessions-other/projects/abcd/0001/meta.json"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/transcript.jsonl"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/meta.json"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/meta.json"));
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/session.lock"));
+}
+
+test "isProtectedSessionPath handles deep paths over 64/128 segments and clamps UNC .. at server/share" {
+    const a = testing.allocator;
+
+    var deep_root_buf: std.Io.Writer.Allocating = .init(a);
+    defer deep_root_buf.deinit();
+    for (0..70) |_| try deep_root_buf.writer.writeAll("/r");
+    const deep_root = deep_root_buf.written();
+    const deep_root_meta = try std.fmt.allocPrint(a, "{s}/projects/abcd/0001/meta.json", .{deep_root});
+    defer a.free(deep_root_meta);
+    try testing.expect(isProtectedSessionPath(deep_root, deep_root_meta));
+
+    var deep_path_buf: std.Io.Writer.Allocating = .init(a);
+    defer deep_path_buf.deinit();
+    try deep_path_buf.writer.writeAll("/shared/sessions/projects");
+    for (0..140) |_| try deep_path_buf.writer.writeAll("/d");
+    try deep_path_buf.writer.writeAll("/meta.json");
+    try testing.expect(isProtectedSessionPath("/shared/sessions", deep_path_buf.written()));
+
+    var deep_other_buf: std.Io.Writer.Allocating = .init(a);
+    defer deep_other_buf.deinit();
+    try deep_other_buf.writer.writeAll("/work");
+    for (0..140) |_| try deep_other_buf.writer.writeAll("/d");
+    try deep_other_buf.writer.writeAll("/meta.json");
+    try testing.expect(!isProtectedSessionPath("/shared/sessions", deep_other_buf.written()));
+
+    var osc_buf: std.Io.Writer.Allocating = .init(a);
+    defer osc_buf.deinit();
+    try osc_buf.writer.writeAll("/shared/sessions");
+    for (0..75) |_| try osc_buf.writer.writeAll("/tmp/..");
+    try osc_buf.writer.writeAll("/projects/abcd/0001/session.lock");
+    try testing.expect(isProtectedSessionPath("/shared/sessions", osc_buf.written()));
+
+    try testing.expect(isProtectedSessionPath("\\\\server\\share\\sessions", "\\\\server\\share\\sessions\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(isProtectedSessionPath("\\\\?\\UNC\\server\\share\\sessions", "\\\\server\\share\\sessions\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(isProtectedSessionPath("\\\\server\\share", "\\\\server\\share\\..\\..\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(isProtectedSessionPath("//server/share/sessions", "//server/share/a/../../../sessions/projects/abcd/0001/session.lock"));
+    try testing.expect(!isProtectedSessionPath("\\\\other\\share", "\\\\server\\share\\..\\..\\other\\share\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(!isProtectedSessionPath("\\\\server\\share", "\\\\server\\share\\..\\..\\other\\share\\projects\\abcd\\0001\\meta.json"));
 }
 
 test "parseLayer: permissions.allow/ask/deny arrays" {
@@ -927,6 +1102,52 @@ test "startupMode: disableBypassPermissionsMode in any layer falls back to defau
     defer clamped.deinit();
     try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&clamped));
     try std.testing.expect(!clamped.allowsMode(.bypass_permissions));
+}
+
+test "disableBypassPermissionsMode alone disables auto too; neither disable leaves auto allowed" {
+    const alloc = std.testing.allocator;
+    var disabled = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\",\"disableBypassPermissionsMode\":true}}", .{});
+    defer disabled.deinit();
+    var bypass_off = try testMerged(alloc, &.{.user}, &.{disabled.value});
+    defer bypass_off.deinit();
+    try std.testing.expect(!bypass_off.allowsMode(.auto));
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&bypass_off));
+
+    var plain = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\"}}", .{});
+    defer plain.deinit();
+    var neither = try testMerged(alloc, &.{.user}, &.{plain.value});
+    defer neither.deinit();
+    try std.testing.expect(neither.allowsMode(.auto));
+    try std.testing.expectEqual(mode_mod.Mode.auto, startupMode(&neither));
+}
+
+test "defaultMode full_access and full-access start in bypassPermissions; under disableBypassPermissionsMode neither bypass nor auto" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "{\"permissions\":{\"defaultMode\":\"full_access\"}}", "{\"permissions\":{\"defaultMode\":\"full-access\"}}" }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, src, .{});
+        defer parsed.deinit();
+        var merged = try testMerged(alloc, &.{.user}, &.{parsed.value});
+        defer merged.deinit();
+        try std.testing.expectEqual(mode_mod.Mode.bypass_permissions, startupMode(&merged));
+    }
+    var off = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"full_access\",\"disableBypassPermissionsMode\":true}}", .{});
+    defer off.deinit();
+    var clamped = try testMerged(alloc, &.{.user}, &.{off.value});
+    defer clamped.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&clamped));
+    try std.testing.expect(!clamped.allowsMode(.bypass_permissions));
+    try std.testing.expect(!clamped.allowsMode(.auto));
+    var spaced = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"full access\"}}", .{});
+    defer spaced.deinit();
+    var display = try testMerged(alloc, &.{.user}, &.{spaced.value});
+    defer display.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&display));
+}
+
+test "brokenLayer turns both bypass and auto off" {
+    const layer = brokenLayer(.user);
+    try std.testing.expect(layer.disable_bypass_permissions_mode);
+    try std.testing.expect(layer.disable_auto_mode);
 }
 
 test "startupMode: a disabled auto mode is not started either" {
