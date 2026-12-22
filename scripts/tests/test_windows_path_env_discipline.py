@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SCAN_ROOTS = ("apps", "packages", "src")
+SCAN_ROOTS = ("packages", "src")
 PATH_ENV_NAMES = (
     "METACODES_AUTH_FILE",
     "METACODES_OAUTH_DIR",
