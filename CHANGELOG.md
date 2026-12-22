@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.23.0-fork.1 — 2026-12-22
+
 ### Added
 
 - ABI revision 36: a background sub-agent (`Task` or `Agent` with
