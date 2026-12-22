@@ -155,6 +155,7 @@
   "EVENT_FATAL": {
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
   },
+  "EVENT_TAG_REQUEST_OVERRIDES_UNSENT": "Session.__init__.on_event",
   "EVENT_TAG_TEAMWORK_EVENT": {
     "deferred": "Only a teamwork run emits these tags, and the teamwork calls are deferred in this binding."
   },
@@ -661,7 +662,7 @@
   "prompt_section_v1.reserved0": "Session.set_prompt_profile",
   "prompt_section_v1.struct_size": "Session.set_prompt_profile",
   "prompt_section_v1.text": "Session.set_prompt_profile",
-  "run_context_v1.reserved": "Runtime.__init__.host_tools",
+  "run_context_v1.job_id": "ToolContext.job_id",
   "run_context_v1.reserved0": "Runtime.__init__.host_tools",
   "run_context_v1.run_id": "ToolContext.run_id",
   "run_context_v1.session": "Runtime.__init__.host_tools",

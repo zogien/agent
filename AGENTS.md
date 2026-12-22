@@ -38,9 +38,12 @@ These rules apply to the entire repository.
   `std.Thread.spawn`: std's 16 MiB default stack is a 16 MiB commit per thread
   on Windows. Pick the `Stack` class by what the thread runs; outside test
   blocks `zig build test:thread-stack` enforces it.
-- In permission prompts, preserve interrupted-read
-  handling and write terminal output through `pfs.writeAll`.
-  `zig build test:terminal-io` checks the relevant sources.
+- The interrupt and continue handlers have no SA_RESTART either. In
+  `packages/guard/src/permission/prompt.zig`, read the answer through
+  `platform_term.readInput` and check `readInterrupted` right after the read,
+  and write to the terminal through `pfs.writeAll`; a call that cannot see
+  EINTR says `// no EINTR: <reason>` on its line (`zig build test:terminal-io`
+  enforces it).
 - Stop a child process tree through the one shared stop routine in
   `platform.process`, never a new TERM/KILL sequence. It claims the job under
   the registry lock, sends TERM to the whole process group (Job Object on
@@ -70,10 +73,10 @@ These rules apply to the entire repository.
 - Agents do not write comments, doc comments or docstrings. Let names, types
   and structure carry the meaning, and put the reasoning behind a change in
   its commit message or PR description. The exceptions are what this file or
-  a check requires (`// no EINTR: <reason>`, the stated reason for a listed
-  terminal write), tool directives (`# shellcheck disable=...`, `# noqa`,
-  `# type: ignore`) and shebangs. Leave existing comments alone unless the
-  code they describe changes; then correct or delete them.
+  a check requires (`// no EINTR: <reason>`), tool directives
+  (`# shellcheck disable=...`, `# noqa`, `# type: ignore`) and shebangs. Leave
+  existing comments alone unless the code they describe changes; then correct
+  or delete them.
 - Preserve the kernel boundaries: plugins cannot replace the AgentLoop or bypass
   permission, sandbox, budget, formal verdicts, TinyKG admission, or artifact CAS.
 - Packages depend downward only. `layers.zon` declares the packages from the

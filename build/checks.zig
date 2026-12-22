@@ -22,6 +22,7 @@ pub const Outputs = struct {
     keep_server_open_test_cmd: *std.Build.Step.Run,
     model_name_test_cmd: *std.Build.Step.Run,
     test_ids_check_cmd: *std.Build.Step.Run,
+    windows_path_env_test_cmd: *std.Build.Step.Run,
 };
 
 pub fn add(b: *std.Build, inputs: Inputs) Outputs {
@@ -52,8 +53,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const thread_stack_test_step = b.step("test:thread-stack", "Test that production threads spawn through platform.thread.spawn with a stated stack");
     thread_stack_test_step.dependOn(&thread_stack_test_cmd.step);
     units_test_step.dependOn(&thread_stack_test_cmd.step);
-    // The REPL's SIGWINCH handler has no SA_RESTART: its terminal reads retry
-    // EINTR and its terminal writes go through pfs.writeAll (#340).
+    // The permission prompt's terminal read retries EINTR and its terminal
+    // writes go through pfs.writeAll (#340).
     const terminal_io_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -61,7 +62,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         "scripts.tests.test_terminal_io_discipline",
         "-v",
     });
-    const terminal_io_test_step = b.step("test:terminal-io", "Test that REPL terminal reads retry EINTR and writes go through pfs.writeAll");
+    const terminal_io_test_step = b.step("test:terminal-io", "Test that the permission prompt's terminal reads retry EINTR and writes go through pfs.writeAll");
     terminal_io_test_step.dependOn(&terminal_io_test_cmd.step);
     units_test_step.dependOn(&terminal_io_test_cmd.step);
     // No built-in destination that is on by default is cleartext to a public
@@ -237,6 +238,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const rule_control_test_step = b.step("test:rule-control", "Test the rule-control sensors on fixtures and on the checked-in tree");
     rule_control_test_step.dependOn(&rule_control_test_cmd.step);
     units_test_step.dependOn(&rule_control_test_cmd.step);
+    const windows_path_env_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_windows_path_env_discipline",
+        "-v",
+    });
+    const windows_path_env_test_step = b.step("test:windows-path-env", "Test that path environment variables are read through platform.paths");
+    windows_path_env_test_step.dependOn(&windows_path_env_test_cmd.step);
+    units_test_step.dependOn(&windows_path_env_test_cmd.step);
     return .{
         .io_threaded_test_cmd = io_threaded_test_cmd,
         .thread_stack_test_cmd = thread_stack_test_cmd,
@@ -246,6 +257,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .keep_server_open_test_cmd = keep_server_open_test_cmd,
         .model_name_test_cmd = model_name_test_cmd,
         .test_ids_check_cmd = test_ids_check_cmd,
+        .windows_path_env_test_cmd = windows_path_env_test_cmd,
     };
 }
 

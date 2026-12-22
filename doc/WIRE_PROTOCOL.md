@@ -74,7 +74,10 @@ What a Host adds around the kernel's events, as
   `message` is the text to show; otherwise `model_error` is `null`.
 - `command_result.command` names the command (for example, `set_model`).
   `error_name` is set exactly when `ok` is false. Hosts can supply a text
-  `message` with the outcome. SessionHost writes `null` there. `message` was
+  `message` with the outcome. SessionHost writes `null` there, except for a
+  `set_route` whose `base_url` ends in the endpoint path of another protocol
+  than the route's provider kind and OpenAI protocol select: `error_name` is
+  `invalid_base_url` and `message` names both protocols. `message` was
   appended under §4's additive rule 2.
 - `message_rejected` (added under §4's rule 1) reports a submission whose
   `model` or `permission_mode` was refused. Neither is applied, its `text` stays
@@ -242,8 +245,8 @@ string (`error.InvalidApprover`) and the request stays open.
 ```
 
 **Ids across restarts.** An answer names its request by id alone, so an id
-must not come back. `--web` and `serve` never hand one out twice, across
-their restarts and across a session destroyed and restored. An answer to an
+must not come back. `serve` never hands one out twice, across
+its restarts and across a session destroyed and restored. An answer to an
 earlier request, delivered again (a webhook that retries, a client that
 reconnects), is refused as stale (409, or the UDS `no pending request with
 this id`). It never answers a newer request. Their ids come from one counter
@@ -521,7 +524,7 @@ version its kind.
 **additive** — no bump, existing v1 frontends keep working — when it is one of:
 
 1. A new `CoreEvent` or `HostEvent` tag, or a new line `type`. Frontends must
-   ignore a `type` they do not know (the bundled UI does).
+   ignore a `type` they do not know.
 2. A new optional field appended to an object payload or frame. Readers must
    ignore unknown fields; core ignores unknown frame fields.
 3. A new named `UiRequest` kind, with its answer grammar in `parseResponse`

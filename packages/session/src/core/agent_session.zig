@@ -31,6 +31,8 @@ const CoreEvent = ui_backend.CoreEvent;
 const UiEvent = ui_backend.UiEvent;
 const SessionId = ui_backend.SessionId;
 const agent_loop = @import("metacodes-coding").core.agent_loop;
+const request_gate_mod = @import("metacodes-coding").core.request_gate;
+const session_autotitle = @import("metacodes-coding").core.session_autotitle;
 const model_switch_mod = @import("metacodes-coding").core.model_switch;
 const secure = @import("metacodes-base").util.secure;
 const url_util = @import("metacodes-base").util.url;
@@ -374,6 +376,13 @@ pub const HostStreamExecuteError = tool_catalog.HostStreamExecuteError;
 pub const HostStreamMediaType = @import("metacodes-coding").core.tool_result.MediaType;
 pub const RunIdentity = tool_catalog.RunIdentity;
 pub const HostRunIdentity = tool_catalog.HostRunIdentity;
+
+pub const ClosingReason = enum { destroy, stop_background };
+
+pub const ClosingHook = struct {
+    ctx: *anyopaque,
+    notify: *const fn (ctx: *anyopaque, reason: ClosingReason) void,
+};
 pub const StaticPlugin = plugin_runtime.StaticPlugin;
 pub const CoreProfile = first_party_plugins.Profile;
 pub const ProcessPlugin = plugin_runtime.PackageSource;
@@ -1001,6 +1010,7 @@ pub const SessionConfig = struct {
     workspace: WorkspaceConfig,
     kg_state_root: []const u8 = "",
     kg_service_executable: []const u8 = "",
+    sessions_root: []const u8 = "",
     metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
@@ -1025,6 +1035,7 @@ pub const SessionConfig = struct {
     /// (admission 校验,不留"理论上不可能"的运行期空态)。owner 为创建方,须活到
     /// destroy 成功。
     host_identity_ctx: ?*anyopaque = null,
+    background_host_tools: bool = false,
     /// Session prompt profile (#184): Host edits of the kernel prompt sections.
     /// Borrowed for `create`, which refuses an invalid profile
     /// (`system_prompt.validateProfile` names the broken rule) and keeps a copy
@@ -1041,6 +1052,10 @@ pub const SessionConfig = struct {
     /// `SwarmContext` rooted under the workspace state root.
     team: ?TeamConfig = null,
     web_search: ?WebSearchBackend = null,
+    provider_id: ?[]const u8 = null,
+    custom_base_url: bool = false,
+    agent_depth: u8 = 0,
+    auto_title_override: ?bool = null,
 };
 
 /// Issue #277: a Session's team role. The lead creates the team and delegates
@@ -1065,6 +1080,13 @@ pub const EventSink = struct {
     ctx: *anyopaque,
     /// The callback is synchronous. Returning false is fatal for this Session.
     emit: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, event: CoreEvent) bool,
+    unsent_overrides: ?*const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, unsent: UnsentOverrides) bool = null,
+};
+
+pub const UnsentOverrides = struct {
+    fields: @import("metacodes-ai").api.request_overrides.OverrideFields,
+    kind: types.ProviderKind,
+    openai_protocol: types.OpenAIProtocol,
 };
 
 pub const SessionEventSink = struct {
@@ -1151,6 +1173,8 @@ pub const Route = struct {
     base_url: ?[]const u8 = null,
     token_renewal: TokenRenewal = .{},
     web_search: ?WebSearchBackend = null,
+    provider_id: ?[]const u8 = null,
+    custom_base_url: bool = false,
 };
 
 pub const WebSearchBackend = struct {
@@ -1182,6 +1206,15 @@ pub fn checkWebSearchBackend(
     if (url_util.sameOrigin(backend.base_url, provider_factory.routeEndpoint(provider_kind, openai_protocol, route_base_url))) return;
     if (backend.api_key == null) return error.WebSearchCredentialRequired;
     if (backend.model == null) return error.WebSearchModelRequired;
+}
+
+fn backendRoute(web_search: ?WebSearchBackend, model: []const u8) ?types.WebSearchRoute {
+    const backend = web_search orelse return null;
+    return .{
+        .url = backend.base_url,
+        .model = backend.model orelse model,
+        .source = .{ .backend = .{ .api_key = backend.api_key, .auth_scheme = backend.auth_scheme, .follows_model = backend.model == null } },
+    };
 }
 
 const OwnedWebSearchBackend = struct {
@@ -1906,6 +1939,7 @@ pub const AdmittedRun = struct {
             _ = self.session.poisonRun();
             return err;
         };
+        self.session.announceUnsentOverrides();
         const policy = if (self.constraints.policy) |policy| policy.* else self.session.run_policy.policy;
         const evidence = RunExecutionEvidence{
             .execution_policy = self.constraints.execution_policy,
@@ -2034,6 +2068,10 @@ pub const AgentSession = struct {
     token_renewal: TokenRenewal = .{},
     model: []u8,
     base_url: ?[]u8,
+    provider_id: ?[]u8 = null,
+    custom_base_url: bool = false,
+    agent_depth: u8 = 0,
+    auto_title_override: ?bool = null,
     openai_protocol: types.OpenAIProtocol,
     /// Carried so a tool-scoped provider authenticates the way the session's
     /// own route does; a subagent sending bearer at an `x-api-key` endpoint has
@@ -2059,6 +2097,7 @@ pub const AgentSession = struct {
     worktree_stack: std.ArrayList(WorktreeFrame) = .empty,
     artifact_root: []u8,
     earlier_artifact_root: []u8,
+    sessions_root_abs: []u8,
     run_journal_root: []u8,
     /// `RunJournalConfig.resolveEarlierRoot`: a journal found there is settled
     /// and moved aside before a Run opens `run_journal_root`.
@@ -2116,6 +2155,8 @@ pub const AgentSession = struct {
     host_run_ui_requester: ?AgentSessionUiRequester,
     /// Host tool 身份锚点(SessionConfig.host_identity_ctx,core 只透传)。
     host_identity_ctx: ?*anyopaque = null,
+    background_host_tools: bool = false,
+    closing_hook: ?ClosingHook = null,
     /// The validated prompt profile every Run renders from (#184). Replaced
     /// only by `setPromptProfile` while idle.
     prompt_profile: prompt_sections.OwnedProfile = .{},
@@ -2145,6 +2186,7 @@ pub const AgentSession = struct {
     compact_abort_signal: AbortSignal,
     shell_abort_signal: AbortSignal,
     active_sink: ?EventSink = null,
+    reported_unsent_overrides: @import("metacodes-ai").api.request_overrides.OverrideFields = .{},
     session_event_sink: ?SessionEventSink = null,
     host_pending_input: ?HostPendingInputProbe = null,
     /// Run-scoped candidate-response boundary (issue #34).
@@ -2186,6 +2228,9 @@ pub const AgentSession = struct {
     /// BUSY until these borrows drain, so model replacement/destroy cannot free
     /// a provider still used by a cross-thread abort.
     in_flight_provider_cancels: usize = 0,
+    side_channel_cost_mutex: sync.Mutex = .{},
+    side_channel_cost: SideChannelCost = .{},
+    main_runs_cost_usd: f64 = 0,
     /// Broadcast under `mutex` when `in_flight_provider_cancels` reaches zero
     /// (`awaitProviderCancelsDrained`).
     provider_cancels_drained: sync.Condition = .{},
@@ -2248,7 +2293,9 @@ pub const AgentSession = struct {
         overrides.prompt_cache_key = sent.prompt_cache_key;
         overrides.parallel_tool_calls = sent.parallel_tool_calls;
         overrides.response_format = sent.response_format;
-        provider.setRequestOverrides(overrides) catch {};
+        provider.setRequestOverrides(overrides) catch |err| switch (err) {
+            error.OverridesUnsupportedProvider => {},
+        };
     }
 
     /// The route a provider is built for. Every byte slice is borrowed and
@@ -2270,12 +2317,7 @@ pub const AgentSession = struct {
         web_search: ?WebSearchBackend = null,
 
         fn webSearchRoute(self: ProviderSpec) ?types.WebSearchRoute {
-            const backend = self.web_search orelse return null;
-            return .{
-                .url = backend.base_url,
-                .model = backend.model orelse self.model,
-                .source = .{ .backend = .{ .api_key = backend.api_key, .auth_scheme = backend.auth_scheme } },
-            };
+            return backendRoute(self.web_search, self.model);
         }
     };
 
@@ -2373,6 +2415,151 @@ pub const AgentSession = struct {
         return buildProvider(std.heap.c_allocator, self.currentProviderSpec(), .{ .purpose = .tool, .overrides = self.request_overrides });
     }
 
+    pub const SideChannelCost = struct {
+        total_usd: f64 = 0,
+        charged_usd: f64 = 0,
+        input_tokens: u64 = 0,
+        output_tokens: u64 = 0,
+        request_count: u64 = 0,
+
+        pub fn pendingUsd(self: SideChannelCost) f64 {
+            return @max(@as(f64, 0), self.total_usd - self.charged_usd);
+        }
+    };
+
+    pub fn recordSideChannelCost(self: *AgentSession, cost_usd: f64, input_tokens: u64, output_tokens: u64) void {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        if (cost_usd > 0) self.side_channel_cost.total_usd += cost_usd;
+        self.side_channel_cost.input_tokens += input_tokens;
+        self.side_channel_cost.output_tokens += output_tokens;
+        self.side_channel_cost.request_count += 1;
+    }
+
+    pub fn sideChannelCostSnapshot(self: *AgentSession) SideChannelCost {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        return self.side_channel_cost;
+    }
+
+    const PendingSideChannelDebit = struct {
+        pending: f64 = 0,
+        snapshot_total: f64 = 0,
+    };
+
+    fn peekPendingSideChannelCostDebit(self: *AgentSession) PendingSideChannelDebit {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        return .{
+            .pending = @max(@as(f64, 0), self.side_channel_cost.total_usd - self.side_channel_cost.charged_usd),
+            .snapshot_total = self.side_channel_cost.total_usd,
+        };
+    }
+
+    fn commitSideChannelCostDebit(self: *AgentSession, charged_up_to: f64) void {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        const capped = @min(charged_up_to, self.side_channel_cost.total_usd);
+        if (capped > self.side_channel_cost.charged_usd) {
+            self.side_channel_cost.charged_usd = capped;
+        }
+    }
+
+    fn cumulativeCostUsd(self: *AgentSession) f64 {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        return self.main_runs_cost_usd + self.side_channel_cost.total_usd;
+    }
+
+    pub fn canAffordAutoTitle(self: *AgentSession, model: []const u8, request_gate: ?request_gate_mod.Gate) bool {
+        if (request_gate) |gate| {
+            if (!gate.allowsRequest(.{
+                .max_input_tokens = session_autotitle.ESTIMATED_INPUT_TOKENS,
+                .max_output_tokens = session_autotitle.ESTIMATED_OUTPUT_TOKENS,
+            })) return false;
+        }
+        const budget = self.runPolicy().cost_budget_usd orelse return true;
+        const spent = self.cumulativeCostUsd();
+        const estimated = session_autotitle.estimateCostUsd(model);
+        if (spent >= budget) return false;
+        return (budget - spent) >= estimated;
+    }
+
+    pub const OwnedAutoTitleSelection = struct {
+        model: []u8,
+        reasoning_effort: types.ReasoningEffort,
+        max_tokens_override: ?u32,
+
+        pub fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void {
+            allocator.free(self.model);
+        }
+    };
+
+    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const pid = session_autotitle.inferProviderId(self.provider_id, self.provider.kind(), self.dialect, self.base_url);
+        const sel = session_autotitle.selectProfile(.{
+            .provider_id = pid,
+            .wire = session_autotitle.Wire.fromProvider(self.provider.kind(), self.openai_protocol),
+            .current_model = self.model,
+            .base_url = self.base_url,
+            .custom_base_url = self.custom_base_url,
+            .catalog = if (self.model_catalog) |*catalog| catalog else null,
+        }) orelse return null;
+        return .{
+            .model = try allocator.dupe(u8, sel.model),
+            .reasoning_effort = sel.reasoning_effort,
+            .max_tokens_override = sel.max_tokens_override,
+        };
+    }
+
+    pub fn isTeammateSession(self: *const AgentSession) bool {
+        const s = if (self.swarm) |*swarm| swarm else return false;
+        return !s.is_lead;
+    }
+
+    pub fn makeAutoTitleProvider(
+        self: *AgentSession,
+        allocator: std.mem.Allocator,
+        selection: session_autotitle.Selection,
+        stream_idle_timeout_ms: u64,
+    ) !provider_factory.OwnedProvider {
+        var owned = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var spec = self.currentProviderSpec();
+            spec.model = selection.model;
+            spec.dialect = self.dialect.rebind(self.model, selection.model);
+            break :blk try provider_factory.makeProviderOwningRouteFor(
+                allocator,
+                spec.kind,
+                .{ .replaceable = spec.credential },
+                spec.model,
+                spec.base_url,
+                spec.openai_protocol,
+                spec.dialect_resolver,
+                .{
+                    .auth_scheme = spec.auth_scheme,
+                    .dialect = spec.dialect,
+                    .limits = .{
+                        .catalog = spec.model_catalog,
+                        .model_context = spec.model_context,
+                        .max_tokens_override = selection.max_tokens_override,
+                    },
+                    .stream_idle_timeout_ms = stream_idle_timeout_ms,
+                    .stream_body_idle_timeout_ms = stream_idle_timeout_ms,
+                    .capability_declarations = spec.capability_declarations,
+                    .token_renewal = spec.token_renewal,
+                    .web_search = null,
+                },
+            );
+        };
+        errdefer owned.deinit();
+        owned.provider().setReasoningEffort(selection.reasoning_effort) catch {};
+        return owned;
+    }
+
     pub fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider {
         return buildProvider(std.heap.c_allocator, self.currentProviderSpec(), .{ .purpose = .detached, .overrides = self.request_overrides });
     }
@@ -2460,6 +2647,8 @@ pub const AgentSession = struct {
         errdefer allocator.free(model);
         const base_url = if (config.base_url) |url| try allocator.dupe(u8, url) else null;
         errdefer if (base_url) |url| allocator.free(url);
+        const provider_id = if (config.provider_id) |pid| try allocator.dupe(u8, pid) else null;
+        errdefer if (provider_id) |pid| allocator.free(pid);
         const auth_scheme = try dupeAuthScheme(allocator, config.auth_scheme);
         errdefer freeAuthScheme(allocator, auth_scheme);
         if (config.web_search) |backend| try checkWebSearchBackend(config.provider_kind, config.openai_protocol, config.base_url, backend);
@@ -2525,6 +2714,9 @@ pub const AgentSession = struct {
         errdefer allocator.free(artifact_root);
         const earlier_artifact_root = try config.artifact_store.resolveEarlierRoot(allocator, workspace, session_id);
         errdefer allocator.free(earlier_artifact_root);
+        const sessions_root_src = if (config.sessions_root.len > 0) config.sessions_root else workspace.state_root;
+        const sessions_root_abs = try allocator.dupe(u8, sessions_root_src);
+        errdefer allocator.free(sessions_root_abs);
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);
         errdefer allocator.free(run_journal_root);
         if (config.run_journal.enabled()) try util_fs.mkdirParents(run_journal_root);
@@ -2553,6 +2745,10 @@ pub const AgentSession = struct {
             .token_renewal = config.token_renewal,
             .model = model,
             .base_url = base_url,
+            .provider_id = provider_id,
+            .custom_base_url = config.custom_base_url,
+            .agent_depth = config.agent_depth,
+            .auto_title_override = config.auto_title_override,
             .openai_protocol = config.openai_protocol,
             .auth_scheme = auth_scheme,
             .dialect = config.dialect,
@@ -2564,6 +2760,7 @@ pub const AgentSession = struct {
             .workspace = workspace,
             .artifact_root = artifact_root,
             .earlier_artifact_root = earlier_artifact_root,
+            .sessions_root_abs = sessions_root_abs,
             .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .earlier_run_journal_root = earlier_run_journal_root,
@@ -2582,6 +2779,7 @@ pub const AgentSession = struct {
             .host_ui_requester = config.ui_requester,
             .host_run_ui_requester = config.run_ui_requester,
             .host_identity_ctx = config.host_identity_ctx,
+            .background_host_tools = config.background_host_tools,
             .prompt_profile = prompt_profile,
             .goal_state = goal_state,
             .swarm = swarm_ctx,
@@ -2626,6 +2824,7 @@ pub const AgentSession = struct {
         // options): autoAllowBashIfSandboxed allows only a call they really
         // confine, and a sandboxed shell ignores `dangerouslyDisableSandbox`.
         self.permission_ctx.sandbox = self.workspace.sandbox();
+        self.permission_ctx.sessions_root_abs = self.sessions_root_abs;
         self.lent_permissions.publish(self.permission_ctx.settings, self.workspace.additional_dirs);
         for (AGENT_JOB_TOOLS) |name| {
             if (selected_tools.contains(name)) {
@@ -2786,7 +2985,7 @@ pub const AgentSession = struct {
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
         return .{
-            .endpoint = self.agentJobEndpoint(self.model, self.base_url, self.provider.kind(), self.openai_protocol, self.auth_scheme, self.dialect),
+            .endpoint = self.agentJobEndpoint(self.model, self.base_url, self.provider.kind(), self.openai_protocol, self.auth_scheme, self.dialect, self.webSearchBackend()),
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .capability_declarations = self.model_capabilities,
             .ask_host_off_run_thread = false,
@@ -2804,6 +3003,7 @@ pub const AgentSession = struct {
         openai_protocol: types.OpenAIProtocol,
         auth_scheme: ?AuthScheme,
         dialect: @import("metacodes-ai").provider.vendor.Declaration,
+        web_search: ?WebSearchBackend,
     ) AgentJobRegistry.Endpoint {
         return .{
             .credential = .{ .replaceable = self.credential },
@@ -2813,6 +3013,7 @@ pub const AgentSession = struct {
             .openai_protocol = openai_protocol,
             .auth_scheme = auth_scheme,
             .dialect = dialect,
+            .web_search = backendRoute(web_search, model),
         };
     }
 
@@ -2827,6 +3028,13 @@ pub const AgentSession = struct {
     fn agentJobsRunning(self: *AgentSession) bool {
         const registry = if (self.agent_jobs) |*registry| registry else return false;
         return registry.runningCount() != 0;
+    }
+
+    fn noteClosing(self: *AgentSession, reason: ClosingReason) void {
+        const active = if (self.agent_jobs) |*registry| registry.beginClosing() else 0;
+        if (active != 0) {
+            if (self.closing_hook) |hook| hook.notify(hook.ctx, reason);
+        }
     }
 
     pub fn stopBackgroundWork(self: *AgentSession) LifecycleError!void {
@@ -2853,6 +3061,7 @@ pub const AgentSession = struct {
             self.state = previous;
             self.mutex.unlock();
         }
+        self.noteClosing(.stop_background);
         if (self.agent_jobs) |*registry| registry.stop();
         if (self.swarm) |*swarm| swarm.detachTeam();
         if (self.jobs) |*registry| _ = registry.killAll();
@@ -2889,6 +3098,7 @@ pub const AgentSession = struct {
         const runtime = self.runtime;
         const sid = self.session_id;
         const lender = self.permission_lender;
+        self.noteClosing(.destroy);
         if (self.agent_jobs) |*registry| registry.deinit();
         if (self.swarm) |*s| s.deinit();
         if (self.swarm_self_name) |n| allocator.free(n);
@@ -2927,9 +3137,11 @@ pub const AgentSession = struct {
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
         allocator.free(self.artifact_root);
         allocator.free(self.earlier_artifact_root);
+        allocator.free(self.sessions_root_abs);
         allocator.free(self.run_journal_root);
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
+        if (self.provider_id) |pid| allocator.free(pid);
         freeAuthScheme(allocator, self.auth_scheme);
         if (self.web_search) |backend| backend.deinit(allocator);
         self.clearPendingModelSwitch();
@@ -3090,7 +3302,7 @@ pub const AgentSession = struct {
             return err;
         };
         errdefer model_switch.discard(self.allocator);
-        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect), self.token_renewal) catch |err| {
+        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect, self.webSearchBackend()), self.token_renewal) catch |err| {
             self.cancelMutation();
             return err;
         };
@@ -3467,6 +3679,33 @@ pub const AgentSession = struct {
     pub fn setRunPolicy(self: *AgentSession, policy: run_policy_mod.RunPolicy) RunPolicyMutationError!void {
         var next = try run_policy_mod.Owned.initCopy(self.allocator, policy);
         errdefer next.deinit();
+
+        self.mutex.lock();
+        switch (self.state) {
+            .idle => {},
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
+                self.mutex.unlock();
+                return error.SessionBusy;
+            },
+            .poisoned, .destroying => {
+                self.mutex.unlock();
+                return error.InvalidSessionState;
+            },
+        }
+        const overrides_changed = !next.policy.request_overrides.eql(self.request_overrides);
+        const max_tokens_changed = next.policy.request_overrides.max_tokens != self.request_overrides.max_tokens;
+        if (overrides_changed and self.in_flight_provider_cancels != 0) {
+            self.mutex.unlock();
+            return error.SessionBusy;
+        }
+        self.state = .mutating;
+        self.mutex.unlock();
+        errdefer self.cancelMutation();
+
+        if (self.agent_jobs) |*registry| {
+            if ((max_tokens_changed or overrides_changed) and registry.isClosing()) return error.InvalidSessionState;
+        }
+
         const reused = next.policy.rsi and self.rsi_policy != null and
             std.mem.eql(u8, self.run_policy.policy.rsi_policy orelse "", next.policy.rsi_policy.?);
         const loaded: ?*rsi_mod.Loaded = if (next.policy.rsi and !reused) blk: {
@@ -3484,10 +3723,8 @@ pub const AgentSession = struct {
         };
         var wanted = next.policy.request_overrides;
         wanted.prompt_cache_key = try self.keepCacheKey(wanted.prompt_cache_key);
-        const max_tokens_changed = wanted.max_tokens != self.request_overrides.max_tokens;
-        const overrides_changed = !wanted.eql(self.request_overrides);
         var replacement: ?provider_factory.OwnedProvider = null;
-        defer if (replacement) |*unused| unused.deinit();
+        errdefer if (replacement) |*unused| unused.deinit();
         if (overrides_changed) {
             replacement = buildProvider(self.allocator, self.currentProviderSpec(), .{
                 .purpose = .session,
@@ -3499,12 +3736,30 @@ pub const AgentSession = struct {
                 else => |other| other,
             };
         }
-        try self.commitRunPolicy(&next, policy, loaded, reused, wanted, &replacement);
+        const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
+        if (loaded != null) try self.rsi_policies.ensureUnusedCapacity(self.allocator, 1);
+
         if (self.agent_jobs) |*registry| {
-            if (max_tokens_changed)
-                registry.setLimits(limitsFor(wanted, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null)) catch {};
-            if (overrides_changed) registry.setRequestOverrides(providerOverrides(wanted)) catch {};
+            if (max_tokens_changed or overrides_changed) {
+                registry.setLimitsAndOverrides(
+                    if (max_tokens_changed)
+                        limitsFor(wanted, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null)
+                    else
+                        null,
+                    if (overrides_changed) providerOverrides(wanted) else null,
+                ) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.RegistryClosed => error.InvalidSessionState,
+                };
+            }
         }
+
+        var previous_provider = self.commitRunPolicy(&next, policy, loaded, reused, tiers, wanted, replacement);
+        if (previous_provider) |*old| old.deinit();
+        self.mutex.lock();
+        std.debug.assert(self.state == .mutating);
+        self.state = .idle;
+        self.mutex.unlock();
     }
 
     fn commitRunPolicy(
@@ -3513,31 +3768,28 @@ pub const AgentSession = struct {
         policy: run_policy_mod.RunPolicy,
         loaded: ?*rsi_mod.Loaded,
         reused: bool,
+        tiers: ?*const model_tiers_mod.ProviderTiers,
         wanted: run_policy_mod.RequestOverrides,
-        replacement: *?provider_factory.OwnedProvider,
-    ) RunPolicyMutationError!void {
+        replacement: ?provider_factory.OwnedProvider,
+    ) ?provider_factory.OwnedProvider {
         self.mutex.lock();
         defer self.mutex.unlock();
-        switch (self.state) {
-            .idle => {},
-            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => return error.SessionBusy,
-            .poisoned, .destroying => return error.InvalidSessionState,
-        }
-        if (replacement.* != null and self.in_flight_provider_cancels != 0) return error.SessionBusy;
-        const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
-        if (loaded) |kept| try self.rsi_policies.append(self.allocator, kept);
+        std.debug.assert(self.state == .mutating);
+        if (loaded) |kept| self.rsi_policies.appendAssumeCapacity(kept);
         const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions or
             self.run_policy.policy.session_start_date != policy.session_start_date;
         self.run_policy.deinit();
         self.run_policy = next.*;
         self.model_tiers = tiers;
         self.request_overrides = wanted;
-        if (replacement.*) |rebuilt| {
-            replacement.* = self.provider;
+        var previous: ?provider_factory.OwnedProvider = null;
+        if (replacement) |rebuilt| {
+            previous = self.provider;
             self.provider = rebuilt;
         }
         if (!reused) self.rsi_policy = if (loaded) |kept| &kept.parsed.value else null;
         if (instructions_changed) self.resetFirstUserContext();
+        return previous;
     }
 
     fn keepCacheKey(self: *AgentSession, key: ?[]const u8) error{OutOfMemory}!?[]const u8 {
@@ -3959,6 +4211,33 @@ pub const AgentSession = struct {
         self.last_prompt_manifest = owned;
     }
 
+    pub fn unsentOverrides(self: *AgentSession) UnsentOverrides {
+        const provider = self.provider.provider();
+        return .{
+            .fields = provider.unsentOverrides(providerOverrides(self.request_overrides)),
+            .kind = self.provider.kind(),
+            .openai_protocol = self.openai_protocol,
+        };
+    }
+
+    fn announceUnsentOverrides(self: *AgentSession) void {
+        const unsent = self.unsentOverrides();
+        if (unsent.fields.eql(self.reported_unsent_overrides)) return;
+        self.reported_unsent_overrides = unsent.fields;
+        if (unsent.fields.isEmpty()) return;
+        self.callback_mutex.lock();
+        defer self.callback_mutex.unlock();
+        self.mutex.lock();
+        const already_failed = self.callback_failed;
+        const run_id = self.active_run_id;
+        const sink = self.active_sink;
+        self.mutex.unlock();
+        if (already_failed or run_id == 0) return;
+        const active = sink orelse return;
+        const deliver = active.unsent_overrides orelse return;
+        if (!deliver(active.ctx, self.session_id, run_id, unsent)) self.noteCallbackFailure();
+    }
+
     pub fn compact(
         self: *AgentSession,
         operation_id: u64,
@@ -4240,6 +4519,8 @@ pub const AgentSession = struct {
         errdefer self.allocator.free(model);
         const base_url = if (route.base_url) |url| try self.allocator.dupe(u8, url) else null;
         errdefer if (base_url) |url| self.allocator.free(url);
+        const provider_id = if (route.provider_id) |pid| try self.allocator.dupe(u8, pid) else null;
+        errdefer if (provider_id) |pid| self.allocator.free(pid);
         const auth_scheme = try dupeAuthScheme(self.allocator, route.auth_scheme);
         errdefer freeAuthScheme(self.allocator, auth_scheme);
         const web_search = try OwnedWebSearchBackend.copyOptional(self.allocator, route.web_search);
@@ -4270,7 +4551,7 @@ pub const AgentSession = struct {
             .replace => |*pending| pending.previous_route = try self.capturePreviousRoute(pending.previous_model),
             .clear, .keep => {},
         }
-        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect), route.token_renewal);
+        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect, if (web_search) |*backend| backend.view() else null), route.token_renewal);
 
         self.applyModelSwitch(model_switch);
         self.conversation.invalidateUsageAnchor();
@@ -4279,11 +4560,14 @@ pub const AgentSession = struct {
         const previous_provider = self.provider;
         const previous_model = self.model;
         const previous_base_url = self.base_url;
+        const previous_provider_id = self.provider_id;
         const previous_auth_scheme = self.auth_scheme;
         const previous_web_search = self.web_search;
         self.provider = provider;
         self.model = model;
         self.base_url = base_url;
+        self.provider_id = provider_id;
+        self.custom_base_url = route.custom_base_url;
         self.openai_protocol = route.openai_protocol;
         self.auth_scheme = auth_scheme;
         self.dialect = route.dialect;
@@ -4299,6 +4583,7 @@ pub const AgentSession = struct {
         previous_provider.deinit();
         self.allocator.free(previous_model);
         if (previous_base_url) |url| self.allocator.free(url);
+        if (previous_provider_id) |pid| self.allocator.free(pid);
         freeAuthScheme(self.allocator, previous_auth_scheme);
         if (previous_web_search) |backend| backend.deinit(self.allocator);
 
@@ -4505,13 +4790,28 @@ pub const AgentSession = struct {
         return if (self.working_root.load(.acquire)) |root| root.path else self.workspace.root;
     }
 
+    /// Return a tear-free path-matching context for this Session with
+    /// `additional_dirs` cleared so callers outside an idle-exclusive Run
+    /// cannot retain a slice that `setAdditionalDirectories` may free.
+    /// Reads the atomic `workingRoot()` without acquiring `mutex`, avoiding
+    /// any lock-order inversion with `LentPermissions.mutex`.
+    pub fn permissionMatchContext(self: *const AgentSession) permission.MatchContext {
+        const root = self.workingRoot();
+        return .{
+            .cwd = root,
+            .project_root = root,
+            .home = self.workspace.home,
+            .additional_dirs = &.{},
+            .alloc = self.permission_ctx.allocator,
+        };
+    }
+
     fn workingRootCallback(raw: *anyopaque) []const u8 {
         const self: *AgentSession = @ptrCast(@alignCast(raw));
         return self.workingRoot();
     }
 
-    fn worktreePush(raw: *anyopaque, path: []const u8, original: []const u8) anyerror!void {
-        const self: *AgentSession = @ptrCast(@alignCast(raw));
+    pub fn pushWorkingRoot(self: *AgentSession, path: []const u8, original: []const u8) anyerror!void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (!std.mem.eql(u8, self.workingRoot(), original)) return error.WorktreeRootChanged;
@@ -4526,8 +4826,7 @@ pub const AgentSession = struct {
         self.permission_ctx.match_ctx.project_root = root.path;
     }
 
-    fn worktreePop(raw: *anyopaque, allocator: std.mem.Allocator) anyerror!?@import("metacodes-coding").tools.worktree.WorktreeEntry {
-        const self: *AgentSession = @ptrCast(@alignCast(raw));
+    pub fn popWorkingRoot(self: *AgentSession, allocator: std.mem.Allocator) anyerror!?@import("metacodes-coding").tools.worktree.WorktreeEntry {
         self.mutex.lock();
         defer self.mutex.unlock();
         const frame = if (self.worktree_stack.items.len == 0) return null else self.worktree_stack.items[self.worktree_stack.items.len - 1];
@@ -4540,6 +4839,16 @@ pub const AgentSession = struct {
         self.permission_ctx.match_ctx.cwd = previous;
         self.permission_ctx.match_ctx.project_root = previous;
         return .{ .worktree_path = path_copy, .original_cwd = original_copy };
+    }
+
+    fn worktreePush(raw: *anyopaque, path: []const u8, original: []const u8) anyerror!void {
+        const self: *AgentSession = @ptrCast(@alignCast(raw));
+        return self.pushWorkingRoot(path, original);
+    }
+
+    fn worktreePop(raw: *anyopaque, allocator: std.mem.Allocator) anyerror!?@import("metacodes-coding").tools.worktree.WorktreeEntry {
+        const self: *AgentSession = @ptrCast(@alignCast(raw));
+        return self.popWorkingRoot(allocator);
     }
 
     pub fn setCompactionControl(
@@ -4808,6 +5117,7 @@ pub const AgentSession = struct {
             _ = self.poisonRun();
             return err;
         };
+        self.announceUnsentOverrides();
 
         const policy = if (constraints.policy) |policy| policy.* else self.run_policy.policy;
         const kg_recall: ?[]u8 = switch (input) {
@@ -4816,6 +5126,14 @@ pub const AgentSession = struct {
         };
         defer if (kg_recall) |text| self.allocator.free(text);
         const kg_context = self.firstUserContext();
+        const side_channel_debit = if (policy.cost_budget_usd != null)
+            self.peekPendingSideChannelCostDebit()
+        else
+            PendingSideChannelDebit{};
+        const effective_cost_budget_usd: ?f64 = if (policy.cost_budget_usd) |budget|
+            @max(@as(f64, 0), budget - side_channel_debit.pending)
+        else
+            null;
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(self), .hasPendingFn = runInputPending },
@@ -4826,7 +5144,7 @@ pub const AgentSession = struct {
             .hide_deferred_tools = policy.defer_mcp_tools,
             .host_notifications = true,
             .host_services = .{ .ctx = self, .worktree_scope = .session, .worktreePushFn = worktreePush, .worktreePopFn = worktreePop, .workingRootFn = workingRootCallback },
-            .cost_budget_usd = policy.cost_budget_usd,
+            .cost_budget_usd = effective_cost_budget_usd,
             .check_gate = policy.check_gate,
             .isolated_verifier = policy.isolated_verifier,
             .learning_turn = learning_turn.labelled(policy.learning_turn, run_control),
@@ -4860,6 +5178,8 @@ pub const AgentSession = struct {
             .host_run = if (self.host_identity_ctx) |hctx| .{
                 .identity = identity,
                 .host_session_ctx = hctx,
+                .session_tools = self.tools.dispatcher(),
+                .background_host_tools = self.background_host_tools,
             } else null,
             .ui_requester = self.permission_ctx.ui_requester,
             .response_observer = self.response_observer,
@@ -4928,6 +5248,17 @@ pub const AgentSession = struct {
             return error.RunJournalFailed;
         };
 
+        const budget_exhausted_by_debit = native_result.stop_reason == .budget and
+            effective_cost_budget_usd != null and effective_cost_budget_usd.? == 0;
+        const run_consumed_budget = native_result.turns > 0 or native_result.cost_usd > 0 or budget_exhausted_by_debit;
+        if (policy.cost_budget_usd != null and side_channel_debit.pending > 0 and run_consumed_budget) {
+            self.commitSideChannelCostDebit(side_channel_debit.snapshot_total);
+        }
+        if (native_result.cost_usd > 0) {
+            self.side_channel_cost_mutex.lock();
+            self.main_runs_cost_usd += native_result.cost_usd;
+            self.side_channel_cost_mutex.unlock();
+        }
         const completion = self.finishRunLifecycle();
         if (completion.callback_failed) {
             if (native_result.suspend_info) |suspend_info| suspend_info.deinit();
@@ -5652,6 +5983,96 @@ test "request overrides outlive the run policy that named them, and a Task sub-a
     try std.testing.expect(session.agent_jobs.?.request_overrides.isEmpty());
 }
 
+test "#1570 setRunPolicy surfaces registry OOM and closed errors without mutating session or registry" {
+    const a = std.testing.allocator;
+    const runtime = try AgentRuntime.create(a, .{ .builtin_tools = &.{ "Read", "Task" } });
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer a.free(cwd);
+    const session = try runtime.createSession(.{
+        .provider_kind = .openai,
+        .api_key = "test-key",
+        .model = "kimi-k2",
+        .permission_mode = .default,
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{ "Read", "Task" },
+    });
+    defer session.destroy() catch unreachable;
+
+    var catalog = @import("metacodes-ai").api.catalog.Catalog.init(a);
+    try catalog.loadFromModelsListJson("{\"data\":[{\"id\":\"kimi-k2\",\"max_tokens\":4096,\"max_input_tokens\":65536}]}");
+    try session.setModelCatalog(catalog);
+
+    try session.setRunPolicy(.{
+        .cost_budget_usd = 2,
+        .request_overrides = .{ .temperature = 0.25, .prompt_cache_key = "cache-old", .max_tokens = 500 },
+    });
+
+    const registry = &session.agent_jobs.?;
+    const saved_override_child = registry.override_strings.child_allocator;
+    var failing_overrides = std.testing.FailingAllocator.init(saved_override_child, .{ .fail_index = 0, .resize_fail_index = 0 });
+    registry.override_strings.child_allocator = failing_overrides.allocator();
+    defer registry.override_strings.child_allocator = saved_override_child;
+    const huge_key = "k" ** 8192;
+    try std.testing.expectError(error.OutOfMemory, session.setRunPolicy(.{
+        .cost_budget_usd = 9,
+        .request_overrides = .{ .temperature = 0.9, .prompt_cache_key = huge_key, .max_tokens = 999 },
+    }));
+    registry.override_strings.child_allocator = saved_override_child;
+
+    try std.testing.expectEqual(@as(?f64, 2), session.runPolicy().cost_budget_usd);
+    try std.testing.expectEqual(@as(?u32, 500), session.request_overrides.max_tokens);
+    try std.testing.expectEqual(@as(?f32, 0.25), session.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", session.request_overrides.prompt_cache_key.?);
+    try std.testing.expectEqualStrings("cache-old", session.provider.provider().requestOverrides().prompt_cache_key.?);
+    try std.testing.expectEqual(@as(?f32, 0.25), session.provider.provider().requestOverrides().temperature);
+    try std.testing.expectEqual(@as(?u32, 500), registry.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), registry.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", registry.request_overrides.prompt_cache_key.?);
+    try std.testing.expect(session.state == .idle);
+
+    const saved_registry_alloc = registry.allocator;
+    var failing_limits = std.testing.FailingAllocator.init(saved_registry_alloc, .{ .fail_index = 0 });
+    registry.allocator = failing_limits.allocator();
+    defer registry.allocator = saved_registry_alloc;
+    try std.testing.expectError(error.OutOfMemory, session.setRunPolicy(.{
+        .cost_budget_usd = 9,
+        .request_overrides = .{ .temperature = 0.8, .prompt_cache_key = "cache-new", .max_tokens = 888 },
+    }));
+    registry.allocator = saved_registry_alloc;
+
+    try std.testing.expectEqual(@as(?f64, 2), session.runPolicy().cost_budget_usd);
+    try std.testing.expectEqual(@as(?u32, 500), session.request_overrides.max_tokens);
+    try std.testing.expectEqual(@as(?f32, 0.25), session.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", session.request_overrides.prompt_cache_key.?);
+    try std.testing.expectEqual(@as(?u32, 500), registry.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), registry.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", registry.request_overrides.prompt_cache_key.?);
+    try std.testing.expect(session.state == .idle);
+
+    try session.stopBackgroundWork();
+    const override_arena_before = session.override_strings.queryCapacity();
+    const tier_arena_before = session.tier_tables.queryCapacity();
+    var closed_tier = "tier-after-close".*;
+    try std.testing.expectError(error.InvalidSessionState, session.setRunPolicy(.{
+        .cost_budget_usd = 9,
+        .model_tiers = .{ .low = .{ .model = &closed_tier } },
+        .request_overrides = .{ .temperature = 0.8, .prompt_cache_key = "cache-new", .max_tokens = 888 },
+    }));
+    try std.testing.expectEqual(override_arena_before, session.override_strings.queryCapacity());
+    try std.testing.expectEqual(tier_arena_before, session.tier_tables.queryCapacity());
+
+    try std.testing.expectEqual(@as(?f64, 2), session.runPolicy().cost_budget_usd);
+    try std.testing.expectEqual(@as(?u32, 500), session.request_overrides.max_tokens);
+    try std.testing.expectEqual(@as(?f32, 0.25), session.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", session.request_overrides.prompt_cache_key.?);
+    try std.testing.expectEqualStrings("cache-old", session.provider.provider().requestOverrides().prompt_cache_key.?);
+    try std.testing.expectEqual(@as(?u32, 500), registry.limits.?.max_tokens_override);
+    try std.testing.expectEqual(@as(?f32, 0.25), registry.request_overrides.temperature);
+    try std.testing.expectEqualStrings("cache-old", registry.request_overrides.prompt_cache_key.?);
+    try std.testing.expect(session.state == .idle);
+}
+
 test "each provider the Session builds is configured as its path's row says" {
     const a = std.testing.allocator;
     const runtime = try createTestRuntime(a);
@@ -5892,6 +6313,29 @@ const SecretFreeObserver = struct {
         self.backing.rawFree(memory, alignment, ret_addr);
     }
 };
+
+test "a refused destroy and an admitted destroy without a background job both notify no closing hook" {
+    const runtime = try createTestRuntime(std.testing.allocator);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer std.testing.allocator.free(cwd);
+    const self = try createTestSession(runtime, .default, cwd);
+    var notices: u32 = 0;
+    const Counter = struct {
+        fn notify(raw: *anyopaque, reason: ClosingReason) void {
+            const count: *u32 = @ptrCast(@alignCast(raw));
+            std.debug.assert(reason == .destroy);
+            count.* += 1;
+        }
+    };
+    self.closing_hook = .{ .ctx = &notices, .notify = Counter.notify };
+    self.state = .running;
+    try std.testing.expectError(error.SessionBusy, self.destroy());
+    try std.testing.expectEqual(@as(u32, 0), notices);
+    self.state = .idle;
+    try self.destroy();
+    try std.testing.expectEqual(@as(u32, 0), notices);
+}
 
 test "AgentSession erases each replaced credential when it is replaced and the last one at destroy" {
     // 1009, 1013 and 1019 bytes: lengths no path, catalog entry or buffer shares (#70).

@@ -82,6 +82,7 @@ pub const cron_registry = @import("metacodes-coding").core.cron_registry;
 pub const cache_break = @import("metacodes-coding").core.cache_break;
 pub const transcript = @import("metacodes-coding").core.transcript;
 pub const session_lock = @import("metacodes-coding").core.session_lock;
+pub const session_query = @import("metacodes-coding").core.session_query;
 pub const event_journal = @import("metacodes-base").util.event_journal; // bounded seq+epoch event log for SSE-style replay
 pub const session_host = @import("metacodes-session").core.session_host; // multi-session service over AgentSession for network Hosts
 pub const typed_submission = @import("metacodes-coding").core.typed_submission; // a submission's source/kind/key/attributes and its template (#447)
@@ -294,4 +295,6 @@ test {
     _ = &@import("metacodes-teamwork").progress;
     // Reached through the Bash tool, not re-exported: name it so its own tests run.
     _ = &@import("metacodes-coding").core.command_file_changes;
+    _ = &@import("metacodes-coding").core.session_autotitle;
+    _ = &@import("metacodes-session").core.session_autotitle_runner;
 }

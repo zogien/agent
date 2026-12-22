@@ -8,7 +8,7 @@ const { exportSnapshot, restoreSnapshot } = require('./checkpoint');
 const { addonPath, candidateLibraryPaths } = require('./location');
 const path = require('node:path');
 
-const ABI_REVISION = 35;
+const ABI_REVISION = 36;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -103,8 +103,8 @@ function loadNative(explicit) {
     tried.push(candidate);
   }
   const error = new Error(
-    'metacodes: AgentCore shared library not found. Set METACODES_AGENTCORE_LIB or install ' +
-      `metacodes with its SDK. Tried: ${tried.join(', ')}`,
+    'metacodes: AgentCore shared library not found. Set METACODES_AGENTCORE_LIB, or ' +
+      `METACODES_AGENTCORE_SDK to an AgentCore bundle. Tried: ${tried.join(', ')}`,
   );
   error.code = 'LIBRARY_NOT_FOUND';
   throw error;
@@ -328,11 +328,11 @@ function toolDeadline(timeoutMs, abortOnTimeout) {
   return { timeoutMs: timeoutOption(timeoutMs, 'timeoutMs'), abortOnTimeout };
 }
 
-function abortCalls(calls, ids = calls.keys()) {
+function abortCalls(calls, ids = calls.keys(), message = 'Run ended') {
   for (const id of ids) {
     const controller = calls.get(id);
     calls.delete(id);
-    controller?.abort(new DOMException('Run ended', 'AbortError'));
+    controller?.abort(new DOMException(message, 'AbortError'));
   }
 }
 
@@ -375,6 +375,14 @@ class UiRequest {
     this.kind = kind;
     this.data = data;
     this.signal = signal;
+  }
+
+  get reason() {
+    return this.data.reason;
+  }
+
+  get toolServer() {
+    return this.data.tool ? this.data.tool.server : undefined;
   }
 
   _permission(choice) {
@@ -664,6 +672,7 @@ class Session {
       initialGoalJson = '',
       diagnosticEvents = false,
       extendedEvents = false,
+      backgroundHostTools = true,
       hasPendingInput,
       tools,
       permissionMode = 'default',
@@ -680,6 +689,9 @@ class Session {
     const backend = webSearchBackend(webSearch);
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
+    }
+    if (typeof backgroundHostTools !== 'boolean') {
+      throw new TypeError('backgroundHostTools must be a boolean');
     }
     if (hasPendingInput !== undefined && typeof hasPendingInput !== 'function') {
       throw new TypeError('hasPendingInput must be a function');
@@ -713,6 +725,7 @@ class Session {
     this._native = runtime._native;
     this._onEvent = onEvent;
     this._onUiRequest = onUiRequest;
+    this._jobCalls = new Map();
     this._nextRunId = 1n;
     this._nextCompactId = 1n;
     this._compact = null;
@@ -731,7 +744,7 @@ class Session {
     const bindSkills = skillCatalog !== undefined || skillPolicy !== undefined;
     const config = {
       newSessionId, initialGoalJson,
-      callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
+      callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
       pendingInputEnabled: hasPendingInput ? 1 : 0,
       hasUiHandler: Boolean(onUiRequest),
       uiTimeoutMs: BigInt(timeoutOption(uiTimeoutMs, 'uiTimeoutMs') ?? 0),
@@ -786,7 +799,7 @@ class Session {
     }
   }
 
-  _dispatch(kind, a, b, index, runId, sessionId, hasDeadline) {
+  _dispatch(kind, a, b, index, runId, sessionId, hasDeadline, jobId) {
     if (kind === 'event') this._event(a, b);
     else if (kind === 'constraint_release') {
       this._constraintCallbacks.delete(a);
@@ -818,7 +831,7 @@ class Session {
       }
     }
     else if (kind === 'timeout') {
-      const calls = this._active?.calls;
+      const calls = this._jobCalls.has(a) ? this._jobCalls : this._active?.calls;
       if (calls) {
         calls.get(a)?.abort(new DOMException('Request timed out', 'TimeoutError'));
         calls.delete(a);
@@ -832,29 +845,31 @@ class Session {
         beforeContextTokens: a.beforeContextTokens, afterContextTokens: a.afterContextTokens, usage: a.usage });
     } else if (kind === 'done') this._done(a);
     else if (kind === 'ui' || kind === 'tool') {
-      const active = this._active;
-      if (!active || active.runId !== runId || active.cancel) return;
+      // A background sub-agent's call belongs to its job, whatever Run is active.
+      const active = jobId ? null : this._active;
+      if (!jobId && (!active || active.runId !== runId || active.cancel)) return;
+      const calls = jobId ? this._jobCalls : active.calls;
       const controller = new AbortController();
-      active.calls.set(a, controller);
+      calls.set(a, controller);
       const finish = (status, text) => {
-        if (!active.calls.has(a) || this._active !== active || !this._handle) return false;
+        if (!calls.has(a) || (active && this._active !== active) || !this._handle) return false;
         if (this._native.completeCall(this._handle, a, status, text) === false) {
           if (!hasDeadline) {
-            active.calls.delete(a);
+            calls.delete(a);
             controller.abort(new DOMException('Call closed', 'AbortError'));
           }
           return false;
         }
-        active.calls.delete(a);
+        calls.delete(a);
         return true;
       };
       if (kind === 'ui') return this._uiRequest(finish, b, active, controller.signal);
       const hostTool = this.runtime.hostTools[index];
-      const context = { sessionId, runId, callId: a, signal: controller.signal };
+      const context = { sessionId, runId, jobId: jobId || null, callId: a, signal: controller.signal };
       const execute = async () => {
         const args = JSON.parse(b || '{}');
         if (hostTool.mediaType !== undefined) {
-          await hostTool.handler(args, context, streamSink(this, active.calls, context));
+          await hostTool.handler(args, context, streamSink(this, calls, context));
           return '';
         }
         const value = await hostTool.handler(args, context);
@@ -1246,6 +1261,7 @@ class Session {
 
   stopBackgroundWork() {
     this._native.sessionStopBackground(this._handle);
+    abortCalls(this._jobCalls, undefined, 'Background jobs stopped');
   }
 
   abortTeamworkInterview(runId) {
@@ -1296,6 +1312,7 @@ class Session {
   async stopBackgroundWorkAsync() {
     if (!this._handle) return;
     await this._native.sessionStopBackgroundAsync(this._handle);
+    abortCalls(this._jobCalls, undefined, 'Background jobs stopped');
     this._constraintCallbacks.clear();
   }
 
@@ -1304,6 +1321,7 @@ class Session {
     if (this._active && !this._active.started) throw new Error('a Run is active on this session');
     await this._native.sessionDestroyAsync(this._handle);
     this._handle = null;
+    abortCalls(this._jobCalls, undefined, 'Session closed');
     this._constraintCallbacks.clear();
     this.runtime.sessions.delete(this);
   }
@@ -1315,6 +1333,7 @@ class Session {
     this._native.sessionDestroy(this._handle);
     this._constraintCallbacks.clear();
     this._handle = null;
+    abortCalls(this._jobCalls, undefined, 'Session closed');
     this.runtime.sessions.delete(this);
   }
 }

@@ -22,7 +22,7 @@ pub const Inputs = struct {
     test_core_mod: *std.Build.Module,
     tinykg_stage_step: *std.Build.Step,
     test_harness_mod: *std.Build.Module,
-    sandbox_helper_exe: *std.Build.Step.Compile,
+    sandbox_helper_exe: ?*std.Build.Step.Compile,
     kgd_exe: *std.Build.Step.Compile,
     http_status_gate_step: *std.Build.Step,
     tinykg: ?root.StagedTinyKg,
@@ -348,10 +348,10 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     } else {
         dev_full_step.dependOn(&dev_requires_debug.step);
     }
-    const install_agentcore_sandbox_helper = b.addInstallArtifact(sandbox_helper_exe, .{
+    const install_agentcore_sandbox_helper: ?*std.Build.Step.InstallArtifact = if (sandbox_helper_exe) |helper| b.addInstallArtifact(helper, .{
         .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
         .pdb_dir = .disabled,
-    });
+    }) else null;
     // Glob/Grep 的运行期依赖随包分发:按 target 从 vendor/ripgrep manifest 选
     // 二进制,SHA-256 校验后 staging 为 bundle 内 bin/rg[.exe],再进 manifest
     // 的 files allowlist 与 runtime_assets 声明。无对应 vendored 二进制的
@@ -407,7 +407,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     manifest_cmd.step.dependOn(&agentcore_shared_gate_cmd.step);
     manifest_cmd.step.dependOn(installed_agentcore_lib_ready);
     manifest_cmd.step.dependOn(&install_agentcore_shared.step);
-    manifest_cmd.step.dependOn(&install_agentcore_sandbox_helper.step);
+    if (install_agentcore_sandbox_helper) |install| manifest_cmd.step.dependOn(&install.step);
     manifest_cmd.step.dependOn(&stage_agentcore_ripgrep.step);
     manifest_cmd.step.dependOn(&install_agentcore_kgd.step);
     if (inputs.tinykg != null and inputs.tinykgd != null) {

@@ -76,6 +76,14 @@ class ContractTest(unittest.TestCase):
                 self.assertEqual(ctypes.sizeof(kind), int(width), name + "." + field)
 
 
+class MissingLibraryTest(unittest.TestCase):
+    def test_a_missing_library_names_the_settings_that_point_at_one(self):
+        with self.assertRaises(FileNotFoundError) as caught:
+            n.load(str(ROOT / "missing" / "libmetask_agentcore.so"))
+        for hint in ("METACODES_AGENTCORE_LIB", "METACODES_AGENTCORE_SDK"):
+            self.assertIn(hint, str(caught.exception))
+
+
 class SetRouteFixtureTest(unittest.TestCase):
     def test_the_web_search_set_route_request_matches_the_fixture(self):
         from metacodes import _client

@@ -16,9 +16,9 @@ class SavedSessions(unittest.TestCase):
         return caught.exception
 
     def test_no_root(self):
-        os.environ.pop("HOME", None)
-        os.environ.pop("USERPROFILE", None)
-        with metacodes.Runtime(tools=[]) as runtime:
+        for name in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "METACODES_HOME", "METASK_HOME"):
+            os.environ.pop(name, None)
+        with metacodes.Runtime(library=os.environ["METACODES_AGENTCORE_LIB"], tools=[]) as runtime:
             self.status("INVALID_STATE", runtime.session, "mock-model", workspace=str(Path.cwd()),
                         api_key="test-key", persist_transcript=True)
 

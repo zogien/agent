@@ -1,11 +1,11 @@
 //! Enforce the subsystem import boundaries #16, #405 and #448 rely on.
 //!
-//! `zig build test:provider` and `test:picker` compile each subsystem from a
-//! narrow root and their doc comments claim that a dependency on the transport,
-//! the TUI, or `App` would stop them compiling. It would not: the test module's
-//! root is `src/`, so *any* file under it is importable, and the only named
-//! module either subsystem needs is `platform`. Both gates were decorative —
-//! adding `packages/ai/src/client.zig` to the provider root compiles cleanly.
+//! `zig build test:provider` compiles a subsystem from a narrow root and its
+//! doc comment claims that a dependency on the transport, the TUI, or `App`
+//! would stop it compiling. It would not: the test module's root is `src/`, so
+//! *any* file under it is importable, and the only named module the subsystem
+//! needs is `platform`. The gate was decorative — adding
+//! `packages/ai/src/client.zig` to the provider root compiles cleanly.
 //!
 //! The boundary is a source-level rule, so this checks it at the source level:
 //! every `@import` in each subsystem must be on that subsystem's allowlist.
@@ -23,7 +23,7 @@
 //!
 //! The fourth subsystem, metacodes-core (#448), is checked the other way
 //! round. The library is most of `src/`, so an allowlist would only restate
-//! it; what it must not reach is the application side: the REPL and TUI, the
+//! it; what it must not reach is the application side: the
 //! web and daemon hosts, `app/`, and the application roots. `refAllDecls` in
 //! `src/lib.zig` cannot prove that. Analysis is lazy, so an import in a
 //! function body or a test block that the library never reaches is never
@@ -32,8 +32,8 @@
 //! baseline does not name. The baseline may only shrink: an entry whose edge
 //! is gone fails too, and no file under `packages/coding/src/core/` may have one at all.
 //!
-//! The last rule is a ratchet for #445: `serve` and `--web` are to become
-//! transports over `packages/session/src/core/session_host.zig`, so no file under `apps/cli/src/daemon/`
+//! The last rule is a ratchet for #445: `serve` is to become a
+//! transport over `packages/session/src/core/session_host.zig`, so no file under `apps/cli/src/daemon/`
 //! or `apps/cli/src/web/` may drive the kernel by importing `packages/coding/src/core/agent_loop.zig`.
 //! `HOST_KERNEL`'s baseline is empty: both run through `HostedSession` now.
 //!
@@ -238,7 +238,6 @@ const LIBRARY = Library{
     .root = "src/lib.zig",
     .app_side = &.{
         "apps/metacodes/",
-        "apps/cli/src/repl/",
         "apps/cli/src/web/",
         "apps/cli/src/daemon/",
         "apps/cli/src/app/",
@@ -1182,7 +1181,6 @@ test "the library baseline admits no core file, no duplicate, and only app-side 
 test "the real library's application side is the one #448 names" {
     for ([_][]const u8{
         "apps/metacodes/main.zig",
-        "apps/cli/src/repl/tui/theme.zig",
         "apps/cli/src/web/server.zig",
         "apps/cli/src/daemon/main.zig",
         "apps/cli/src/app/config.zig",

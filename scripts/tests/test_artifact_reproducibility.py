@@ -88,7 +88,7 @@ class FormalKernelArtifactIdentityReproducibilityTest(unittest.TestCase):
             Path(lake).is_file() and os.access(lake, os.X_OK),
             f"lake is required for formal artifact evidence: {lake}",
         )
-        build_script = PROJECT_ROOT / "scripts/build-formal-kernel.sh"
+        build_script = PROJECT_ROOT / "scripts/build-lean-kernel.sh"
 
         with tempfile.TemporaryDirectory(
             prefix="metacodes-formal-repro-a-"
@@ -99,19 +99,19 @@ class FormalKernelArtifactIdentityReproducibilityTest(unittest.TestCase):
             artifacts = []
             for root in roots:
                 (root / "scripts").mkdir()
-                shutil.copy2(build_script, root / "scripts/build-formal-kernel.sh")
+                shutil.copy2(build_script, root / "scripts/build-lean-kernel.sh")
                 shutil.copy2(PROJECT_ROOT / "scripts/check_kernel_self_contained.py", root / "scripts")
                 shutil.copytree(
                     PROJECT_ROOT / "control-plane/lean",
                     root / "control-plane/lean",
                     ignore=shutil.ignore_patterns(".lake"),
                 )
-                artifacts.append(root / "out/metacodes-formal-kernel")
+                artifacts.append(root / "out/metacodes-lean-kernel")
             results = []
             for artifact in artifacts:
                 env = os.environ.copy()
                 env["LAKE"] = lake
-                isolated_script = artifact.parents[1] / "scripts/build-formal-kernel.sh"
+                isolated_script = artifact.parents[1] / "scripts/build-lean-kernel.sh"
                 results.append(
                     subprocess.run(
                         [str(bash), str(isolated_script), str(artifact)],
@@ -145,12 +145,12 @@ class FormalKernelArtifactIdentityReproducibilityTest(unittest.TestCase):
                 receipt = json.loads(
                     Path(f"{artifact}.build-receipt.json").read_text(encoding="utf-8")
                 )
-                self.assertEqual("metacodes-formal-artifact-v4", manifest["schema_version"])
+                self.assertEqual("metacodes-lean-kernel-artifact-v1", manifest["schema_version"])
                 self.assertEqual(binary_sha256, manifest["binary_sha256"])
                 self.assertRegex(receipt["built_at_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
                 self.assertNotIn("built_at_utc", manifest)
                 self.assertEqual(
-                    "metacodes-formal-build-receipt-v1", receipt["schema_version"]
+                    "metacodes-lean-kernel-build-receipt-v1", receipt["schema_version"]
                 )
                 self.assertEqual(
                     hashlib.sha256(manifest_bytes).hexdigest(),

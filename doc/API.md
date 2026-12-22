@@ -7,7 +7,7 @@ artifact store, and TinyKG admission are not replaceable extensions.
 Sandbox execution has two boundaries: native filesystem/command tools use
 confined executors, while external harness workers run as a whole confined
 process tree. Linux combines bubblewrap and seccomp; macOS uses Seatbelt.
-Deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
+On Linux and macOS, deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
 `METACODES_SANDBOX_HELPER` to its absolute path. Enabled native file/worker
 sandboxes refuse unavailable backends rather than opening/running on the Host.
 The Zig `sandbox_exec` namespace exposes platform discovery; no C ABI fields
@@ -92,7 +92,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 |---|---|---|---|
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 35 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 36 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('@zogien/agent-sdk')` ([Node SDK](../sdk/node/README.md)) | Node and Electron main, Windows/macOS/GNU Linux x64 and ARM64 | platform package pairs the prebuilt Node-API 8 addon with its exact AgentCore ABI revision |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -102,7 +102,8 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.
-Their SDK aliases do not extend the CLI vocabulary; see
+The kernel and the CLI accept `full_access` and `full-access` too, for
+`bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
 Use [SessionHost](#sessionhost-a-multi-session-service-for-network-hosts)
@@ -194,7 +195,24 @@ Preview features default to disabled, and each has its own switch:
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 35 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 36 adds `RunContextV1.job_id`, set only on a Host tool
+call made by a background sub-agent, and the Session callback flag
+`CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
+sub-agent is not offered the Host tools; Python and Node default it on. A
+`destroy` or `stop_all` that finds a background job starting or running sends
+the Host a closing notice (`background_host_calls_closing`) before it joins the
+job threads. The wire rules, the notice's thread, and the one exception (a
+rejected notice does not fail `destroy`) are in
+[doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md), the sub-agents section.
+Revision 36 also adds the `request_overrides_unsent` event: before a Run's
+first request, when the set changed, it names the `set_run_policy`
+`request_overrides` (`temperature`, `top_p`, `prompt_cache_key`,
+`parallel_tool_calls`, `response_format`) the Session's route leaves out, with
+the route's `protocol` and a displayable `message`; Anthropic Messages leaves
+out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
+`parallel_tool_calls` among others (the run policy section of
+[doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
+AgentCore ABI revision 36 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
@@ -340,7 +358,9 @@ normative model; the entry points are:
 | `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask, and says which it removed; `METASK_API_KEY` left in the shell or `.env` is named, never removed. `logout --provider metask` is the same (#499) |
 | `--channel <id>` | narrow to one endpoint/region/plan/account binding |
 | `--offer <offer-id>` | pin one exact reproducible route |
-| `--base-url <url>` | validated against the selected profile and route policy before any request URL is built |
+| `--base-url <url>` | validated against the selected profile and route policy before any request URL is built; a trailing endpoint suffix matching the route's own suffix (`/chat/completions`, `/responses`, `/v1/messages`, or a custom route's `path_suffix`) is dropped once so the base and the full endpoint both send to the same URL without repeating the suffix; on an Anthropic Messages route a trailing `/v1` is also dropped before `/v1/messages` (`<url>/v1` and `<url>` both send to `<url>/v1/messages`), as it is for a `base_url` in `config.json` |
+| `--openai-protocol <p>`, `METACODES_OPENAI_PROTOCOL` | on a provider whose route is not an OpenAI one (Anthropic Messages, Gemini, Bedrock Converse), moves the start to that provider's OpenAI route, the one of that protocol first, and says so in one line: `note: the OpenAI protocol <p> moves <provider> from its <wire> route to its OpenAI route: <endpoint>`. A provider with no OpenAI route, or a `--channel` or `--offer` that names its other route, exits 2 before any request, saying why. A start with no `--provider` (the model name picks the wire, `--base-url` is the full endpoint) has no OpenAI route to move to either: unless the model name picks OpenAI, it exits 2 before any request with the same line, naming the endpoint: `error: the OpenAI protocol <p> (--openai-protocol or METACODES_OPENAI_PROTOCOL) needs an OpenAI route, and <endpoint> has none: its route speaks <wire>. ...`. Metask keeps its own rule (Chat Completions at its gateway; `responses` exits 2) |
+| `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages and Bedrock Converse have no such field: on such a route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: <Anthropic Messages or Bedrock Converse> has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
 | `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
 | `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring entirely) is shut down by the client's monitor and retried as a transient network error. Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
@@ -611,7 +631,7 @@ built-in `Explore` agent pins the `low` tier.
 
 ### Model prices
 
-Cost estimates (the session's cost line, `/cost`, evaluation budgets, the
+Cost estimates (the session's cost line, `/cost` in the built-in Zig interface, evaluation budgets, the
 isolated verifier and the Teamwork ledger) use metacodes' built-in price
 table, which charges a model it does not know at the Sonnet fallback rates.
 `~/.metacodes/config.json` can price models itself, in USD per million
@@ -1136,12 +1156,12 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 35 does not carry them.
+AgentCore revision 36 does not carry them.
 
 ### Permission modes at startup
 
-With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`,
-`--web` and `serve`) runs in the first of these that is set:
+With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`
+and `serve`) runs in the first of these that is set:
 
 1. `--permission <mode>` (or `--permission-mode`).
 2. `permissions.defaultMode` in the settings layers, in priority order: the
@@ -1149,16 +1169,17 @@ With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`,
    `settings.json`, then `~/.claude/settings.json`. The first layer that sets
    it wins. A value that is not a string, or a name that is not a mode, starts
    in `default`.
-3. `bypassPermissions`.
+3. `bypassPermissions` (full access in the Rust TUI).
 
 The managed file is `/Library/Application Support/ClaudeCode/managed-settings.json`
 on macOS and `/etc/claude-code/managed-settings.json` on Linux. Windows has no
 managed layer yet: it is not read there.
 
 A settings file that exists but cannot be read or parsed counts as a layer that
-sets `default` and turns bypass off. The start is `default`, `/mode` and
-Shift+Tab refuse `bypassPermissions` for that run, and a warning names the file
-without printing its contents. A file that is empty, starts with a byte-order
+sets `default` and turns bypass and auto off. The start is `default`, `/mode`
+and Shift+Tab refuse `bypassPermissions`, `/mode` and `--permission` refuse
+`auto` for that run, and a warning names the file without printing its
+contents. A file that is empty, starts with a byte-order
 mark, or holds comments (JSONC) is unparsable and counts the same way: write
 plain JSON. A file named by `--settings` that does not exist counts the same
 way; a settings file that is simply absent elsewhere is no layer.
@@ -1167,8 +1188,10 @@ A `disableBypassPermissionsMode` or `disableAutoMode` key that is present but
 not `false` (for example `"true"`, `1` or `null`) disables that mode.
 
 `disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
-start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
-does the same to an `auto` start. An explicit `--permission bypassPermissions`
+start into `default`, and Shift+Tab and `/mode` refuse it. It disables `auto`
+as well, since `auto` has no classifier and runs what `bypassPermissions` runs:
+an `auto` start becomes `default` and `/mode auto` is refused. `disableAutoMode`
+does the same to an `auto` start alone. An explicit `--permission bypassPermissions`
 or `--permission auto` under the matching disable starts in `default` too. The
 Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
 to its log, which a default run does not show (the default log level is `err`;
@@ -1180,44 +1203,90 @@ keeps the mode in force. The AgentCore C ABI's default is unchanged:
 
 Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`
 in the Rust TUI and the Zig runtime, skipping `bypassPermissions` when the
-settings disable it. The built-in Zig interface (`--zig-tui`) keeps its
-two-state Shift+Tab (`default` ↔ `acceptEdits`) for now: it is frozen and is
-being retired, and it does not reach `bypassPermissions` by Shift+Tab.
+settings disable it.
+
+The Rust TUI names the modes `default`, `accept edits`, `full access`
+(`bypassPermissions`), `auto` and `allow rules only` (`dontAsk`) in its
+footer, `/status`, `/permissions`, `/mode` and the startup notices; the names
+the settings, `--permission` and the ABI take do not change.
 
 `auto` runs Write, Edit, Bash, built-in tools, host tools and MCP tools without
 asking. The protected paths, the `permissions.deny` and `permissions.ask`
 rules, the credential-store guard and `disableAutoMode` still apply in every
-mode. The Rust TUI's `/mode ` lists the five modes with a short description.
+mode. The Rust TUI's `/mode ` lists the five modes: the three Shift+Tab cycles
+through, in that order, then `auto` and `allow rules only`, each with what sets
+it apart. `/mode <name>` takes those names and every spelling it took before
+(`acceptEdits`, `accept_edits`, `accept-edits`, `dontAsk`, `bypassPermissions`,
+`prompt`, `bypass`, ...), in any case, with a space, `-`, `_` or nothing
+between the words (`full access`, `Full-Access`, `full_access`, `fullaccess`),
+and sends the session the canonical name; any other name is answered with the
+five names and changes nothing. `--permission` and `permissions.defaultMode`
+keep their stricter names, plus `full_access` and `full-access` for
+`bypassPermissions`; `full access` with a space, `fullaccess` and
+`allow rules only` are not among them (a `defaultMode` holding one starts in
+`default`).
+
+`config.json` in the state root does not set the permission mode. A
+`permission_mode` key at the top level there is ignored, and the start names
+the file in one warning: a startup notice in the Rust TUI, a line on stderr
+for `-p` and `serve`, and the log while the built-in Zig interface
+owns the terminal.
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare ASCII case-insensitively, so `.ENV`,
-`.git\config` and `.GIT/config` are `.env` and `.git/config`; a segment's
+`.git\config` and `.GIT/config` are `.env` and `.git/config`; the letters a
+case-insensitive volume such as macOS's default APFS reads as ASCII letters
+compare as those letters too (`ß` and `ẞ` as `ss`, `ſ` as `s`, the Kelvin
+sign as `k`, the ligatures `ﬀ` `ﬁ` `ﬂ` `ﬃ` `ﬄ` `ﬅ` `ﬆ` as the letters they
+join), so `.proﬁle` and `.ßh/authorized_keys` are `.profile` and
+`.ssh/authorized_keys` even before the file exists; a segment's
 trailing dots and spaces and an NTFS stream suffix (`:name`) are ignored, and
 `.docker/config.json` and `.kube/config` match the path's last two segments.
 The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
 `file_path`, NotebookEdit's `notebook_path`, trimmed, `~`-expanded and resolved
 against the working directory) and the physical path its longest existing
 prefix resolves to, so a symbolic link or a Windows short name into `.git`
-asks too; when no physical path can be worked out, the write asks.
+asks too; when no physical path can be worked out, the write asks. A Write,
+Edit or NotebookEdit through a symbolic link whose target does not exist, as
+the file or as a directory on its path, is denied in every mode. ApplyPatch
+runs the same check on every file a patch adds, updates or deletes and on the
+source of a move, and refuses the whole patch when one of them is protected or
+reached through such a link.
 
 The `acceptEdits` working-directory check and the `permissions.deny`,
 `permissions.ask` and `permissions.allow` path rules (`Read(...)`, `Edit(...)`,
-`Write(...)`) read the path the tool opens, but they do not yet follow links
-the way the protected-path check does. On Linux and macOS they also compare
-the resolved path of a file that already exists (an allow rule and the
-working-directory check need both paths, a deny or ask rule either); a new
-file below a linked directory, or a link whose target cannot be resolved, is
-judged by the path as written. On Windows they do not follow symbolic links or
-junctions at all. Following links there, and failing closed when a link cannot
-be resolved, is tracked in
-[#1567](https://github.com/metask-ai/metacodes/issues/1567). Deny and ask path
-rules match as the protected paths do on every platform; an allow path rule
-matches as the host opens files: case-insensitively with both separators on
-Windows, and case-sensitively with `/` only elsewhere, where a differently
+`Write(...)`) read the path the tool opens and its physical path (the physical
+path of its longest existing prefix with the remaining segments appended,
+following symbolic links and Windows junctions on every platform). An allow
+rule and the working-directory check need both the opened path and the physical
+path to match (comparing the physical path against both the literal and
+physicalized anchor or working directory so a workspace rooted under a link or
+junction still allows edits inside it); a deny or ask rule matches when either
+path matches. When no physical path can be worked out, including through a
+dangling link, both checks fail closed: an allow rule and the
+working-directory check do not match, and a deny or ask rule matches. Deny and
+ask path rules match as the protected paths do on every platform; an allow path
+rule matches as the host opens files: case-insensitively with both separators
+on Windows, and case-sensitively with `/` only elsewhere, where a differently
 spelled path asks instead.
 
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.
+
+### Stored-password reads and writes
+
+A `Bash` or `Monitor` call that reads a password from a credential store
+(`security find-generic-password -w` or `-g`, `secret-tool lookup`,
+`Get-StoredCredential`, and similar) runs without a prompt in full access.
+Its output is hidden from every Host, the transcript, the tool-results
+artifacts and the hooks: the tool result is `Output hidden: this command read a
+stored password. Exit code N. To use the password, pass it to the target program
+within the same command.` The same note reaches `BashOutput`, a background
+`Monitor`'s end notice, the `!` shell command and the web journal. In the other
+permission modes such a read asks first. A call that writes a password to a file
+or exports a keychain asks in every mode, including full access, and offers no
+"always allow". Its permission request carries `"reason":"credential_to_file"`
+(also on the wire v1 `permission` request); every other request has no `reason`.
 
 ### Permission modes the settings disable
 
@@ -1247,6 +1316,31 @@ An `AgentSession`'s settings are only the Host-imported rule layer
 way to disable a mode, so the refusal above cannot trigger for a Session today:
 the Host owns which modes it offers its users and must not pass one it
 forbids. The check is in place for a Session that does carry such settings.
+
+### PreToolUse hooks that give no complete verdict
+
+A `PreToolUse` hook blocks a tool call when it exits with 2 or prints a
+`decision` of `block` or `deny` (or a `permissionDecision` of `deny`). The call
+is also blocked when the hook gives no complete verdict:
+
+- it runs past its time limit (5 s, or the hook's `"timeout"` in seconds);
+- the hooks of the call have used up their shared time (15 s, or the sum of
+  their limits when that is larger) before it could run;
+- its shell cannot be started;
+- it writes more than 4 KB to stdout, so a verdict after that is cut off;
+- the run is stopped while it runs.
+
+This differs from Claude Code, which lets the call through when a hook times
+out. The time limit counts from when the shell starts the hook's command, so
+a slow shell start (PowerShell on Windows) does not use it up. Each such block
+logs a warning and sends a `notification` event naming the hook command and
+the cause, for example ``PreToolUse hook `./check.sh` timed out after 5 s; the
+tool call was blocked. Raise the hook's "timeout" in settings if it needs
+longer.`` The model receives the same `PreToolUseBlocked` tool error as for any
+other hook block. A hook that exits with a code other than 0 or 2 still lets
+the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
+`PostCompact` hooks keep their handling: one that gives no complete verdict
+changes nothing.
 
 ### Wire lines for out-of-process Hosts
 
@@ -1337,7 +1431,13 @@ leaving every Host to rebuild them:
   restores one from its transcript (`transcript.sessionDir` under the
   Session's state root). A fresh open under an id that has a transcript
   replaces that transcript at once. `open` and `acquire` return a counted
-  reference; `release` gives it back.
+  reference; `release` gives it back. A `config.base_url` that ends in the
+  endpoint path of another protocol than `provider_kind` and
+  `openai_protocol` select (`/messages`, `/chat/completions`, `/responses`,
+  `:generateContent`, `:streamGenerateContent`, `/converse`,
+  `/converse-stream`) is `error.InvalidBaseUrl`, fresh or resumed: no
+  Session, no session directory and no request. It is the open-time
+  counterpart of `set_route`'s `invalid_base_url`.
 - `HostedSession.submit(.{ .text, .trace_id, .replaces, .model, .permission_mode })` queues a Run.
   With `.replaces` (a `conversation.MessagePosition`, from
   `MessagePosition.fromOrdinal(n)`), the text replaces user message `n`: just
@@ -1444,11 +1544,17 @@ leaving every Host to rebuild them:
   CLI does, before its `command_result`; the credential is in neither. A
   refused route (an invalid model or credential, a search backend that is
   invalid or on another origin without its own key and model, a busy or
-  poisoned Session) changes nothing and journals no `config_changed`. The
+  poisoned Session) changes nothing and journals no `config_changed`. A
+  `base_url` that ends in the endpoint path of another protocol than the
+  route's `provider_kind` and `openai_protocol` select is refused the same
+  way, as AgentCore's `set_route` refuses it: `command_result` has
+  `error_name` `invalid_base_url` and a `message` naming both protocols
+  (`base_url ends in the OpenAI Chat Completions endpoint path, but
+  provider_kind and openai_protocol select OpenAI Responses`). The
   journal never carries the search backend's key either. Later
   `set_model` names resolve for the new provider kind, and a teammate the
   Session spawns afterwards runs on its route (`TeammateSpawn.lead_route`,
-  which `InheritLead` applies).
+  which `InheritLead` applies), search backend included.
 - Every kernel event, host event (`user_message`, `run_done`,
   `command_result`, `message_rejected`, `session_poisoned`, `run_resumed`)
   and UI request lands in the Session's `journal` as a wire line;
@@ -1739,7 +1845,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 35,
+table tails with fallback to the original profile. Both require ABI revision 36,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
@@ -1772,7 +1878,8 @@ provider's context-window refusal and checkpoint capacity each compact the
 Conversation at a safe boundary and the same Run continues; the summary
 request is budgeted and the replacement commits only if the checkpoint fits —
 the `auto_compact` event and its `cause`), the structured reason a Run stopped
-with `STOP_API_ERROR` (the `model_error` event), each request's own re-issue
+with `STOP_API_ERROR` (the `model_error` event), the request overrides a
+route leaves out (the `request_overrides_unsent` event), each request's own re-issue
 after a stream that broke off without an answer and before any tool call
 started (#461), and the Host-granted stream retry budget beyond it
 (`RunOptionsV1.stream_retry_budget`: a Run re-issues such a request further

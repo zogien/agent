@@ -29,12 +29,15 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `baseUrl` is the full endpoint; empty means the
-provider's official one.
+provider's official one. A `baseUrl` ending in another protocol's endpoint
+path than the one `provider` and `openaiProtocol` select, such as
+`openaiProtocol: 'responses'` with `.../v1/chat/completions`, throws an
+`Error` with `code` `INVALID_ARGUMENT` whose message names both protocols.
 
 Preview features default to disabled. `new Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
-`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 35.
+`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 36.
 
 Set `new Runtime({ progressUpdates: true })` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -145,10 +148,9 @@ and the search follows the Session's model and credential; on another origin
 both are required. `authScheme` takes the values `set_route`'s `auth_scheme`
 takes; without it an own key is sent as `authorization: Bearer`. The Session
 passes it to AgentCore with `set_route` right after creation, so it needs
-`apiKey`. `describe().web_search` reports it without the key. Sub-agents do
-not use the backend yet: on an Anthropic route they still search on that
-route, and on any other route they have no `WebSearch`; a later release gives
-them the backend.
+`apiKey`. `describe().web_search` reports it without the key. Sub-agents
+(`Task`, `Agent`, `TaskBatch`) search at the same backend; without `model`
+they search with their own model.
 
 ```js
 const session = runtime.session('gpt-5', {
@@ -287,7 +289,14 @@ everything after it, and the next `run()` takes its place; a refused position
 throws with code `NOT_USER_MESSAGE`, `MESSAGE_POSITION_OUT_OF_RANGE` or
 `MESSAGE_POSITION_COMPACTED` and changes nothing. Separate sessions run concurrently; one session runs one prompt at a
 time. `session.close()` throws while a run is active, and the session stays
-open; await the run, or `abort()` it, first.
+open; await the run, or `abort()` it, first. A background sub-agent's Host tool call still
+waiting for its handler is answered `session closing` before the Session is
+destroyed, so `close()` returns even if the handler never does; the handler's
+signal is aborted and its late answer ignored. `stopBackgroundWork()` does the
+same with `background jobs stopped`. A handler that calls `session.close()` or
+`stopBackgroundWork()` synchronously, before it returns, gets a `BUSY` error
+instead; its own call still answers with its result. A call made after an
+`await` in the handler is an ordinary close while a call is pending.
 
 A gateway stream sometimes breaks off mid-answer, and a reasoning model has
 usually shown thinking by then. Every request is sent again once by itself when
@@ -301,6 +310,13 @@ that showed output the run tells you what to take back: the attempt's
 `result.text`), a `thinking_discarded` event `{ index, turn, group, bytes }`
 names the thinking shown while that segment was open, and a `retry_notice`
 follows before a short wait.
+
+`session.setRunPolicy({ request_overrides: {...} })` sets `temperature`,
+`top_p`, `prompt_cache_key`, `parallel_tool_calls` and `response_format`. Those
+the Session's route leaves out (Anthropic Messages takes none of them) are named
+once, before the next run's first request, in a `request_overrides_unsent`
+event `{ fields, protocol, message }`; it comes again only when that set
+changes. Event tags this package does not know reach `onEvent` unchanged.
 
 ## Permissions
 
@@ -338,7 +354,13 @@ Each result carries `checkpointOutcome` (`none`, `budget_required`,
 `requiredCheckpointBytes` and `compactionRecommended`. The recommendation
 becomes true when durable usage reaches the Session's soft budget.
 
-A host tool receives `handler(args, { sessionId, runId, callId, signal })`.
+A host tool receives `handler(args, { sessionId, runId, jobId, callId, signal })`.
+`jobId` is `null` on the Run's own path. A background sub-agent's call carries
+the ID `listJobs()` reports for its job, and the `runId` of the Run that started
+the job, which may have returned. It needs the Session's
+`backgroundHostTools: true` (the default) and is independent of the active Run:
+aborting that Run leaves the call alone, and its `timeoutMs` fails only the call
+even with `abortOnTimeout`.
 Forward the signal to cancellable work. `await stream.abort()` targets that
 stream's Run. `await session.abort()` targets the current Run. Both accept
 an optional ABI reason code, defaulting to the exported `ABORT_USER_REQUEST`.

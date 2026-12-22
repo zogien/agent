@@ -10,7 +10,13 @@ export const DEFAULT_TOOLS: readonly ['Read', 'Glob', 'Grep'];
 export type AgentEvent = Record<string, unknown> & {
   teamwork_snapshot?: TeamworkSnapshot;
   teamwork_event?: { change: TeamworkChange; snapshot: TeamworkSnapshot };
+  request_overrides_unsent?: RequestOverridesUnsent;
 };
+export interface RequestOverridesUnsent {
+  fields: Array<'temperature' | 'top_p' | 'prompt_cache_key' | 'parallel_tool_calls' | 'response_format'>;
+  protocol: 'anthropic_messages' | 'openai_chat' | 'openai_responses' | 'gemini_generate_content' | 'bedrock_converse';
+  message: string;
+}
 export interface TeamworkSnapshot {
   run_id: string;
   goal: string;
@@ -29,7 +35,10 @@ export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaT
 
 export interface ToolContext {
   sessionId: string;
+  /** The Run that made the call; for a background sub-agent, the Run that started its job. */
   runId: bigint;
+  /** The background sub-agent job making the call, as `listJobs()` reports it; null on the Run's own path. */
+  jobId: string | null;
   callId: bigint;
   signal: AbortSignal;
 }
@@ -81,6 +90,8 @@ export class UiRequest {
   readonly signal: AbortSignal;
   readonly kind: 'permission' | 'ask_question';
   readonly data: Record<string, any>;
+  readonly reason: string | undefined;
+  readonly toolServer: string | undefined;
   allowOnce(): object;
   allowSession(): object;
   denyOnce(): object;
@@ -220,6 +231,7 @@ export interface SessionOptions {
   persistTranscript?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
+  backgroundHostTools?: boolean;
   hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
