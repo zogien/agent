@@ -349,14 +349,14 @@ test('a permission request exposes its optional reason, absent for other request
   assert.equal(plain.reason, undefined);
 });
 
-test('permission mode names map to their Revision 36 codes', () => {
+test('permission mode names map to their wire codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 36);
+  assert.equal(metacodes.ABI_REVISION, 39);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -769,6 +769,22 @@ test('a model failure reaches the result and a later success clears it', { skip 
   const recovered = await session.run('succeeds');
   assert.equal(recovered.stopReason, 'end_turn');
   assert.equal(recovered.modelError, null);
+});
+
+test('a message too large for the window is left out with zero attempts', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'small answer']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const leftOut = await session.run('h'.repeat(1024 * 1024));
+  assert.equal(leftOut.stopReason, 'api_error');
+  assert.equal(leftOut.modelError.category, 'context_window');
+  assert.equal(leftOut.modelError.code, 'message_exceeds_context_window');
+  assert.equal(leftOut.modelError.attempts, 0);
+  assert.equal(leftOut.modelError.http_status, null);
+  assert.equal(leftOut.modelError.retry, 'not_retryable');
+  assert.match(leftOut.modelError.message, /K tokens/);
+  const answered = await session.run('small');
+  assert.equal(answered.stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 1);
 });
 
 const RESTART_AFTER_STREAM_CUT =
@@ -1528,6 +1544,27 @@ test('a second concurrent run on one session is refused', { skip }, async (t) =>
   const first = session.run('one');
   await assert.rejects(session.run('two'), /already active/);
   assert.equal((await first).text, 'first');
+});
+
+test('a 96-byte Transcript table has no import_progress', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  assert.equal(session._native.transcriptTableHasImportProgress(96), false);
+  assert.equal(session._native.transcriptTableHasImportProgress(103), false);
+  assert.equal(session._native.transcriptTableHasImportProgress(104), true);
+});
+
+test('directories are described in the shape of the fixture', { skip }, async (t) => {
+  const tables = JSON.parse(fs.readFileSync(path.join(__dirname, '../../fixtures/agentcore-json-tables-v1.json'), 'utf8'));
+  const expected = tables.runtime_describe_directories;
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const described = await runtime.describeDirectories();
+  assert.deepEqual(Object.keys(described).sort(), Object.keys(expected).sort());
+  for (const name of ['shared_sessions_root', 'metacodes_sessions_root', 'metacodes_sessions_in_use']) {
+    assert.deepEqual(Object.keys(described[name]).sort(), Object.keys(expected[name]).sort());
+  }
+  assert.ok(['some', 'none', 'unknown'].includes(described.unmoved_legacy_sessions));
 });
 
 test('each optional Session tail is read at its own end offset', { skip }, async (t) => {
@@ -2432,7 +2469,8 @@ test('allowSession is asked once per target', { skip, timeout: TIMEOUT }, async 
     onUiRequest: (request) => { asked.push(request.data.candidate.target); return request.allowSession(); },
   });
   await session.run('write three times');
-  assert.deepEqual(asked.map((target) => path.resolve(target)), [path.join(root, 'a.txt'), path.join(root, 'b.txt')]);
+  const physicalRoot = fs.realpathSync.native(root);
+  assert.deepEqual(asked.map((target) => path.resolve(target)), [path.join(physicalRoot, 'a.txt'), path.join(physicalRoot, 'b.txt')]);
 });
 
 test('an ask_question answer reaches the model', { skip, timeout: TIMEOUT }, async (t) => {
@@ -2760,7 +2798,6 @@ test('run constraints background callbacks drain through asynchronous lifecycle'
     maxTurns: 1,
     requestGate: (bound) => { assert.equal(bound.runId, 1); if (++calls === 2) childAsked(); return calls === 1; },
   });
-  // Stopping right away can cancel the child before its first request reaches the gate.
   await asked;
   await session.stopBackgroundWorkAsync();
   assert.ok(calls >= 2);
@@ -2833,4 +2870,105 @@ test('sessionsDir option overrides METACODES_SESSIONS_DIR and persists transcrip
   assert.equal(findTranscripts(path.join(explicitSessions, 'projects')).length, 1);
   assert.equal(fs.existsSync(path.join(envSessions, 'projects')), false);
   assert.equal(fs.existsSync(path.join(stateDir, 'projects')), false);
+});
+
+test('rev 37 transcript APIs, active session renameSession, autoTitle, and session_title_updated roundtrip', { skip, timeout: TIMEOUT }, (t) => {
+  const root = workspace(t);
+  const stateDir = path.join(root, 'state');
+  const sessionsDir = path.join(root, 'sessions');
+  const migrateSrc = path.join(root, 'legacy-src');
+  const workDir = path.join(root, 'work');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(migrateSrc, { recursive: true });
+
+  const childScript = [
+    "const assert = require('node:assert/strict');",
+    `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
+    `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
+    '(async () => {',
+    "  assert.equal(metacodes.ABI_REVISION, 39);",
+    "  const provider = await startMockProvider([['text', 'hello rev 37']]);",
+    '  const events = [];',
+    '  try {',
+    '    const runtime = new metacodes.Runtime({ tools: [], sessionsDir: process.env.TEST_SESSIONS });',
+    '    try {',
+    "      const session = runtime.session('mock-model', {",
+    "        baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: process.env.TEST_WORKSPACE,",
+    '        persistTranscript: true, autoTitle: false, extendedEvents: true,',
+    '        onEvent: (event) => events.push(event),',
+    '      });',
+    "      const result = await session.run('node initial prompt');",
+    "      assert.equal(result.transcriptOutcome, 'written');",
+    '      const sid = session.describe().session_id;',
+    "      const renamed = session.renameSession('Node Active Title');",
+    '      assert.equal(renamed.session_id, sid);',
+    "      assert.equal(renamed.title, 'Node Active Title');",
+    "      assert.equal(renamed.custom_title, 'Node Active Title');",
+    "      assert.equal(renamed.title_source, 'user');",
+    "      assert.equal(renamed.display_label, 'Node Active Title');",
+    '      session.pollEvents();',
+    '      await new Promise(setImmediate);',
+    "      const titleEvents = events.filter((e) => 'session_title_updated' in e).map((e) => e.session_title_updated);",
+    '      assert.equal(titleEvents.length, 1);',
+    '      assert.equal(titleEvents[0].session_id, sid);',
+    "      assert.equal(titleEvents[0].title, 'Node Active Title');",
+    "      assert.equal(titleEvents[0].title_source, 'user');",
+    "      assert.equal('usage' in titleEvents[0], false);",
+    "      await assert.rejects(runtime.renameSession({ cwd: process.env.TEST_WORKSPACE, session_id: sid, custom_title: 'Conflict' }), { code: 'LOGICAL_SESSION_CONFLICT' });",
+    '      const contentId = session.describe().transcript.content_id;',
+    '      session.close();',
+    "      const listed = await runtime.listSessions({ cwd: process.env.TEST_WORKSPACE, query: 'Node Active' });",
+    '      assert.equal(listed.sessions.length, 1);',
+    '      assert.equal(listed.sessions[0].session_id, sid);',
+    "      assert.equal(listed.sessions[0].display_label, 'Node Active Title');",
+    "      assert.equal(listed.sessions[0].title_source, 'user');",
+    '      const resolved = await runtime.resolveSessionId({ cwd: process.env.TEST_WORKSPACE, latest: true });',
+    '      assert.equal(resolved.session_id, sid);',
+    "      const cleared = await runtime.renameSession({ cwd: process.env.TEST_WORKSPACE, session_id: sid, custom_title: '' });",
+    "      assert.equal(cleared.custom_title, '');",
+    "      assert.equal(cleared.title, 'node initial prompt');",
+    "      assert.equal(cleared.title_source, 'guess');",
+    '      const archived = await runtime.setArchived({ cwd: process.env.TEST_WORKSPACE, session_id: sid, archived: true });',
+    '      assert.deepEqual(archived, { session_id: sid, archived: true });',
+    '      assert.equal((await runtime.listSessions({ cwd: process.env.TEST_WORKSPACE })).sessions.length, 0);',
+    '      assert.equal((await runtime.listSessions({ cwd: process.env.TEST_WORKSPACE, include_archived: true })).sessions.length, 1);',
+    '      assert.equal((await runtime.listSessions({ cwd: process.env.TEST_WORKSPACE, includeArchived: true })).sessions.length, 1);',
+    '      const occupancy = (await runtime.sessionOccupancy({ cwd: process.env.TEST_WORKSPACE, sessionIds: [sid, \'0123456789abcdef01234567\'] })).sessions;',
+    "      assert.equal(occupancy[0].occupancy.state, 'free');",
+    '      assert.equal(typeof occupancy[0].last_modified_ns, \'bigint\');',
+    '      assert.deepEqual(occupancy[1], { session_id: \'0123456789abcdef01234567\', exists: false, deleted: false });',
+    "      assert.deepEqual(await runtime.requestHandoff({ cwd: process.env.TEST_WORKSPACE, sessionId: sid, action: 'request' }), { outcome: 'free' });",
+    '      const unarchived = await runtime.setArchived({ cwd: process.env.TEST_WORKSPACE, session_id: sid, archived: false });',
+    '      assert.equal(unarchived.archived, false);',
+    '      const migrated = await runtime.migrateSessions({ source_state_dir: process.env.TEST_MIGRATE_SRC, dry_run: true });',
+    "      assert.equal(migrated.outcome, 'completed');",
+    '      assert.deepEqual(migrated.migrated, []);',
+    '      assert.deepEqual(migrated.failed, []);',
+    '      const named = { cwd: process.env.TEST_WORKSPACE, sessionId: sid };',
+    '      const refusal = (error) => (thrown) => thrown.refusal.error === error;',
+    "      await assert.rejects(runtime.deleteSession({ ...named, expectedContentId: 'none' }), refusal('content_changed'));",
+    "      await assert.rejects(runtime.deleteSession({ ...named, expectedContentId: 'newest' }), refusal('invalid_content_id'));",
+    '      assert.deepEqual(await runtime.deleteSession({ ...named, expectedContentId: contentId }), { session_id: sid, deleted: true });',
+    '      assert.equal((await runtime.listSessions({ cwd: process.env.TEST_WORKSPACE })).sessions.length, 0);',
+    '    } finally {',
+    '      runtime.close();',
+    '    }',
+    '  } finally {',
+    '    await provider.close();',
+    '  }',
+    '})().catch((err) => { console.error(err); process.exit(1); });',
+  ].join('\n');
+
+  const res = spawnSync(process.execPath, ['-e', childScript], {
+    env: {
+      ...process.env,
+      METACODES_HOME: stateDir,
+      TEST_SESSIONS: sessionsDir,
+      TEST_MIGRATE_SRC: migrateSrc,
+      TEST_WORKSPACE: workDir,
+    },
+    encoding: 'utf8',
+    timeout: TIMEOUT,
+  });
+  assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
 });

@@ -73,6 +73,10 @@ fn addProjectHarnessOptions(b: *std.Build, mod: *std.Build.Module, evaluation_sh
         const project_harness_options = b.addOptions();
         project_harness_options.addOption(bool, "evaluation_shadow", evaluation_shadow);
         project_harness_options.addOption(?[]const u8, "lean_kernel_expected_sha256", g_lean_kernel_sha256);
+        // AgentCore pins no Lean archive, so it never downloads the kernel.
+        project_harness_options.addOption(?[]const u8, "lean_kernel_archive_name", null);
+        project_harness_options.addOption(?[]const u8, "lean_kernel_archive_sha256", null);
+        project_harness_options.addOption(?u64, "lean_kernel_archive_bytes", null);
         slot.* = project_harness_options.createModule();
     }
     mod.addImport("project_harness_build_options", slot.*.?);
@@ -633,6 +637,12 @@ fn addLeanSourceInputs(b: *std.Build, run: *std.Build.Step.Run) void {
     }
 }
 
+fn leanKernelRunsOn(target: std.Target, host: std.Target) bool {
+    if (target.os.tag != host.os.tag) return false;
+    if (target.cpu.arch == host.cpu.arch) return true;
+    return target.os.tag == .windows and target.cpu.arch == .aarch64 and host.cpu.arch == .x86_64;
+}
+
 /// Builds both kernels with their own scripts (axiom audit + native smoke +
 /// provenance sidecar) into cached outputs and installs them, sidecars
 /// included, at `<prefix>/libexec/metacodes` — the layout the executable
@@ -649,7 +659,7 @@ fn stageLeanKernels(
         return .{ .unavailable_reason = "disabled by -Dlean-kernels=off" };
     }
     const host = b.graph.host.result;
-    const unavailable: ?[]const u8 = if (target.result.os.tag != host.os.tag or target.result.cpu.arch != host.cpu.arch)
+    const unavailable: ?[]const u8 = if (!leanKernelRunsOn(target.result, host))
         "Lean kernels are native host executables; this build targets another platform"
     else if (findLake(b) == null)
         "no Lean toolchain: set LAKE, put lake on PATH, or install elan (~/.elan/bin/lake)"
@@ -1603,6 +1613,17 @@ pub fn build(b: *std.Build) void {
     );
     plugin_bench_step.dependOn(&b.addRunArtifact(plugin_bench_exe).step);
 
+    const session_bench_mod = b.createModule(.{
+        .root_source_file = b.path("scripts/saved_session_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    session_bench_mod.addImport("metacodes-core", core_mod);
+    const session_bench_run = b.addRunArtifact(b.addExecutable(.{ .name = "saved-session-bench", .root_module = session_bench_mod }));
+    if (b.args) |args| session_bench_run.addArgs(args);
+    b.step("session:bench", "Time reading a saved session of 1000, 5000 and 20000 messages, and its content id alone (-- <an empty directory>)").dependOn(&session_bench_run.step);
+
     // Load benchmark for the sealed gateway (doc/SEALED_GATEWAY_SCALE_DESIGN.md
     // §10): in-process mock model, N concurrent clients, Steps per second and
     // gateway overhead percentiles. No provider is called.
@@ -1729,6 +1750,8 @@ pub fn build(b: *std.Build) void {
     const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
+    const project_rules_gate_test_cmd = checks_outputs.project_rules_gate_test_cmd;
+    const sandbox_routes_test_cmd = checks_outputs.sandbox_routes_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
     const windows_path_env_test_cmd = checks_outputs.windows_path_env_test_cmd;
@@ -1771,9 +1794,19 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&builtin_egress_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
+    gate_static_step.dependOn(&project_rules_gate_test_cmd.step);
+    gate_static_step.dependOn(&sandbox_routes_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
     gate_static_step.dependOn(&windows_path_env_test_cmd.step);
+    const path_fold_table_check = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "scripts/gen_path_fold_table.py",
+        "--check",
+    });
+    const path_fold_table_step = b.step("test:path-fold-table", "Test that the path name fold table is byte for byte what scripts/gen_path_fold_table.py writes");
+    path_fold_table_step.dependOn(&path_fold_table_check.step);
+    gate_static_step.dependOn(&path_fold_table_check.step);
     gate_static_step.dependOn(&gate_diff_check.step);
     const update_contract = b.option(bool, "update-contract", "test:contract: rewrite the snapshots under tests/contract instead of comparing") orelse false;
     const contract_step = b.step("test:contract", "Compare the external contracts with their snapshots under tests/contract: ABI, Zig API, provider requests, events, on-disk formats");
@@ -2165,6 +2198,8 @@ pub fn build(b: *std.Build) void {
         "tests/component/sealed_publication_test.zig",
         "tests/component/self_evolution_test.zig",
         "tests/component/session_autotitle_test.zig",
+        "tests/component/session_migrate_test.zig",
+        "tests/component/signed_thinking_test.zig",
         "tests/component/skill_fileref_test.zig",
         "tests/component/stream_retry_test.zig",
         "tests/component/subagent_agentdef_fields_test.zig",

@@ -20,7 +20,7 @@ manifest):
   `tinykgd` daemon assets.
 
 The `windows-aarch64` pair is built by hand, not by `scripts/build_tinykg_bundle.py`;
-see "Windows arm64 (fork)" in `doc/TINYKG_INTEGRATION.md`.
+see "Windows arm64" in `doc/TINYKG_INTEGRATION.md`.
 
 The default build selects exactly one target-compatible asset, verifies the
 manifest digest and executable format, and installs it as

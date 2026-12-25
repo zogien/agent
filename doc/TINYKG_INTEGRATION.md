@@ -111,7 +111,7 @@ manifest agrees with it. A regenerated bundle therefore lands in one commit
 that changes the binaries, the manifest and the table together, and any later
 edit to one of them alone fails the next build.
 
-### Windows arm64 (fork)
+### Windows arm64
 
 The builder does not produce the `windows-aarch64` pair; it is built by hand
 from the same source commit. With Zig 0.16 a stripped aarch64 COFF image

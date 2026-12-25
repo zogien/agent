@@ -11,7 +11,7 @@ extern fn node_set_element(Env, Value, u32, Value) bool;
 extern fn node_unsigned(Env, u64) ?Value;
 extern fn node_signed(Env, i64) ?Value;
 
-const Timestamp = struct { last_modified_ns: i64 };
+const Timestamp = struct { last_modified_ns: ?i64 = null };
 
 fn hasWide(comptime T: type) bool {
     return switch (@typeInfo(T)) {

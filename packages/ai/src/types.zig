@@ -11,6 +11,8 @@ pub const PreviewFeature = enum {
     comment_guard,
     background_watchdog,
     monitor_events,
+    task_evidence,
+    task_verification,
 
     pub fn parse(name: []const u8) ?PreviewFeature {
         return std.meta.stringToEnum(PreviewFeature, name);
@@ -23,7 +25,9 @@ pub const PreviewFeatures = packed struct(u8) {
     comment_guard: bool = false,
     background_watchdog: bool = false,
     monitor_events: bool = false,
-    _unused: u3 = 0,
+    task_evidence: bool = false,
+    task_verification: bool = false,
+    _unused: u1 = 0,
 
     comptime {
         for (@typeInfo(PreviewFeatures).@"struct".fields) |field| {
@@ -140,6 +144,11 @@ pub const PreviewSetting = struct {
     pub fn features(self: PreviewSetting) PreviewFeatures {
         return PreviewFeatures.fromBits(self.value.bits() & self.chosen.bits());
     }
+};
+
+pub const ResumeArg = union(enum) {
+    latest,
+    query: []const u8,
 };
 
 /// 通用配置
@@ -287,11 +296,7 @@ pub const Config = struct {
     /// 走 headless.resumeSuspended(read suspend.json→resumeRun→清/重写)。需同 session_id
     /// (--session / 持久化 transcript 目录一致)。null = 不启用。
     resume_response: ?[]const u8 = null,
-    /// `--resume <id>`: the interactive REPL starts with this stored session
-    /// of the working directory loaded (an id or an id prefix, as `/resume
-    /// <id>` takes). apps/cli/src/main.zig resolves it to `session_id` before
-    /// `App.init`, so the App starts as that session. null = a new session.
-    resume_session: ?[]const u8 = null,
+    resume_session: ?ResumeArg = null,
     /// `--settings <path>`:显式 settings 文件(CLI 层,优先级仅次于 managed)。
     settings_path: ?[]const u8 = null,
     /// `--allowedTools "Tool,Tool(spec),..."`:逗号分隔,注入 CLI 层 allow。
@@ -625,11 +630,11 @@ pub const ApiContent = union(enum) {
     /// wire 翻译按 provider 方言(dialect.serializeImagePart);不支持图像输入的
     /// (provider, model) 序列化时必须返回显式能力错误,绝不静默丢弃或降级为文本。
     image: ImageBlock,
-    /// Provider 私有的推理续传状态(issue #23)。目前唯一生产者/消费者是 OpenAI
-    /// Responses(`store:false` 下的 `reasoning` item + `encrypted_content`):
-    /// 服务端不存响应,推理上下文只能由客户端原样回传。**不是**可读文本——
+    /// Provider 私有的推理续传状态(issue #23):OpenAI Responses 在 `store:false` 下的
+    /// `reasoning` item(`encrypted_content`)等,推理上下文只能由客户端原样回传。**不是**可读文本——
     /// 与 `.thinking` 是两回事,永不展示、永不进 summary、永不当 assistant 正文。
-    /// 其它方言序列化时整块跳过(它们各有自己的推理回传约定或根本不需要)。
+    /// Bedrock、Anthropic Messages 与 OpenRouter 的签名思考也存成这种块,`json` 以各自的
+    /// 协议标识开头(`api/request.zig` 的 `reasoning_item`);每个 wire 只发自己的条目,其余整块跳过。
     reasoning_item: ReasoningItemBlock,
 };
 
@@ -655,10 +660,10 @@ pub const ImageBlock = struct {
 pub const MAX_IMAGE_BYTES: usize = 3_750_000;
 /// MAX_IMAGE_BYTES 经标准 base64(带填充)后的最大字符数。
 pub const MAX_IMAGE_BASE64_BYTES: usize = std.base64.standard.Encoder.calcSize(MAX_IMAGE_BYTES);
-/// 一次请求里所有规范图像结果 base64 字节的上限。图片绕过按字节的投影/轮预算(只按
-/// IMAGE_TOKEN_ESTIMATE 记账),但 wire 有硬上限:Gemini 含内联图片的请求 20 MB,Anthropic
-/// 请求 32 MB;取 16 MiB 给提示词与 JSON 留余量。投影把当前轮超限的图片按最大优先 spill
-/// 成信封;agent_loop 发请求前把活跃历史里最老的**已送达**图片清成 stub。
+/// 一次请求的字节上限,与 AgentCore 默认 provider_request_cap_bytes 同值。图片绕过按字节的
+/// 投影/轮预算(只按 IMAGE_TOKEN_ESTIMATE 记账),wire 有硬上限:Gemini 含内联图片的请求
+/// 20 MB,Anthropic 请求 32 MB。agent_loop 把图片限在它减去本次请求非图片字节和余量之内:
+/// 投影把当前轮超限的图片按最大优先 spill 成信封;发请求前把活跃历史里最老的**已送达**图片清成 stub。
 pub const MAX_IMAGE_RESULT_BYTES_PER_REQUEST: usize = 16 * 1024 * 1024;
 
 /// 一条规范图像 tool_result 的**原始字节**上限:base64 载荷 + 三个键、引号、MIME 与

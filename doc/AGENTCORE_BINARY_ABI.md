@@ -1,6 +1,6 @@
 # AgentCore binary library ABI v1
 
-The [Node SDK](../sdk/node/README.md) maps revision 36 to Node-API 8. Known
+The [Node SDK](../sdk/node/README.md) maps revision 39 to Node-API 8. Known
 protocol `u64` and `i64` fields are JavaScript `bigint`, including IDs in
 callbacks and permission replies. A portable Node checkpoint directory carries
 the ABI checkpoint stream and the logical Session's content-addressed tool
@@ -25,7 +25,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 36 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 39 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -130,8 +130,8 @@ while writable opens and `metacodes` bundle imports fail closed with status 36
 descriptor changes size in Revision 33. Revision 34 separates the saved-session
 directory root from the product state root (#1327): `RuntimeSettingsV1` grows
 from 120 to 136 bytes by appending `sessions_dir` (`BytesViewV1` at offset 120;
-empty resolves `METACODES_SESSIONS_DIR`, then falls back to the resolved state
-root), so multiple products with separate `state_dir` roots (credentials,
+empty resolves the root from the environment and the state root, in the order
+the `sessions_dir` row of the `RuntimeSettingsV1` table gives), so multiple products with separate `state_dir` roots (credentials,
 `config.json`, MCP configuration, `models.toml`, TinyKG, memdir) can share one
 saved-session root (`<sessions root>/projects/<cwd hash>/<session id>/`,
 including `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`,
@@ -164,24 +164,37 @@ stays removed. This is not a general v1 stability promise.
 Pin the exact bundle by commit. This fork follows upstream `5c571c08`.
 Upgrade the header, SDK, and library together.
 
-The current experimental bundle is **ABI v1 revision 36**. Revision 36 is a
-hard-cut replacement for every earlier revision. Against Revision 35 it changes
-the last two words of `RunContextV1`, which carry the background sub-agent job
-id, adds the `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` callback flag, and adds the
-`request_overrides_unsent` observation event (`EVENT_TAG_REQUEST_OVERRIDES_UNSENT`),
-which names the `request_overrides` a Session's route leaves out. The root is no longer a
+The current experimental bundle is **ABI v1 revision 39**. Revision 39 is a
+hard-cut replacement for every earlier revision. Against Revision 38 no table,
+layout or status code changes. A Session with a sandboxed shell reports more
+refusals as tool results, such as `capability_unsupported` for `CodeMap` and
+`FindSymbol`; the table after `SHELL_SANDBOXED` lists them with what the Host
+does. Revision 38 lets
+several applications on one computer share the saved sessions of a folder:
+`TranscriptApiV1` grows from 80 to 104 bytes (`import_progress`, `session_occupancy` and
+`request_handoff`), `SessionControlApiV1` from 184 to 192 bytes (`handoff` at
+offset 184), and `RuntimeApiV1` from 40 to 48 bytes (`describe_directories`,
+callable without a Runtime). The reserved words of `SessionCreateConfigV1`
+(offset 84) and `SessionInitializeConfigV1` (offset 44) become
+`sync_gate_code`, the status `SESSION_HANDOFF_IN_PROGRESS` (37) is new,
+`read_messages` and `describe` report a `content_id`, and a full-state
+checkpoint of a saved Session carries one ("Sharing saved sessions between
+applications"). The root is no longer a
 capability-tagged flat table. It is a 144-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
 table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 36`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 39`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 56, 56, 32, and 48 bytes;
-- default discovery exposes 96 functions including `buffer_release` and
-  95 domain slots. Extended discovery adds six slots;
+  48, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 104, 56, 32, and 48 bytes
+  (with 88-byte Session and 192-byte Session Control negotiated extension tables);
+- the root plus child tables expose 103 functions on the base `ABI_V1` profile
+  (root `buffer_release` and 102 domain slots) and 111 functions on the
+  negotiated `ABI_V1_EXTENSIONS` profile (root `buffer_release` and 110 domain
+  slots);
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -191,7 +204,7 @@ optional-capability negotiation, or compatibility shim:
   and `MAX_STREAM_RETRY_BUDGET_V1` (8) one Run's stream retry budget;
 - `RuntimeConfigV1`, `SessionHostConfigV1`, `SessionCreateConfigV1`,
   `SessionRestoreConfigV1`, `RunInputV1`, and `RunResultV1` are respectively
-  96, 168, 80, 64, 104, and 72 bytes on the required 64-bit ABI;
+  96, 168, 88, 64, 104, and 72 bytes on the required 64-bit ABI;
   `RuntimeConfigV1` replaces one reserved word with `enable_teams` (offset 64),
   the flag that admits the team tools. Revision 29 consumed the next reserved
   word for `preview` (offset 72). Revision 30 consumes the last two: one for
@@ -208,14 +221,15 @@ optional-capability negotiation, or compatibility shim:
   commentary to a person: the reminder costs tokens and changes the requests.
   `preview` is a set of `PREVIEW_*` bits, one per preview feature in the
   order of `PreviewFeature` (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD`
-  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16; `PREVIEW_ALL` is 31); a bit
+  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16, `TASK_EVIDENCE` 32,
+  `TASK_VERIFICATION` 64; `PREVIEW_ALL` is 127); a bit
   outside `PREVIEW_ALL` is `INVALID_ARGUMENT`. Each bit enables its feature
   alone: without `EXECUTE_CODE`, `ExecuteCode` stays out of the catalog and
   selecting it explicitly is rejected; with it, `ExecuteCode` is admitted,
   subject to Session tool selection and ordinary kernel admission. The set
   propagates to children. It is runtime configuration, never a
   model-controlled wire field.
-- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 120 and 72 bytes
+- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 136 and 72 bytes
   (see "Runtime settings");
   `RunInputPartV1` is 72 bytes, and `RunInputV1` replaces two former reserved
   words with the `parts` pointer (offset 72) and `part_count` (offset 80) of
@@ -233,8 +247,10 @@ optional-capability negotiation, or compatibility shim:
   the nullable `prompt_profile` pointer (offset 32) and, in Revision 30, its
   last three with `persist_transcript` (offset 40), `run_control_flags`
   (offset 44) and the `saved_session_id` view (offset 48) described in "Saved
-  sessions", and appends the `new_session_id` view (offset 64; 80 bytes in
-  all), and the 40-byte
+  sessions", appends the `new_session_id` view (offset 64), and in Revision 37
+  appends `uint32_t auto_title_code` (offset 80: `METASK_AGENTCORE_AUTO_TITLE_DEFAULT`
+  0, `_ON` 1, `_OFF` 2) and, in Revision 38, `uint32_t sync_gate_code`
+  (offset 84: `METASK_AGENTCORE_SYNC_GATE_OFF` 0, `_ON` 1; 88 bytes in all), and the 40-byte
   `RunOptionsV1` replaces two with the `context_blocks` pointer (offset 8) and
   `context_block_count` (offset 16), its next with `time_context_code`
   (offset 24) and `utc_offset_minutes` (offset 28), and its last with the
@@ -278,11 +294,11 @@ optional-capability negotiation, or compatibility shim:
   bytes (see "Model capabilities");
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
-- `manifest.json` keeps schema version 1 and records revision 36 and root size
+- `manifest.json` keeps schema version 1 and records revision 39 and root size
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 36 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 39 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -291,16 +307,16 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 36 deliberately exposes explicit process-package sources, their
+Revision 39 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-36 consumer must not infer plugin
+later explicit ABI revision. A revision-39 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
-### Revision 36 table topology
+### Revision 39 table topology
 
 The root layout is exact on the required 64-bit pointer ABI:
 
@@ -308,12 +324,12 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 36 |
+| 8 | `abi_revision` | exactly 39 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
-| 24 | `runtime` | non-null 40-byte table |
+| 24 | `runtime` | non-null 48-byte table |
 | 32 | `session` | non-null 72-byte default table; 88-byte negotiated extension |
-| 40 | `session_control` | non-null 144-byte default table; 176-byte negotiated extension |
+| 40 | `session_control` | non-null 144-byte default table; 192-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -322,7 +338,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 88 | `provider` | non-null 56-byte table |
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
-| 112 | `transcript` | non-null 56-byte table |
+| 112 | `transcript` | non-null 104-byte table |
 | 120 | `jobs` | non-null 56-byte table |
 | 128 | `kg` | non-null 32-byte table |
 | 136 | `teamwork` | non-null 48-byte table |
@@ -332,9 +348,9 @@ these mandatory slots in this order:
 
 | Table | Ordered function slots |
 |---|---|
-| Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn` |
+| Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn`, `describe_directories` |
 | Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential`, `run_shell`, `request_background`; the extension profile appends the optional `run_input_constrained` and `abort_shell` (see "Per-Run constraints" and "Shell abort") |
-| Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks`, `set_reasoning_effort`, `set_route`, `set_additional_directories`, `poll_events`, `append_input` |
+| Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks`, `set_reasoning_effort`, `set_route`, `set_additional_directories`, `poll_events`, `append_input`; the extension profile appends `initialize`, `export_state`, `rollback_for_retry`, `export_increment`, `rename_session` (offset 176), and `handoff` (offset 184) |
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
 | MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout`, `connect_configured` |
 | Goal | `get`, `set`, `update`, `clear` |
@@ -343,7 +359,7 @@ these mandatory slots in this order:
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
-| Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session`, `delete_session`, `export_session` |
+| Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session`, `delete_session`, `export_session`, `rename_session`, `set_archived`, `migrate_sessions`, `session_occupancy`, `request_handoff`, `import_progress` |
 | Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
 | Kg | `status`, `plan_view`, `sync` |
 | Teamwork | `snapshot`, `prepare`, `interview`, `start`, `abort_interview` |
@@ -497,8 +513,11 @@ next to their own executable (that location is probed automatically) or point
 `agentcore:sdk-check -Dtarget=<triple>` compiles the static and shared libraries,
 checks their symbols and C/C++ headers, and links Zig, C, C++17 and dynamic-loader
 consumers. It does not execute target code or produce a deployment bundle.
-The Windows ARM64 GNU/MSVC release jobs use this SDK check: their target has no
-validated TinyKG runtime assets. Complete bundles still require their runner,
+The release workflow runs this check for both Windows ARM64 ABIs. It also packages
+`aarch64-windows-msvc` with `agentcore:archive` and runs the packaged SDK on a
+Windows ARM64 runner before drafting. In that bundle the Lean kernel and BusyBox
+are x86_64 executables that need the x64 emulation of Windows 11; everything
+else is native. Complete bundles still require their runner,
 validated runtime assets, manifest hashes and installed-artifact checks.
 
 `agentcore:bundle` cross-compiles one bundle per explicit target and link-checks
@@ -726,6 +745,7 @@ The v1 observation set is:
 | Model failure detail | `model_error` | Why this Run stopped with `STOP_API_ERROR`: category, upstream code and type, displayable message, HTTP status, request id and retry guidance; exactly one, before the terminal `run_state` (see "Model failure detail") |
 | Host input adoption | `input_adopted` | An input accepted by `submit_input` was appended to the Conversation before request `turn`; carries its `input_id` and receipt `sequence` (see "Active-Run input") |
 | Request parameters | `request_overrides_unsent` | The `request_overrides` the Run's requests go without on the Session's route: `fields`, `protocol` and a displayable `message`, before the Run's first provider request and only when the set changed (see "Run policy, shell commands and hooks") |
+| Session title | `session_title_updated` | A persisted Session's effective title changed via background auto-title or active `session_control->rename_session`: `session_id`, `title`, `display_label`, `title_source` (`"user"`, `"auto"`, or `"guess"`), and optional `usage` (`input_tokens`, `output_tokens`, `cost_usd`; present for auto-title, omitted for user rename). Requires `CALLBACK_FLAG_EXTENDED_EVENTS`; buffered in a single revision-ordered slot and delivered on the Host's thread via `session_control->poll_events` or during a Run, never from a background thread while idle |
 
 Events describe observations, not commands. A Host may render, aggregate,
 persist, or ignore them; consuming an event never drives the core execution
@@ -784,9 +804,14 @@ and the callback's Session context identifies the owner. Events during a Run
 keep their existing RunContext.
 
 The Host calls `session_control->poll_events(session, out_error)` from its
-idle loop to deliver newly completed background agents and a coalesced
-`tasks_changed.invalidated` when the local ledger changed since the previous
-poll. It reuses the registry's completion drain; that marker is independent
+idle loop to deliver any pending `session_title_updated` notice (from
+background auto-title or active `session_control->rename_session`), newly
+completed background agents, and a coalesced `tasks_changed.invalidated` when
+the local ledger changed since the previous poll. Pending title updates are
+held in a single revision-ordered slot under `pending_title_mutex` and
+transferred out before acquiring `callback_mutex` (strictly non-nested) so a
+background auto-title thread never calls `on_event` directly while idle. It
+reuses the registry's completion drain; that marker is independent
 of notices delivered to the model. A second unchanged poll emits nothing.
 Mode changes arrive during the mutation itself. Polling starts no worker or
 provider request and consumes no run id; it is a status-only call. A Run,
@@ -977,11 +1002,11 @@ unobserved, or unavailable executions do not emit write-class references.
 ## Contract
 
 `metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
-the base Revision 36 tables, including the exact 72-byte Session table.
+the base Revision 39 tables, including the exact 72-byte Session table.
 Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
-optional table tails. Both roots retain ABI version 1 and revision 36. A new SDK
+optional table tails. Both roots retain ABI version 1 and revision 39. A new SDK
 tries the extension profile first, then falls back to argument 1 if unavailable;
-a revision 36 Host using only the base profile can still discover argument 1.
+a revision 39 Host using only the base profile can still discover argument 1.
 ABI v1 exposes
 opaque Runtime, Session, and Skill-catalog handles, synchronous typed Runs,
 abort, built-in and synchronous Host tools, tagged CoreEvent JSON, and
@@ -1027,7 +1052,7 @@ nothing. A create that fails on its settings applies none of them.
 | 84 | `telemetry_code` | `TELEMETRY_OFF` (0) records nothing. `TELEMETRY_ON` (1) does what the CLI does: each Run records its spans in the Session's transcript directory (`METACODES_SPANS=off` turns that off), and the process starts the OTLP exporter that the `OTEL_*` environment variables configure (no exporter when none is set) |
 | 88 | `kg_service_executable` | empty never starts a knowledge-graph service. Otherwise the absolute path of an executable that serves `<exe> --state-dir <root> kgd`, as the `metacodes` CLI does: a Session that selected a KG tool and finds the install's TinyKG service down provisions and starts it with this executable, as the CLI starts it with its own. `METACODES_KG_AUTOSTART=0` and an explicit `METACODES_KG_URL` still turn it off. A relative path is `INVALID_ARGUMENT` |
 | 104 | `writer_product` | empty defaults to `"metacodes-agentcore"`; otherwise UTF-8 product identifier of at most `MAX_WRITER_PRODUCT_BYTES_V1` (128) bytes without control characters, written to saved sessions' `meta.json` `writer_product` field ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md)) |
-| 120 | `sessions_dir` | empty resolves `METACODES_SESSIONS_DIR` from the environment and falls back to the resolved state root; otherwise the absolute root for saved sessions (`<sessions root>/projects/<cwd hash>/<session id>/`, including `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run journals, and session `tool-results/` artifacts). A sessions root the process already resolved differently is `INVALID_ARGUMENT`. Product config, credentials, MCP settings, `models.toml`, learned context caps, TinyKG, and memdir remain under `state_dir` |
+| 120 | `sessions_dir` | empty resolves, in this order: `METACODES_SESSIONS_DIR`; `$METASK_HOME/sessions` when `METASK_HOME` is set (an absolute path; a relative or unsupported verbatim one leaves no sessions root); the state root when `state_dir` or `METACODES_HOME` names one; otherwise the shared default `~/.metask/sessions` (`%USERPROFILE%\.metask\sessions` on Windows), into which `runtime_create` copies the sessions under `<state root>/projects/` once, leaving the originals in place, and which falls back to the state root with one warning when it cannot be written ([SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md)). A non-empty value is the absolute root for saved sessions (`<sessions root>/projects/<cwd hash>/<session id>/`, including `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run journals, and session `tool-results/` artifacts). A sessions root the process already resolved differently is `INVALID_ARGUMENT`. Product config, credentials, MCP settings, `models.toml`, learned context caps, TinyKG, and memdir remain under `state_dir` |
 
 `ModelPriceV1` (72 bytes) is `{struct_size, reserved0, model, input_per_mtok,
 output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, reserved[2]}`
@@ -1155,7 +1180,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 36, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 39, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -1184,9 +1209,10 @@ also reported through `RunResultV1.checkpoint_outcome_code` and result flags.
 The Core `stalled` stop (the stall gate ended a run whose tool rounds kept
 returning nothing new) is a controlled breaker stop and is reported as
 `tool_loop`. The Core `max_tokens_exhausted` stop (the provider still cut the
-output at its max-token limit after the last allowed continuation) is a
-provider outcome and is reported as `api_error`. Its terminal RunState is
-`failed`, its visible text arrives as an output group that ends `partial`, and
+output at its max-token limit after the last allowed continuation, or cut the
+arguments of its tool calls in four turns in a row) is a provider outcome and is reported as `api_error`. Its terminal RunState is
+`failed`, text that was cut arrives as an output group that ends `partial`
+(text before cut tool calls ends `commentary`, as before any tool call), and
 the Session stays usable for the next Run. Internal `suspended`, `backgrounded`, and a raw unprojected Core `budget` stop
 remain unrepresentable in v1. If one of those internal states reaches the
 facade it is a contract failure, not an additional public stop code. Because
@@ -1289,8 +1315,10 @@ In-flight provider cancellation also retains its existing busy boundary.
 A checkpoint is resumable model state, not a raw transcript archive. Before
 compact it contains the complete Conversation. After compact it contains the
 summary plus active messages and omits the hidden raw prefix already replaced
-by that summary. Restore materializes the summary as leading assistant context,
-so continued Runs and later compaction preserve the same model-visible state.
+by that summary. Restore materializes the summary as a leading assistant
+message of the Conversation, and requests send it as leading user text, exactly
+as the live Session does after compaction, so continued Runs and later
+compaction preserve the same model-visible state.
 The checkpoint `max_messages` limit counts that materialized summary as one
 message in addition to the encoded active-message count.
 
@@ -1360,7 +1388,7 @@ slot or revision, and an older Host decodes it through the `unknown` path.
 | `request_id` | From `x-metask-request-id`, `request-id`, `x-request-id`, `x-goog-request-id`, `x-amzn-requestid` or `x-ms-request-id`, in that order, else the error body's `request_id`. Null if none |
 | `retry` | `retryable`, `not_retryable` or `unknown` |
 | `retry_after_ms` | The failing response's `Retry-After`, when it sent one |
-| `attempts` | Physical attempts of the request that failed, AgentCore's own retries included: connection retries and same-turn re-issues alike (see "Stream retry budget") |
+| `attempts` | Physical attempts of the request that failed, AgentCore's own retries included: connection retries and same-turn re-issues alike (see "Stream retry budget"). 0 means nothing was sent to the model, and only with `http_status` null (an input left out for its size, see "Automatic compaction inside a Run") |
 | `truncated` | A string above was cut at its size limit |
 
 `category` describes the failure, from transport facts and the provider's
@@ -1372,6 +1400,34 @@ body idle limits), `connection` (no response head), `stream_interrupted` (an
 accepted stream dropped, died or ended without saying how it stopped),
 `output_limit` (`max_tokens_exhausted`, the one `STOP_API_ERROR` that is not a
 failed request) and `unknown`.
+
+A response the provider accepted (HTTP 200) and then ended without completing an
+answer is a model failure too: a refusal, a safety or content filter, a paused
+server turn, a context window that filled mid-answer, a malformed tool call or
+output, or a cancelled response. Its Run stops with `STOP_API_ERROR`, its last
+output segment is `partial`, nothing of that response enters the Conversation,
+and none of its tool calls is committed or gets a result (a read-only call may
+already have been prefetched). Its `model_error` reads:
+
+- `code`: the provider's own stop identifier, verbatim (`refusal`,
+  `content_filter`, `SAFETY`, `malformed_tool_use`, ...; [API.md](API.md#why-a-model-turn-failed)
+  lists every identifier recognized per protocol). A refusal OpenAI sends
+  through its dedicated refusal field has no such identifier and reports
+  `refusal`. An unrecognized stop identifier is accepted as a completed answer,
+  except when a tool call's arguments are not valid JSON: that reports
+  `malformed_tool_call`. So does a Run whose model wrote an incomplete tool call
+  into its reasoning or answer four replies in a row
+  ([API.md](API.md#why-a-model-turn-failed)); those replies stay in the
+  conversation.
+- `message`: the provider's explanation when it sent one (OpenAI's refusal text,
+  Anthropic's `stop_details.explanation`, Gemini's `finishMessage` or
+  `blockReasonMessage`), else a sentence of AgentCore's own.
+- `category`: `context_window` for a full context window, otherwise `unknown`;
+  `retry` is `not_retryable` and `http_status` is 200.
+
+A chat endpoint that names a failure of its own as the finish reason
+(`insufficient_system_resource`, `aborted`, `network_error`, `error`) is handled
+as a failure inside the stream instead, with that `code` and the usual retry rules.
 
 AgentCore implements no billing, balance, quota or access rules. It does not
 read meaning into `code`: the business answer is the Host's to draw from `code`
@@ -1464,7 +1520,7 @@ the Run id stays reusable and nothing is sent.
 - **What it does not show.** No tool call of a withdrawn attempt is announced
   or executed: `tool_start` follows a completed stream. A read-only call the
   loop may have started speculatively while the attempt streamed is joined
-  and its result dropped. An OpenAI Responses reasoning item never crosses
+  and its result dropped. A provider's opaque reasoning item never crosses
   this ABI; one from a withdrawn attempt is dropped with it and is never sent
   back to the model. Results of tools that completed on earlier turns stay in
   the Conversation and in the re-issued request.
@@ -1514,8 +1570,35 @@ The CLI's `/compact` drops the older half without a summary;
 On `METASK_AGENTCORE_STATUS_OK`, `CompactResultV1.before_context_tokens` and
 `after_context_tokens` are context-size estimates for UI and policy decisions;
 they are not provider billing values. The four provider usage-delta fields are
-semantically separate. `METASK_AGENTCORE_COMPACT_DEGRADED` exposes no structured
-reason in Revision 32, and a Host must not infer one by parsing diagnostics.
+semantically separate.
+
+A manual compact that cannot make its summary changes nothing: the
+Conversation, the saved transcript and its compact boundary stay as they
+were, and `session_compact` never returns `METASK_AGENTCORE_COMPACT_DEGRADED`
+(automatic compaction still reports a degraded replacement, see below). It
+returns `METASK_AGENTCORE_STATUS_OK` with `METASK_AGENTCORE_COMPACT_ABORTED`,
+the code that means "nothing was replaced", in each of these cases:
+
+- the summary request failed: an HTTP error, a dropped stream, or an answer
+  with no text;
+- the model declined to write it (stop reason `refusal` or
+  `content_filtered`) or stopped it abnormally;
+- the durable budget refused the request, its result or the replacement;
+- the Host cancelled it with `abort_compact`.
+
+Only the cancel leaves the diagnostic empty. In every other case
+`session_compact` writes a diagnostic even though it returns
+`METASK_AGENTCORE_STATUS_OK`: it names the cause and ends with "the
+Conversation is unchanged". An HTTP failure gives the status and the
+provider's message, masked as `model_error.message` is; a refusal gives the
+stop reason. It never carries Conversation text or a credential. A Host
+releases the diagnostic whatever the status, as with every call. The rest of
+`CompactResultV1` is filled in as usual: `after_context_tokens` equals
+`before_context_tokens`, and the usage fields report what the failed summary
+request consumed (the durable budget is charged for it as for any request).
+The Session stays usable: the next Run, compact or mutation proceeds as
+usual, and the Host may retry the compact. Internal failures keep their error
+statuses.
 
 ### Automatic compaction inside a Run
 
@@ -1529,12 +1612,18 @@ of a tool batch. Three pressures start it:
 | Pressure | When | `auto_compact.cause` |
 |---|---|---|
 | Model window | The pending request reaches the auto-compact threshold derived from the model's real input window and output reservation | `pre_sampling_pending_turn_threshold`, `post_tool_follow_up_threshold` |
-| Provider refusal | The provider rejects the request as exceeding its context window | `context_window_exceeded_recovery` |
+| Provider refusal | The provider rejects the request as exceeding its context window. A window that fills while the answer is streaming does not start one: that Run ends (see "Model failure detail") | `context_window_exceeded_recovery` |
 | Checkpoint capacity | The durable estimate reaches `soft_bytes` (what `RUN_RESULT_COMPACTION_RECOMMENDED` reports), or the next sampling request would not fit under `hard_bytes` (or `provider_request_cap_bytes`) beside the durable state | `durable_capacity_threshold`, `durable_capacity_recovery` |
 
 `summary_fallback` and `tool_result_pressure` replace the cause when the
 summary request failed (the kernel's degraded replacement, which keeps the
-user's own requests) or oversized tool results had to be cut as well. The cause
+user's own requests) or oversized tool results had to be cut as well. A
+degraded replacement also sends one `notification` event saying the older
+messages were dropped from the model's context without a summary, why
+(the request failed, or the model declined to write it), and that their full
+text is still in the session transcript: the Conversation keeps every
+message, and only the compact boundary moves. A summary
+the provider cut at its output token limit is kept, with a note saying so. The cause
 set is open; a Host must accept one it does not know. While a compaction runs,
 `run_state.phase` is `compacting`.
 
@@ -1560,6 +1649,40 @@ Compaction answers to the Run's durable budget:
   Conversation is not replaced. The terminal `run_state.phase` is `failed`. A
   refusal is never reported as `aborted`, which only a cancellation
   (`session_abort`) produces.
+
+An input that compaction can never make fit is left out instead. Before the
+Run appends its input and before any request, AgentCore estimates the input
+(text, image and context parts) with the system prompt and tools, against the
+model's local blocking limit (the window minus the output reservation and a
+small buffer). The Run then returns `STATUS_OK` with `STOP_API_ERROR`,
+`turns` 0, and one `model_error` with `category` `context_window`, `retry`
+`not_retryable`, `http_status` null and `attempts` 0, in two cases:
+
+| `code` | When | What the Host does |
+|---|---|---|
+| `message_exceeds_context_window` | The input by itself reaches the limit | Give the text back to the user: shorten it, or use a model with a larger window |
+| `pending_message_exceeds_context_window` | The input fits, but a user message after the last assistant reply already in the Conversation reaches the limit by itself (a session an earlier release saved) | Rewind: `rewind_to_user_message` at the first user message after the last assistant reply always removes it. Give the new text back too |
+
+In both cases the input does not enter the Conversation and is not saved:
+nothing is appended, no compaction runs, the transcript is not written
+(`transcript.jsonl` and `meta.json` stay byte for byte) and
+`RunResultV1.transcript_outcome_code` is `TRANSCRIPT_OUTCOME_NONE`. A
+`STATUS_OK` result with either code never means the input was kept. The Run
+itself was admitted: its `run_id` is consumed like that of any admitted Run
+(`describe`'s and a checkpoint's `last_run_id` name it), so a Host counts it
+when it checks `last_run_id`, and a compact or checkpoint export right after
+it succeeds as after any other Run. The
+`message` says how large the message is and how much room the model leaves
+for a message once the system prompt and tools are counted ("about 402K
+tokens", "at most 150K tokens for a message", K = 1000, rounded), and for the second
+code the message's 1-based position (`(position N)`) as `rewind_to_user_message`
+counts it. These are display text; a Host must not parse them, and finds the
+position by the rule above. A large history with an input that fits is not
+affected: it compacts as described above.
+
+There is no preflight for a given text and no single call that replaces a
+user message and runs: an edit-and-rerun Host rewinds first, so when the
+edited input is then left out, the rewound turn does not come back.
 
 Recovery is bounded and stops with an actionable reason:
 
@@ -1629,14 +1752,15 @@ the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
 `SessionHostConfigV1` (create and restore), and the `workspace_root`, `cwd`, `directories`,
 `additional_directories`, `path` and `dest_dir` members of the JSON requests
 of the MCP, Skill override, agent, transcript, knowledge-graph and session
-control calls, and for a `METACODES_HOME` or `METACODES_SESSIONS_DIR` the library resolves the state
+control calls, and for a `METACODES_HOME`, `METACODES_SESSIONS_DIR` or `METASK_HOME` the library resolves the state
 or sessions root from. The rule is the same on every platform; outside Windows neither
 spelling is an absolute path.
 
 `SHELL_SANDBOXED` eagerly verifies the platform executor at Session creation:
 Seatbelt on macOS, or bubblewrap with seccomp on Linux. An unavailable backend
 returns `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` without publishing a handle.
-On Linux and macOS the bundle also includes `bin/metacodes-fs-helper`, listed
+The diagnostic says whether bubblewrap is missing or is installed and cannot
+create a sandbox, and what the user can do; show it as it is. On Linux and macOS the bundle also includes `bin/metacodes-fs-helper`, listed
 and hashed in `files`. Native file operations under an enabled sandbox use
 that helper; deploy it beside the Host executable or set the trusted Host
 environment variable `METACODES_SANDBOX_HELPER` to its absolute path. There is
@@ -1644,6 +1768,17 @@ no PATH/project-config lookup and no unsandboxed file-operation fallback. The
 helper is an implementation dependency; its private fd-passing protocol adds
 no ABI table, struct field or negotiated capability. Windows currently cannot
 admit a sandboxed shell Session. See [sandbox execution](SANDBOX_DESIGN.md).
+
+A tool call the sandbox refuses does not fail the Run. The model gets a tool
+result `{"error":{"code","category","detail","recoverable"}}`, and the Host
+reads the same text in the tool's events. `detail` is written for the user and
+the model; show it as it is and do not match on its words.
+
+| When | `code` | `recoverable` | What the Host does |
+| :- | :- | :- | :- |
+| `CodeMap` or `FindSymbol` is called: language servers run outside the sandbox | `capability_unsupported` | `false` | Nothing. Do not select them for a sandboxed Session |
+| `ApplyPatch` cannot read, write or remove one of its files | `other` | `true` | Nothing. `detail` names the file; when the patch had started, it also lists the files already changed |
+| The executor or `metacodes-fs-helper` cannot be started for a call | `other` | `true` | Check that the helper is where the bundle puts it. No call falls back to running outside the sandbox |
 
 ### Provider protocol selection
 
@@ -1762,26 +1897,53 @@ Where each limit comes from depends on the route, strongest first:
 |---|---|---|
 | Messages (`PROVIDER_ANTHROPIC`) | Host declaration, `models.toml`, the provider's `/v1/models` listing, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the listing, the built-in table (at most half the window except for the run policy's value) |
 | Bedrock | Host declaration, `models.toml`, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the built-in table |
-| OpenAI-compatible | Host declaration, `models.toml`, 128000 | Host declaration, 4096 |
-| Gemini | Host declaration, `models.toml`, 1048576 | Host declaration, 8192 |
+| OpenAI-compatible | Host declaration, `models.toml`, 128000 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, 4096 |
+| Gemini | Host declaration, `models.toml`, 1048576 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, 8192 |
 
 Only the Messages route reads a provider listing, as before this revision.
-The OpenAI-compatible and Gemini routes never send an output limit to the
-server, so there the run policy's `max_tokens` does not apply and a declared
-output limit is only the output the local checks reserve inside the window; on
-the Messages and Bedrock routes the output limit is also the request's
-`max_tokens`. The window sets the local window check before each request, the
+On the Messages and Bedrock routes the output limit is also the request's
+`max_tokens`. On an OpenAI-compatible or Gemini route a Host declaration is
+only the output the local checks reserve inside the window and is never sent.
+The run policy's `max_tokens` is sent there, unchanged, and is then also the
+output that request budgets count, only when the route's `dialect`
+(`set_route`) names a vendor with an output limit field on that protocol:
+
+| Route | `dialect` vendor | Field |
+|---|---|---|
+| Chat Completions | `openai`, `kimi`, `minimax`, `qwen`, `openrouter` | `max_completion_tokens` |
+| Chat Completions | `deepseek`, `glm`, `mistral` | `max_tokens` |
+| Responses | `openai`, without a `request_profile` | `max_output_tokens`, at least 16 |
+| Gemini | `gemini` | `generation_config.maxOutputTokens` |
+
+On every other OpenAI-compatible or Gemini route, a route without a `dialect`
+and a `metask` one included, the run policy's `max_tokens` does not apply and
+no output limit is sent.
+
+The window checks on OpenAI-compatible and Gemini routes reserve the output
+limit whole only inside a window the Host declares. Inside a `models.toml` or
+default window they reserve at most half of it, so a limit as large as an
+understated window leaves room for the input; the request still carries the
+run policy's own value, and `describe`'s `max_tokens` reports it.
+
+The window sets the local window check before each request, the
 automatic and manual compaction thresholds (`describe`'s `context`,
 `CompactResultV1.window_tokens` and `manual_compact_threshold`), the
 tool-result inline budget, and the smaller window `set_model` or `set_route`
 compacts for. Declaring an output limit without the window reserves it inside
-whatever window applies, so a Host that knows only the output limit of a model
+whatever window applies (at most half of it on the routes above), so a Host that knows only the output limit of a model
 whose window it cannot state usually declares neither.
 
 The limits hold, like image input, for the Session's model, every
 `set_model` target, a route `set_route` selects, the Session's tool-scoped
 and sub-agent providers, and a restore, which uses the profiles of the Host
-config it is given. When a provider rejection states a smaller limit for a
+config it is given. A total window a provider states is remembered as such and reduced by
+the output limit of each request, so lowering or clearing `max_tokens` gives
+the input its room back. An output limit that leaves too little of the window for the system prompt and
+tools is still sent, for the provider to judge. Once the provider has refused
+it, the Run stops, and so does every later Run with the same limit, with a
+`context_window` `model_error` that says so and names what to lower; it does
+not compact.
+When a provider rejection states a smaller limit for a
 model the Host gave limits, that learned limit bounds the declared window for
 the tool-result budget and for `describe`'s `max_input_tokens`; learned
 limits already bound the compaction thresholds of every model.
@@ -2008,6 +2170,7 @@ Conversation byte for byte. `out_receipt` is required and written only on
 | `run_id` names the active Run and it takes input | `OK`: the input is queued |
 | zero `run_id` or `input_id`, a malformed struct, a duplicate `input_id`, empty, all-whitespace, or invalid UTF-8 text | `INVALID_ARGUMENT` |
 | text above `MAX_SUBMITTED_INPUT_BYTES_V1`, or a Run that already accepted `MAX_SUBMITTED_INPUTS_V1` inputs or that many text bytes in total | `RESOURCE_LIMIT` |
+| text that by itself, or together with the inputs accepted and not yet adopted, would not fit one request of the Run's model (the room the Run's system prompt and tools leave under the local blocking limit; see "Automatic compaction inside a Run") | `RESOURCE_LIMIT` |
 | the Run's durable budget cannot hold the input | `CHECKPOINT_BUDGET_REQUIRED` |
 | another Run is active, or no Run with this id is active or most recent | `STALE_RUN` |
 | the most recent Run has ended, or is ending (abort requested, a callback failed) — whatever the Session does after it, compact and checkpoint export included | `TOO_LATE` |
@@ -2269,7 +2432,10 @@ AgentCore 0.22.0 rejects the unknown trailer flag with
 `STATUS_CHECKPOINT_CORRUPT`, and 0.21 and older reject marker 11 with
 `STATUS_CHECKPOINT_INCOMPATIBLE`. An incremental export does
 not reuse a saved message prefix whose image delivery changed since it was
-written.
+written. A full-state checkpoint of a persisted Session uses marker 12, which
+adds the content id of the conversation it was saved with and carries the same
+trailers; libraries of revision 37 and earlier refuse it with
+`STATUS_CHECKPOINT_INCOMPATIBLE`.
 
 - When only tool result images were replaced, the request is sent again once in
   the same Run. The model reads that it never saw the picture and continues.
@@ -2300,8 +2466,10 @@ wire contract and accepts only:
   when the process root was resolved from it; otherwise `<workspace_home>/.metacodes`. A saved Session
   (`persist_transcript = 1`) keeps it, from Revision 31, in the saved
   session's own directory, `<sessions root>/projects/<hash>/<session_id>/`
-  (where `<sessions root>` is `RuntimeSettingsV1.sessions_dir`, else
-  `METACODES_SESSIONS_DIR`, else the resolved state root),
+  (where `<sessions root>` is resolved as the `sessions_dir` row of the
+  `RuntimeSettingsV1` table gives: `RuntimeSettingsV1.sessions_dir`, else
+  `METACODES_SESSIONS_DIR`, else `$METASK_HOME/sessions`, else an explicit
+  state root, else `~/.metask/sessions`),
   beside `transcript.jsonl`, where the CLI and `metacodes -p` keep theirs: one
   Run lease then guards a saved session whichever process runs it. A journal
   such a Session left at the earlier location is opened once more before its
@@ -2331,7 +2499,7 @@ or another Host running the same saved session, refuses only this Run:
 since when (`Another metacodes process (pid N) has been running a turn in this
 session since …`), no provider request made and the Session still usable; the
 next Run after that process finishes goes ahead;
-revision 36 does **not** expose in-place active-Run resume, automatic
+revision 39 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -3036,7 +3204,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 36 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 39 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -3146,7 +3314,7 @@ name the model sees.
 2. Any matching **deny** rule (`explicit_deny`).
 3. Core safety (`core_safety`): a `Write`, `Edit` or `NotebookEdit` of a
    protected path (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell
-   profiles, ...), however it is spelled (either separator, any ASCII case;
+   profiles, ...), however it is spelled (either separator, any case or canonical form;
    [doc/API.md](API.md#permission-modes-at-startup)), asks, one through a
    symbolic link whose target does not exist denies, a
    `Bash` or `Monitor` command that writes a stored password out (a
@@ -3159,7 +3327,10 @@ name the model sees.
    `Get-StoredCredential`) asks in every mode except full access, and its
    output is hidden from every Host. Classes are judged after quote removal
    and on the subcommand the shell computes; a subcommand or argument taken
-   from a variable or a substitution counts as a read.
+   from a variable or a substitution counts as a read. A `source`, `.` or
+   `eval` of a variable or a substitution, or a `bash -c` or `python3 -c`
+   whose script holds one, counts as a read only when the command's text
+   names a credential tool somewhere.
 4. A matching Session deny grant (`session_deny`).
 5. Any matching **ask** rule (`explicit_ask`).
 6. Any matching **allow** rule (`explicit_allow`).
@@ -3232,7 +3403,7 @@ needed.
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 36. None of these changes anything.
+  does not occur in revision 39. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
   `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
   call that Run decides. A Tool call already decided runs to completion under
@@ -3326,8 +3497,15 @@ part in later decisions; `deny_session`/`allow_session` echo its `rule_id`.
 AgentCore derives `target` exactly as the tool derives the file it opens: the
 tool's own reading of its path argument (`file_path`; `Write` also accepts the
 historical `path`), JSON unescaping, `~` against the Workspace home, relative
-paths against the Workspace root, then lexical normalization (symlinks are not
-resolved). The tool reads only the top-level member, so a nested object or
+paths against the Workspace root, then lexical normalization. During a Run,
+when the call's target was resolved before its permission decision, `target`
+and the grant key are that resolved physical path instead (symlinks and Windows
+junctions followed), so a grant never covers a path that now leads to another
+file through a link; a target whose link has no existing file offers no
+`file_target`. Because `target` is that resolved physical path (links followed,
+Windows short names expanded), a Host should not compare it as a string with
+the spelling it passed in; resolve its own path the same way first (for example
+`fs.realpathSync.native` in Node or `os.path.realpath` in Python). The tool reads only the top-level member, so a nested object or
 an escaped key carrying a second `file_path` names nothing. It offers
 `file_target` only when a strict JSON parse of the arguments finds the same
 top-level path string; arguments that do not name a file the tool could open
@@ -3372,6 +3550,12 @@ The exact source vocabulary is `core_safety`, `active_skill`, `explicit_deny`,
 deny, shared Core safety, active Skill narrowing, and existing shared Session denial are authority
 ceilings: the AgentCore Session seam observes them for provenance but cannot
 replace their result.
+When an earlier call in the same batch moves the Session's working root
+(`EnterWorktree` or `ExitWorktree`), each `Write`, `Edit`, `NotebookEdit` and
+`ApplyPatch` call that has not run yet is decided again under the new root
+before it runs, so the Host's decision seam and, when that decision asks,
+`on_ui_request` can see a second request with the same `tool_call_id`; the last
+decision is the one that counts. PreToolUse hooks do not run a second time.
 Host callback response and final authorization are separate facts. Audit
 storage is prepared before a Session grant can be added, then the same receipt
 is committed only when the authoritative `policy_decision` event supplies the
@@ -3494,7 +3678,7 @@ key, a device code or a PKCE verifier.
 
 | Slot | Request | Result |
 |---|---|---|
-| `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "oauth_support", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
+| `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env", "site", "gateway_override"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "oauth_support", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
 | `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response"\|"stored_session", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
 | `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","failure_step","account","gateway","models_json","verification_uri","user_code","models": null \| [{"id","max_input_tokens","max_output_tokens","efforts","effort_vocabulary"}]}` |
 | `submit_login_input(login, input, out_error)` | the pasted callback address, the API key, a key grant's code, or a Metask token response | none |
@@ -3503,6 +3687,13 @@ key, a device code or a PKCE verifier.
 | `release_login(login)` | none | none |
 | `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. A Metask logout whose `auth.json` is not a regular file or a link to one, or whose link target cannot be reached, fails with status 7 and a message saying the session was not revoked, before anything is revoked or removed; a symlinked `auth.json` is followed (its target, then the link), and a dangling link is removed alone on POSIX; on Windows a link target cannot be read here, so a dangling link is refused instead, with nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
 | `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"config_warning","shadowed_notice","provider","replaced"}`; a refusal also writes `{"config_warning","shadowed_notice","provider","error","cause"}`, where `error` is `UnknownProvider`, `ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`, `InvalidTokenResponse`, `MissingRefreshToken`, `MetaskGatewayMissing`, `MetaskGatewayNotOrigin`, `StoreOpenFailed`, `ClientRecordFailed` or `TokenStoreFailed` and `cause` names the failing step's own error or is null; Metask ignores `client_id` |
+
+In `status`, `metask.site` is the Metask site the library signs in with and
+renews against (`METASK_SITE_URL`, else the built-in site) and
+`metask.gateway_override` is the gateway `METASK_GATEWAY_URL` names, or null.
+Both are the address alone, without user name, password, query or fragment,
+and both follow a value the Host sets while the library runs, as
+`providers[].key_grant.origin` follows `METACODES_OPENROUTER_URL`.
 
 The Zig SDK exposes `decodeAuthLogoutResult` and `decodeAuthImportResult`,
 each returning an owned `std.json.Parsed` value that the caller releases with
@@ -3990,9 +4181,10 @@ the same sessions; anything else is `invalid_cwd`.
 A Session created through the ABI saves itself there when
 `SessionCreateConfigV1.persist_transcript` is 1: under its logical id and its
 canonical `workspace_root` as `cwd`, in the sessions root the Runtime resolved
-(`RuntimeSettingsV1.sessions_dir`, else `METACODES_SESSIONS_DIR`, else the
-resolved state root `RuntimeSettingsV1.state_dir` / `METACODES_HOME`; none is
-`INVALID_STATE`). Saved sessions also store their tool-result artifacts under
+(`RuntimeSettingsV1.sessions_dir`, else `METACODES_SESSIONS_DIR`, else
+`$METASK_HOME/sessions`, else the state root `RuntimeSettingsV1.state_dir` /
+`METACODES_HOME` names, else `~/.metask/sessions`, falling back to the state
+root when that cannot be written; none is `INVALID_STATE`). Saved sessions also store their tool-result artifacts under
 `<session dir>/tool-results/sha256/` so another product with a separate
 `state_dir` sharing the same `sessions_dir` can resume the session and read
 its tool-result artifacts via `ReadArtifact` and `Grep`. Sessions upgraded in
@@ -4015,9 +4207,18 @@ compact or rewind:
 - `RunResultV1.transcript_outcome_code` (offset 48) and
   `CompactResultV1.transcript_outcome_code` (offset 72) report
   `TRANSCRIPT_OUTCOME_NONE` (`0`, persistence off or no operation admitted),
-  `TRANSCRIPT_OUTCOME_WRITTEN` (`1`, `transcript.jsonl` and `meta.json` synced
-  to disk), or `TRANSCRIPT_OUTCOME_FAILED` (`2`, write failed; the next flush
-  repairs the file from memory). `initialize` with `restore_config` and
+  `TRANSCRIPT_OUTCOME_WRITTEN` (`1`, the turn is in `transcript.jsonl`, synced
+  to disk; `meta.json` is too, unless `transcript_error_code` names why not),
+  or `TRANSCRIPT_OUTCOME_FAILED` (`2`, write failed: the files are put back to
+  what they were before this save, and the next save writes every turn that is
+  missing. Where they cannot be put back, the next save replaces the file from
+  memory). The Host tells the user that the turn is not in the session. It does
+  not say so for `WRITTEN` with an error code: the turn is kept, and the next
+  save, or closing the Session, brings `meta.json` up to date. Until then the
+  boundary and the summary of a compaction are not saved, because only
+  `meta.json` holds them: a Session opened again before that has every message
+  and may have to be compacted once more. `initialize`
+  with `restore_config` and
   `restore_transcript = 1` reports in `describe.transcript.last_outcome`
   `written` when it wrote `transcript.jsonl` and `meta.json` (no saved
   session), appended the checkpoint's records not yet on disk and
@@ -4031,9 +4232,10 @@ compact or rewind:
   (`3`), `TRANSCRIPT_ERROR_PATH_TOO_LONG` (`4`), `TRANSCRIPT_ERROR_LOCK_BUSY`
   (`5`), `TRANSCRIPT_ERROR_OUT_OF_MEMORY` (`6`), `TRANSCRIPT_ERROR_IO` (`7`),
   or `TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`);
-  otherwise it is `TRANSCRIPT_ERROR_NONE` (`0`).
+  with `TRANSCRIPT_OUTCOME_WRITTEN` it names in the same way why only
+  `meta.json` was not written; otherwise it is `TRANSCRIPT_ERROR_NONE` (`0`).
 - `session_control->describe` also reports the latest persistence state under
-  `transcript`: `{"persisting": bool, "last_outcome": "none"|"written"|"failed", "last_error": null|"<category>"}`,
+  `transcript`: `{"persisting": bool, "last_outcome": "none"|"written"|"failed", "last_error": null|"<category>", "content_id": null|"<id>"}`,
   covering `rewind_to_user_message`, `append_input`, `run_shell`, `initialize`,
   `compact`, and `run_input` alike. A
 non-empty `saved_session_id` (which needs `persist_transcript = 1`) makes
@@ -4053,7 +4255,12 @@ it. An id that is not a session id, or names no saved session for that
 `workspace_root`, is `INVALID_ARGUMENT`; one a live Session already holds —
 in this Runtime, another Runtime, or another process, including while idle
 between Runs — is `LOGICAL_SESSION_CONFLICT` with the holding process ID in
-`out_error` when available. Other values of `persist_transcript` are
+`out_error` when available. One that is still in the legacy location while
+another process moves the saved sessions is waited for up to 2 seconds and
+then is `BUSY`, with `saved sessions are being moved to the shared directory;
+try again in a moment` in `out_error`: no Session is created and neither copy
+is written, so the Host repeats the call later. `session_control->initialize`
+with a `create_config` answers the same way. Other values of `persist_transcript` are
 `INVALID_ARGUMENT`. `persist_transcript = 0` (the default) saves nothing and
 takes no session lock, as before.
 
@@ -4089,12 +4296,50 @@ does not save a transcript; it restores the checkpoint's own state.
 
 | Slot | Request | Result |
 |---|---|---|
-| `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd"}` | `{"project_dir","sessions":[{"session_id","title","model","last_modified_ns","message_count","format_version","writer_product","kernel_version"}]}`, newest first |
-| `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query"}` | the newest session whose id starts with `query`, as one `sessions` entry; none is `no_matching_session` |
-| `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100}` | `{"session_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
-| `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}`, and `"report_id"` with the `metacodes` source | the new saved session, as one `sessions` entry |
-| `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}` | `{"session_id","deleted":true}` |
+| `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd","scope":"project","query":"","match_mode":"picker","source":"all","sort":"updated_desc","include_archived":false}` | `{"project_dir","sessions":[{"session_id","display_label","title","title_guess","auto_title","custom_title","title_source","model","created_at_ms","last_modified_ns","message_count","byte_size","archived","format_version","writer_product","creator_product","kernel_version"}]}` |
+| `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query":"","latest":false,"include_archived":false}` (`latest: true` and non-empty `query` are mutually exclusive) | exact match by `latest`, silent full 24-hex id, exact effective title, `display_label`, or `[<source>]` qualifier as one `sessions` entry; failures return `INVALID_ARGUMENT` with structured JSON (`ambiguous_session` with `cross_source`, `candidates`, `truncated_count`; `no_matching_session`; `no_sessions`; `empty_query`) and ID-free diagnostic text |
+| `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100,"include_image_data":true}` (`false` leaves out the `data` of image blocks and of image tool results) | `{"session_id","content_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
+| `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}`, optionally `"copy_id"`, and `"report_id"` with the `metacodes` source | the new saved session, as one `sessions` entry with `"tool_results"`: `{"referenced","copied","missing","failed","bytes"}` for the `metacodes` source, null for any other |
+| `transcript->import_progress(runtime, request_json, out_result_json, out_error)` | `{"copy_id"}` | `{"state":"running","files_done","files_total","bytes_done","bytes_total"}`, or `{"state":"none"}` when no `import_session` of this Runtime runs under that id |
+| `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}`, optionally `"expected_content_id"` | `{"session_id","deleted":true}`, plus `"legacy_retained"` (revision 37) only when a copy stays on disk behind a deletion marker |
 | `transcript->export_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","dest_dir"}` | `{"session_id","dest_dir","total_bytes","files":[{"name","bytes","masked_lines"}]}` |
+| `transcript->rename_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","custom_title"}` (`""` clears `custom_title`, falling back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; a session only the merged legacy state root holds is first moved into the sessions root; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk, and a failed move returns the same codes (`session_open` or `transcript_rename_failed`) with the reason as message |
+| `transcript->set_archived(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","archived":true}` | `{"session_id","archived":true}`; a legacy-only session is first moved as for `rename_session`; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk, and a failed move returns `session_open` or `transcript_archive_failed` with the reason as message |
+| `transcript->migrate_sessions(runtime, request_json, out_result_json, out_error)` | `{"source_state_dir","legacy_blobs_only":false,"session_cwd_map":[{"session_id","cwd"}],"dry_run":false}` | `{"outcome","migrated":[{"session_id","blobs_copied","bytes_copied"}],"missing_meta":[],"skipped_locked":[],"unmapped_orphans":[],"failed":[{"session_id","reason"}]}`; `dry_run: true` performs zero disk writes. `outcome` is `completed` when the whole source could be read and was gone through; `source_unreadable` when a directory in it could not be opened, was cut short while listing, or could not be looked at: the rest was moved and is in the lists, and the Host calls again later; `lock_contended` when another process was moving sessions, and `target_unwritable` when the sessions root cannot be written: then nothing was moved, the lists are empty, and the Host calls again later. A Host takes any `outcome` it does not know as not finished. The lists do not name every session: one that was already there, was brought up to date, was changed in both places (neither copy is touched), was deleted, or whose directory holds no conversation is not reported. So `completed` alone is no reason to delete the source, and with `dry_run` it means only that the source was gone through: nothing was moved |
+| `session_control->rename_session(session, request_json, out_result_json, out_error)` | `{"custom_title"}` (`""` falls back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; cancels in-flight auto-title, writes atomically under `Writer.flush_mutex`, bumps `title_revision`, and queues `session_title_updated`. Returns `BUSY` during an active Run/compact, `INVALID_STATE` when non-persistent, and `TRANSCRIPT_FORMAT_UNSUPPORTED` on newer formats |
+
+`display_label` is display text: the effective title with terminal escape
+sequences, control characters, zero-width and bidirectional controls removed
+and runs of whitespace collapsed, while `title`, `title_guess`, `auto_title`
+and `custom_title` keep the stored text. A session with no title has the
+`display_label` `(untitled session)` in `list_sessions`, `resolve_session_id`,
+both `rename_session` calls and `session_title_updated`; that placeholder is
+never matched as a query.
+
+Duplicate titles within the same `(cwd_hash, effective_source)` group receive a
+local-time suffix in `display_label` (`MM-DD HH:MM`, upgrading to `:SS` or
+`YYYY-MM-DD` when needed; underlying `created_at_ms` remains UTC). On POSIX,
+local timezone conversion uses the historical offset at `created_at_ms`; on
+Windows, `platform.timezone.local` uses the current timezone offset only, so
+historical sessions created across a DST transition may display a timestamp
+shifted by 1 hour.
+
+`SessionCreateConfigV1.auto_title_code` (offset 80, followed by zero
+`reserved1` at offset 84) controls background one-shot auto-title for persisted
+root sessions: `METASK_AGENTCORE_AUTO_TITLE_DEFAULT` (0) means the Host did not
+opt in, so background auto-title stays off (no title request and no auto-title
+`request_gate` preflight); `METASK_AGENTCORE_AUTO_TITLE_ON` (1) opts in to
+background auto-title, still subject to `config.json` `"auto_title": false`,
+`METACODES_AUTO_TITLE=0`, `TTY_SKIP_MODEL=1`, `cost_budget_usd` /
+`request_gate`, and the low-cost provider matrix;
+`METASK_AGENTCORE_AUTO_TITLE_OFF` (2) explicitly disables it; any other code or
+non-zero `reserved1` returns `INVALID_ARGUMENT`. Checkpoint-restored sessions
+(`session_control->restore`) never enable auto-title. `METACODES_AUTO_TITLE=1`
+and `config.json` `"auto_title": true` cannot turn auto-title on for `DEFAULT`
+(0) or `OFF` (2). For `ON` (1), the Run that ends with `end_turn` reads
+`TTY_SKIP_MODEL`, `METACODES_AUTO_TITLE` and `config.json` once, before the
+`request_gate` preflight, and the background title request follows that
+decision; a configuration change after it applies from the next Run.
 
 A session's `title` is the first text the user typed, cut to at most 80
 bytes: the rendered context envelope a Run's context blocks lead its record
@@ -4109,7 +4354,7 @@ Read-only transcript operations (`list_sessions`, `resolve_session_id`,
 the session directory on disk. `read_messages` preserves unknown message and
 block fields as well as unknown block objects, and on `format_version > 1`
 retains unrecognized JSON object records in position so `total` and message
-`index` stay aligned. `writer_product` and `kernel_version` are null
+`index` stay aligned. `writer_product` and `kernel_version` are empty strings
 for legacy sessions whose `meta.json` omits them, and missing `format_version`
 is reported as `1`.
 
@@ -4134,11 +4379,60 @@ listed, and no lock file the delete created is left behind. Once the
 directory is moved, the session is deleted: the call reports `"deleted":true`
 even if removing the moved directory fails part way (a file another process
 holds open, a permission change inside it), and the next `delete_session` in
-the same `cwd` removes whatever it left. When no saved session directory
+the same `cwd` removes whatever it left. When the Runtime merges a legacy
+state root with a shared sessions root (revision 37), `delete_session` removes
+the session from both: the shared copy and the legacy original. If another
+process holds the legacy original open it refuses with `session_open` and
+removes nothing. Every deletion leaves a marker
+`<sessions root>/.deleted-sessions/<session id>`, written once the session's
+locks are held and nothing speaks against the deletion, and before the first
+copy is removed. It holds the id and the time, no title and no content. It
+keeps a legacy original, this application's or the one another application
+that shares the sessions root has in its own state root, out of
+`list_sessions`, `resolve_session_id`, `read_messages`, resume and migration;
+an application never touches the state root of another. metacodes 0.18.2 and
+earlier do not know the marker and still show their own original. What is
+written there with such a version after the deletion stays in that directory,
+but a version that knows the marker does not list it. When the marker's content
+does not fit on a full disk an empty marker is left instead. When no marker can
+be written nothing is deleted (`transcript_delete_failed`, with `cause`
+`NoSpace` on a full disk), and when
+the first copy cannot be removed the marker is taken back. A deletion cut
+off in between leaves a session stored under its canonical CWD hash listed, to
+be deleted again. Creating a
+Session under a deleted id, or restoring a checkpoint that starts its files
+over, removes the marker first and fails where it cannot (`CORE_ERROR` or
+`CHECKPOINT_IO`, `StillMarkedDeleted`), leaving no session directory. When the
+Session cannot be created after all, the marker is put back. An import
+always gets an id of its own. If the legacy
+original, or a second shared copy under a legacy CWD hash, cannot be removed
+after the first copy is gone (a read-only directory), the result adds
+`"legacy_retained"`, the path of the copy left on disk; otherwise the result is exactly
+`{"session_id","deleted":true}`. When no saved session directory
 exists for that id in `cwd`, it returns `INVALID_ARGUMENT`
 (`session_not_found`); filesystem errors or a non-directory entry (including a
 symlink, which is never followed) return `CORE_ERROR`
 (`transcript_delete_failed`).
+
+With `expected_content_id` the session is deleted only while it is still that
+version (see "Content ids"), compared after its locks are held, so nothing can
+be written between the comparison and the delete. When it is another version
+the call is refused with `LOGICAL_SESSION_CONFLICT` (`content_changed`, with
+`session_id` and the `content_id` now on disk) and nothing on disk changes; a
+session in use is `session_open` as always, a version that cannot be computed
+is `transcript_delete_failed`, and text that is no content id is
+`INVALID_ARGUMENT` (`invalid_content_id`). What the id is compared with is the
+copy `read_messages` reads. Another copy, in the legacy state root or under a
+legacy CWD hash, goes with it only while that copy is the start of the one
+compared: the same records, or fewer of them, and no compaction the compared
+one does not have or has gone past. Every copy is locked and compared before
+the first is removed. When the other copy is longer or differs, neither is
+removed and the answer is `content_changed`; its `content_id` is the one of the
+compared copy, so an answer that repeats the id the request named means the
+other copy holds something else. When the other copy is in use the answer is
+`session_open`, and when it cannot be read or compared it is `CORE_ERROR`
+(`transcript_delete_failed`); again neither is removed. A delete without
+`expected_content_id` still removes them all.
 
 `import_session` reads another agent's saved session file at the absolute
 `path` and saves it as a new session of `cwd`, the same conversion
@@ -4147,8 +4441,8 @@ symlink, which is never followed) return `CORE_ERROR`
 `saved_session_id`. It is refused, storing nothing, as `invalid_source`,
 `invalid_path` (not absolute), `file_not_readable`, `file_too_large` (over
 256 MiB), `not_a_session`, `empty_session` or `session_too_large` (more than a
-saved session can hold, 16 MiB per message and 128 MiB in all), each with
-`source` and `path`.
+saved session can hold, 128 MiB in all and 16 MiB for one text, tool input or
+result), each with `source` and `path`.
 
 The source `metacodes` restores a session MetaCodes itself saved: `path` is a
 `transcript.jsonl`, such as the one `export_session` or the CLI's `/bug`
@@ -4165,6 +4459,54 @@ prefixes the title as `[<report_id>] <title>`; with any other source it is
 (`unsupported_transcript_format`) and stores nothing. A transcript the loader
 cannot read back is `not_a_session`, one without messages `empty_session`, and
 nothing is stored.
+
+This is also how a Host copies a saved session into a new one, whoever has the
+original: it takes no session lock on it and changes no file of it. The copy is
+made from the complete records on disk at that moment; a record still being
+written is left out. The tool results the copied records name as an
+`artifact_id` come along, and so do the images they refer to with an
+`image_ref`, but no other file of the original's `tool-results/`.
+They are looked for beside `path` and, when `path` is in a session's own
+directory, where versions before revision 34 kept them, and each is checked
+against its hash. Large ones share storage with the original where the
+filesystem can (`clonefile` on macOS, a reflink on Linux) and are copied
+otherwise. `tool_results` counts them: `missing` are gone from the original,
+`failed` are there but could not be read, do not match their hash or could not
+be written. The copy is complete when `copied` equals `referenced`; when it is
+not, the call still succeeds and the Host tells the user how many are missing.
+Running out of disk space is different: the unfinished copy is removed and the
+call is refused with `CORE_ERROR` (`insufficient_space`).
+
+An `image_ref` is an extra member of a `text` or `tool_result` block that
+stands for an image kept as a file of the session. Copying looks only at its
+`artifact_id`, `sha256:` and 64 lowercase hexadecimal digits; every other key
+is ignored and kept, and the conversation is copied byte for byte. When the
+conversation has any, `tool_results` also has
+`"images":{"referenced","copied","missing","failed"}`, which counts them alone;
+otherwise `images` is absent. They are part of the totals beside it, where a
+file that is both an image and a tool result counts once. An `image_ref`
+without a well-formed `artifact_id` names no file: each one counts as
+`referenced` and `failed`, in both places, and is not in the `files_total` of
+`import_progress`. In both, `referenced` is `copied` plus `missing` plus
+`failed`.
+
+A copy is not listed until it is complete. What a crash leaves is removed by
+the next copy into the same project or the next move of saved sessions, which
+tell it from a copy still being made by its session lock, never by its age.
+
+`copy_id` (1 to 64 visible ASCII characters, chosen by the Host, otherwise
+`invalid_copy_id`; `copy_id_in_use` while another call of the Runtime uses it)
+lets another thread ask `import_progress` how far the call is. It answers at
+once, whatever `import_session` is doing. `files_total` and `bytes_total` are
+null until they are known, and `bytes_total` stays null when the size of one
+of the files cannot be read. `runtime->destroy` returns `BUSY` while an
+`import_session` runs, which uses the Runtime until it returns.
+
+`import_progress` is the last slot of the table and may be absent: read it only
+when the table's own `struct_size` covers it, and treat a shorter table, or a
+null slot, as a library without progress. Do not decide it by revision. The
+header's `metask_agentcore_table_covers(struct_size, offsetof(table type,
+slot))` is that check, and every binding has one like it.
 
 `export_session` writes the files of a saved session into `dest_dir`, masked
 for leaving the machine: `transcript.jsonl`, `meta.json` and `spans.jsonl`,
@@ -4189,9 +4531,14 @@ are removed.
 
 `limit` is 1 to 1000. `next_offset` is null on the last page. `origin` is
 `participant` or `host`; a `text` block's `host_injected` is true for text the
-Host or the harness added (a `host` message, or the progress, delivery and
-test-integrity notes older records carry without `origin`), which a viewer
-hides. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
+Host or the harness added (a `host` message, the context a Run started with,
+today's date included, or the progress, delivery and test-integrity notes older
+records carry without `origin`), which a viewer hides. A Run's context is the
+first block of a `participant` message whose own input follows it, in the exact
+form the runtime writes. The same text typed by the user is not marked when it
+is the whole input or comes after the Run's context. The saved record does not
+tell the two apart when it is the first of several `parts` of a Run that had no
+context of its own; it is then marked. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
 string), `tool_result` (`tool_use_id`, `content`, `is_error`), `thinking`,
 `image` (`media_type`, base64 `data`) and `reasoning_item` (`model` only; the
 item stays opaque). Messages before `compact_boundary` were summarized into
@@ -4253,7 +4600,7 @@ readable by earlier libraries can use `export_state`.
 | 16 | `restore_config` | Existing SessionRestoreConfigV1, or null |
 | 24 | `initial_goal_json` | BytesViewV1; empty inherits existing state |
 | 40 | `restore_transcript` | 0 or 1; creation requires 0 |
-| 44 | `reserved1` | zero |
+| 44 | `sync_gate_code` | 0 or 1 with `restore_config`; 0 with `create_config`, whose own `sync_gate_code` decides |
 
 Exactly one config pointer is non-null. Both paths use the original internal
 create/restore implementation and its current Host permission, tool, workspace,
@@ -4299,28 +4646,59 @@ holds) and then the transcript lock once, and reads `transcript.jsonl` and
 another process or another Runtime, restore is `LOGICAL_SESSION_CONFLICT`,
 naming the holder's process, before it reads or writes the transcript; the
 Session it builds keeps the session lock for its life.
-It compares only what a checkpoint keeps: the message count, each message's
-role and blocks in order (text, tool use id/name/input, tool result
-id/content/error flag, thinking, image media type and data, reasoning item
-model and JSON), and, when `meta.json` parses, its compact boundary and
-summary. Delivery marks and message origin are not compared. Restore then
-proceeds in one of three cases and writes, under the same lock hold:
+Whether the checkpoint may still write to the saved conversation is decided by
+its content id (see "Content ids"): a full-state checkpoint of a persisted
+Session records the id of the version that Session last saved successfully.
 
-- no `transcript.jsonl`: the checkpoint's records, then `meta.json`;
-- the same records: nothing, or only `meta.json` when it is missing,
-  unreadable or stale;
-- every record on disk is complete and the checkpoint's own prefix (it saved
-  records the transcript never received): only the checkpoint's records not
-  yet on disk are appended, then `meta.json`; existing records are not
-  rewritten. A `rewind_to_user_message` made through another Session after
-  the checkpoint and not yet followed by a turn leaves such a prefix too, so
-  this restore brings the rewound records back.
+| The checkpoint's id | On disk | Result |
+|---|---|---|
+| the id of what is on disk | a conversation | nobody else wrote: the checkpoint decides |
+| another id, but what follows that version is this Host's own unfinished save (below) | a conversation | the checkpoint decides |
+| `none`, but what is there is this Host's own unfinished first save (below) | a conversation | the checkpoint decides |
+| another id, `none` or no id | a conversation | `CHECKPOINT_SUPERSEDED` (35) |
+| a version | no conversation | `CHECKPOINT_SUPERSEDED`: it was deleted, and is not rebuilt |
+| `none`, or no id | no conversation | the checkpoint's records are written, then `meta.json` |
 
-Any other transcript, such as one with turns added after the checkpoint, a
-rewind and another turn, a different compact state, an incomplete final
-record or a record that does not parse, is `CHECKPOINT_SUPERSEDED` (35): no
-Session, no report, and nothing is written to the transcript, `meta.json`,
-the Run journal or the checkpoint. Another process holding the transcript
+Checkpoints of Revision 37 and earlier, projected checkpoints and checkpoints
+of a Session that saves nothing carry no id. An unfinished save is recognized
+when the bytes of the recorded version are still in place with its compact
+state, and every complete record after them equals, in order, the
+checkpoint's next record (role, blocks, unknown origin and preserved fields;
+delivery marks and origin are not compared). An incomplete last record counts
+as no record. Under `none` every complete record is compared from the first
+one, and only when the directory has no `meta.json` and no `.corrupt` backup of
+either file: every save that succeeds writes `meta.json`, so without it the
+conversation was never saved. A `meta.json` that is there but cannot be read
+does not count as missing.
+
+Known limitation: two failed saves in a row, in two processes, cannot be told
+apart from one. If this Host's first save writes the transcript but not
+`meta.json`, and another application then opens the conversation, rewinds it,
+and also fails or crashes after replacing the transcript but before writing
+`meta.json`, restoring the `none` checkpoint adds back what was rewound.
+Nothing is lost, but the withdrawn records reappear.
+
+When the checkpoint decides, both its records and its compact state are used,
+and the least is written: nothing when both files already match; only
+`meta.json` when the compact state or another recorded field differs; only the
+missing records, then `meta.json`, when the records on disk are its prefix;
+otherwise the transcript is copied to `transcript.jsonl.corrupt` and replaced
+as a whole. An incomplete last record is dropped after the same backup.
+`meta.json` keeps the title, its source, the archive mark and unknown fields
+already on disk.
+
+A Host must ask `transcript->session_occupancy` before it restores a checkpoint
+of a saved session that carries no content id or `none`, and not restore it
+when the answer has `deleted` true. Such a checkpoint does not say that its
+conversation was once on disk, so the last row of the table applies: the
+restore takes the deletion marker away and writes the whole conversation back,
+and a session somebody deleted returns in every application that shares the
+sessions root.
+
+`CHECKPOINT_SUPERSEDED` leaves no Session, no report, and nothing written to
+the transcript, `meta.json`, the Run journal or the checkpoint. The Host then
+opens the conversation from disk with `saved_session_id`; the checkpoint is
+only a backup, and its goal does not come back by itself. Another process holding the transcript
 lock past its retries is `BUSY`; a write that fails is `CHECKPOINT_IO`, and
 an append that fails leaves the transcript as it was, so a retry with the
 same checkpoint completes it. `meta.json` is written after the records: when
@@ -4349,6 +4727,225 @@ descriptor/slot and accepts creation `initial_goal_json`; Node's C binding and
 creation `initialGoalJson` use the same slot. Those two high-level SDKs retain
 their existing lack of a checkpoint convenience API; the opaque checkpoint
 control surface remains available to low-level hosts.
+
+### Sharing saved sessions between applications
+
+Applications that resolve the same sessions root share the saved sessions of a
+folder. Any of them can look at a session at any time; one at a time can
+change it, the one holding `session.lock`.
+
+**A Host that meets a status it does not know treats the session as in use:**
+it shows the conversation read-only and does not retry the write.
+
+#### Content ids
+
+A content id names one version of a conversation. It is `none` before the first
+save, otherwise `<bytes>:<sha256>:<sha256>`: the length and digest of the
+complete records in `transcript.jsonl`, and the digest of the compact boundary
+and summary. Hosts compare it and pass it on; they do not take it apart.
+It changes with every turn, rewind and compaction, whichever version of
+metacodes made it, and with the repair of a record that was not UTF-8. It does
+not change with a rename, an archive mark or an incomplete last record.
+`read_messages` returns the id of the whole version it read, whatever page was
+asked for: pages belong together when their ids are equal.
+
+#### Who has a session
+
+`transcript->session_occupancy(runtime, request_json, out_result_json,
+out_error)` takes `{"cwd","session_ids":[…]}`, at most 200 ids
+(`too_many_sessions`), and answers in their order:
+
+```json
+{"sessions":[{"session_id":"…","exists":true,"deleted":false,
+  "occupancy":{"state":"held","self":false,"product":"metawork","pid":4821,
+    "phase":"busy","busy_reason":"run","phase_since_ms":1766400000000,
+    "wakeups":0,"handoff":"supported"},
+  "handoff_request":null,"handoff_reply":null,
+  "message_count":4,"last_modified_ns":0,"transcript_bytes":0,"compact_boundary":0,
+  "title":"…","title_source":"guess","archived":false,"format_version":1,
+  "writer_product":"metawork"}]}
+```
+
+- `occupancy` is `{"state":"free"}` when nobody holds the session. `self` is
+  true when a Session of this Runtime does.
+- `phase` is `syncing`, `idle`, `busy`, `yielding` or `unknown`; `busy_reason`
+  is `run`, `compact`, `awaiting_user`, `background_job` or `migrating`, and
+  null unless `busy`. A holder that says nothing about itself, such as an
+  earlier metacodes, has a null `product`, the phase `unknown` and the
+  hand-over `unsupported`; its `pid` is known.
+- `wakeups` counts the scheduled prompts that end when the holder closes.
+- `message_count`, `last_modified_ns`, `transcript_bytes` (of
+  `transcript.jsonl` alone) and `compact_boundary` are hints that something
+  changed. The content id is the proof.
+- `writer_product` is the application that last wrote the session's
+  `meta.json`, by a turn, a rename or archiving, exactly as it named itself
+  there: a Host decides which names it knows, and removes control characters
+  before it shows one. It is null when the file does not say, where
+  `list_sessions` has an empty string, when the name is longer than
+  `MAX_WRITER_PRODUCT_BYTES_V1` (128 bytes), and when the file cannot be read.
+  It may differ from the `product` that holds the session now.
+- A session that does not exist, or an id that is not one, is
+  `{"session_id":"…","exists":false,"deleted":false}`. `deleted` is true only
+  when the sessions root holds the session's deletion marker and its shared
+  copy in `cwd` is gone: somebody deleted it. A deletion that was cut off
+  leaves a session that exists, with `deleted` false. One exception: a copy
+  under a legacy CWD hash that a deletion was cut off from, or could not remove
+  (`legacy_retained`), is hidden by the marker and still counts as a copy, so
+  the answer is `exists` false and `deleted` false. Without a marker, or with
+  one that cannot be read, a missing session has `deleted` false: its directory
+  may only be out of reach, and the Host tries again instead of treating it as
+  deleted. A Runtime without the field says nothing about it: read that as
+  false.
+- `handoff_request` is `{"request_id","requester_product","requested_at_ms","mine"}`
+  and `handoff_reply` is `{"request_id","reason"}`. Ones older than 15 seconds
+  are not reported.
+
+The record behind `phase` is a hint. Whether a session is held is decided by
+the operating system's lock alone, and a holder saves a turn before it reports
+`idle`: whoever sees `idle` or `free` reads the whole turn.
+
+#### Handing a session over
+
+`transcript->request_handoff(…)` takes
+`{"cwd","session_id","action":"request"}` or
+`{"cwd","session_id","action":"cancel","request_id"}`. It answers
+`{"outcome":"free"}`, `{"outcome":"requested","request_id","holder"}` or
+`{"outcome":"cancelled"}`. A request is refused with `BUSY` (`holder_busy`,
+with `phase` and `busy_reason`), `INVALID_STATE` (`handoff_unsupported`),
+`SESSION_HANDOFF_IN_PROGRESS` (`request_pending`), `LOGICAL_SESSION_CONFLICT`
+(`session_open`), `INVALID_ARGUMENT` (`session_not_found`) or
+`TRANSCRIPT_FORMAT_UNSUPPORTED`. The requester cancels whenever it stops
+waiting without having opened the session.
+
+Asking again while the holder is `yielding` is `request_pending` and leaves the
+request, with its id, in place: the hand-over goes on. In any other phase the
+Runtime takes its earlier request back first, so `requested` names a new
+request, and after `free`, `holder_busy` or `handoff_unsupported` none of its
+requests waits any more.
+
+`session_control->handoff(session, request_json, out_result_json, out_error)`
+is the holder's side:
+
+| `action` | Request | Result |
+|---|---|---|
+| `poll` | `host_wakeups`: how many loops the Host itself runs for the session | `{"request":null}` or `{"request":{"request_id","requester_product","requested_at_ms"}}` |
+| `decline` | `request_id`, `reason`: `host_queue` or `host_busy` | `{}` |
+| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` |
+| `abort_yield` | `reason` | `{}` |
+| `confirm_synced` | `content_id` | see "The sync gate" |
+
+The first `poll` makes the hand-over `supported`; a Host that never polls is
+never asked. Poll once a second while idle. After `ready` the Host finishes,
+for instance by exporting a checkpoint, and calls `session->destroy`. For up to
+15 seconds only the requester can then take the session: opening, renaming,
+archiving or deleting it elsewhere is `SESSION_HANDOFF_IN_PROGRESS`
+(`handoff_in_progress`). A Run or compaction that starts first answers a
+waiting request with `run` or `compact`. `share_copy_unsaved` means the last
+turn could not be saved, and could not be saved now either;
+`session->destroy` tries once more and closes in any case.
+
+#### The sync gate
+
+With `sync_gate_code` 1 a Session opens without being able to change the
+conversation, and without having written to `transcript.jsonl` or `meta.json`:
+repairs, the first save of `initialize` and records of the Host's own that were
+missing on disk all wait. The Host reads and shows what the user must see, then
+calls `handoff` with `{"action":"confirm_synced","content_id":"…"}`, the id of
+what it shows:
+
+- `{"synced":true,"wrote":"none"|"repaired"|"appended_own"|"initial","content_id"}`:
+  what waited is written, the Session is open for changes, and `content_id`
+  names the version now on disk;
+- `{"synced":false,"reason":"changed_elsewhere","content_id"}`: somebody wrote
+  since the Host read. It reads again and confirms again.
+
+A write that fails is `CHECKPOINT_IO` and the gate stays shut; destroy the
+Session and open it again. Closing without a confirmation leaves both files as
+they were.
+
+What each state lets through:
+
+| Calls on the Session | Gate shut | Being handed over |
+|---|---|---|
+| `describe`, `export_checkpoint`, `export_state`, `export_increment`, `handoff` `poll`, `session->destroy` | yes | yes |
+| `goal->get`, `team->describe`, `team->read_inbox`, `jobs->list`, `jobs->describe`, `jobs->list_tasks` | yes | no |
+| `abort`, `update_credential`, `request_background`, `abort_shell`, `set_model`, `update_permission_rules`, `abort_compact`, `set_prompt_profile`, `update_permission_mode`, `set_run_policy`, `reload_hooks`, `set_reasoning_effort`, `set_route`, `set_additional_directories`, `poll_events`, `handoff` `decline`, `skill->bind_policy`, `mcp->update_selection`, `team->poll`, `jobs->cancel`, `jobs->stop_all`, `teamwork->prepare`, `teamwork->abort_interview` | yes | no |
+| `run_input`, `run_input_constrained`, `submit_input`, `run_shell`, `compact`, `rewind_to_user_message`, `append_input`, `rollback_for_retry`, `rename_session`, `goal->set`, `goal->update`, `goal->clear`, `team->deliver_message`, `team->take_spawn`, `jobs->take_due`, `teamwork->interview`, `teamwork->start` | `BUSY` | no |
+| `handoff` `confirm_synced` | yes | no |
+| `handoff` `prepare_yield` | `retry_later` | no |
+| `handoff` `abort_yield` | `BUSY` | yes |
+
+"No" is `SESSION_HANDOFF_IN_PROGRESS`; this includes `update_credential`,
+which never returns `BUSY`.
+
+#### Directories
+
+`runtime->describe_directories(runtime, request_json, out_result_json,
+out_error)` accepts a null `runtime`, so a Host can ask before it creates one.
+The request is `{}`:
+
+```json
+{"shared_sessions_root":{"path":"/home/me/.metask/sessions","source":"default_shared","error":null},
+ "metacodes_sessions_root":{"path":"/home/me/.metask/sessions","source":"default_shared","error":null},
+ "metacodes_sessions_in_use":{"state":"unverified","path":"/home/me/.metask/sessions","basis":"permissions","reason":null},
+ "unmoved_legacy_sessions":"none"}
+```
+
+- `shared_sessions_root` looks only at `METASK_HOME` (`metask_home`) and the
+  default place (`default_shared`).
+- `metacodes_sessions_root` is the directory the configuration names for a
+  metacodes started without `--state-dir` or `--sessions-dir` in this
+  environment. It does not say that metacodes really uses it: that is
+  `metacodes_sessions_in_use`, below. Its `source` is also `env` (`METACODES_SESSIONS_DIR`), `state_env`
+  (`METACODES_HOME`) or `state_install` (the install record).
+- A root that cannot be resolved has a null `path` and `source` and its reason
+  in `error`; the call still succeeds.
+- `unmoved_legacy_sessions` tells whether metacodes' earlier directory holds
+  sessions that are not in the shared one: `some`, `none` or `unknown`. It
+  compares directory names for at most 100 ms and answers `unknown` when that
+  is not enough or a directory cannot be read.
+
+The call creates, moves and locks nothing, and a Host can still name its own
+`sessions_dir` afterwards. It reads the environment of the process it runs in:
+an application started from the desktop does not see a variable set only in a
+terminal. It knows only the install record beside the calling program, not the
+one of an installed metacodes. A metacodes installed with `--state-dir` keeps
+its earlier sessions in the directory named there, so called from another
+application a `fallback` can name `~/.metacodes` instead of that directory, and
+`unmoved_legacy_sessions` does not count what is in it. Whether to share
+sessions does not depend on either.
+
+metacodes keeps its sessions in its earlier directory when it starts and the
+shared one cannot be written. `metacodes_sessions_in_use` tells which of the
+two it uses; to share sessions with metacodes, go by this field and compare its
+`path` with `shared_sessions_root`:
+
+| `state` | Meaning | What the Host does with new sessions |
+|---|---|---|
+| `confirmed` | metacodes uses `path`, the configured directory: this process has decided so (`basis` `this_process`), or nothing can fall back in this configuration (`configuration`) | Shares them when `path` is the shared directory; otherwise does not, and tells the user why and which directory metacodes uses |
+| `unverified` | Permissions allow writing to `path`, the configured directory, but nothing was written to find out (`basis` `permissions`); only a start of metacodes decides | As for `confirmed` |
+| `fallback` | metacodes uses `path`, its earlier directory, because the shared one cannot be written (`reason` `not_writable`): this process has decided so (`this_process`), or permissions refuse it (`permissions`) | Does not share them, and tells the user why |
+| `unknown` | It could not be told; `path`, `basis` and `reason` are null. Nothing says that metacodes uses another directory | Shares them in the default shared directory |
+
+With `unverified` and `unknown`, a Host whose own first write to the shared
+directory fails goes on as with `fallback`.
+
+A process that has started with the same two directories, by creating a Runtime
+for example, answers with that decision. Any other process checks the
+permissions the start would need, for up to about a second, and creates
+nothing. Only an outright refusal is `fallback`; an error while checking, or
+running out of time, is `unknown`. A full disk, a network volume without locks
+and a sandbox are not seen this way, which is why the answer is `unverified`
+and never `confirmed`. A call to a network volume that does not answer can
+block for longer than that, so make this call from a background thread.
+`confirmed` says which directory is used, not that it can be written. The
+terminal interface does not ask: the program that starts it has decided and
+passes the directory on. `metacodes doctor` reports the same answer.
+
+A Runtime given `RuntimeSettingsV1.sessions_dir` does not move metacodes'
+earlier sessions and does not look for them, except when `METACODES_SESSIONS_DIR`,
+`METASK_HOME` and `METACODES_HOME` are all unset, the directory is the default
+shared one and the Runtime's state directory is the default one too.
 
 ### Background jobs
 
@@ -4547,8 +5144,18 @@ pending background Host calls: the wait for the job threads cannot finish while 
 callback is still blocked, so a Host whose callback thread waits for that wait to
 end (a JavaScript thread blocked inside `destroy`, for example) must answer those
 calls in `on_event` on this notice. The Node addon does that on the calling
-thread and refuses later calls with `session closing`; a Host with no such calls
-ignores the notice, and the C, Python and Rust SDKs need no change. The notice
+thread and refuses later calls with `session closing`. A Host with no such calls
+ignores the notice, but must not call `destroy` or `stop_all` while holding a
+lock that its callbacks take: the notice reaches `on_event` on that thread, and
+the call waits for the job threads whose background Host tools run there, so a
+callback that takes the lock waits for the call that waits for it. The Python
+package answers as the Node addon does: it runs a background sub-agent's Host
+tool handler on a thread of its own, answers the pending calls `session
+closing` (or `background jobs stopped`) on the notice and refuses later ones
+with the same text until `destroy` or `stop_all` returns, keeps the notice
+from its listeners, and calls `destroy` and `stop_all` without holding a lock
+that its other methods take. The C, Rust and Zig SDKs leave callbacks and
+locking to the Host and change nothing. The notice
 does not depend on any callback flag and does not go through `poll_events`.
 If the Host's `on_event` returns anything other than `EVENT_CONTINUE` for the
 notice, the cleanup still runs to its end. `stop_all` then returns
@@ -4742,10 +5349,11 @@ thresholds that do not rise is `invalid_run_policy` with the field in
 the next turn. The cost budget holds for every Run, a Skill invocation that
 runs in its own context included; the gates hold for text Runs, as the CLI
 arms them only for a prompt. `background_job_notifications` (off by default)
-makes a Run, as the CLI's does, wait at its end for the background shell
-commands it started and tell the model when each ends, so a Run that starts
-one may last until it finishes; off, the Run ends as soon as the model does
-and the jobs keep running. The call is a mutation: BUSY while a Run,
+makes a Run, as the CLI's does, wait at its end for every background shell
+command this Session started whose end has not yet been reported, those
+started before the switch was turned on included, and tell the model when
+each ends, so a Run may last until they finish; off, the Run ends as soon as
+the model does and the jobs keep running. The call is a mutation: BUSY while a Run,
 compact, checkpoint or other mutation is in progress.
 
 `project_instructions` (off by default) puts the workspace's project
@@ -4803,11 +5411,14 @@ selection, whichever is set first; neither path can extend the other's authority
 (`--temperature`, `--top-p`, `--max-tokens`, `--prompt-cache-key`,
 `--parallel-tool-calls`, `--response-format`), each null by default, which
 sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
-`max_tokens` positive, `prompt_cache_key` non-empty, `response_format`
+`max_tokens` positive (0 is refused; null or leaving it out means unset) and
+sent as given, however large, so a limit the model does not allow comes back as
+the provider's own `model_error`; `prompt_cache_key` non-empty, `response_format`
 `json_object` or `json_schema`; anything else is `invalid_run_policy` with
 `problem` `request_overrides`. They reach the Session's provider through the
 same client fields the CLI sets, so each provider dialect sends the ones it
-takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`).
+takes, as the CLI does (on OpenAI-compatible and Gemini routes `max_tokens`
+is sent only where [Model token limits](#model-token-limits) says).
 An override the route leaves out is named in a `request_overrides_unsent`
 event: `{"fields":[...],"protocol":"<protocol>","message":"Not sent on <route>: <fields>."}`,
 where `fields` lists, in this order, which of `temperature`, `top_p`,
@@ -4928,8 +5539,9 @@ the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
 A `PreToolUse` hook that gives no complete verdict (it times out, the call's
-hooks run out of their shared time, its shell cannot start, its output passes
-4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
+hooks run out of their shared time, its shell or program cannot start,
+PowerShell cannot parse it, its `shell` or `args` value is invalid, its output
+passes 4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
 and the Session sends a `notification` event that names the hook and the
 cause ([API.md](API.md#pretooluse-hooks-that-give-no-complete-verdict)).
 
@@ -5114,7 +5726,8 @@ patch), `NotebookEdit` (replaces, inserts or deletes a Jupyter cell) and
 `Monitor` (starts a command in the background; it is a `shell` entry of the
 `jobs` table, and with `PREVIEW_MONITOR_EVENTS` its output lines reach the
 model as they arrive). Their relative paths resolve against the workspace
-root and they write under the Session's sandbox, as `Write` and `Edit` do.
+root and they write under the Session's sandbox, as `Write` and `Edit` do;
+`ApplyPatch` reads and removes files under it as well.
 `ApplyPatch` asks for each file it writes as a `Write` would: the Session's
 rules and the Host's `on_ui_request` see `Write` with the file's path, even
 when the Session does not offer `Write` itself.
@@ -5123,7 +5736,9 @@ when the Session does not offer `Write` itself.
 Session that selects either starts its own language-server service in the
 workspace root, as the CLI starts one for its process, and stops it when the
 Session is destroyed. For a file type with no language server installed the
-tools say that no server is registered for it.
+tools say that no server is registered for it. Language servers run outside
+the sandbox, so in a Session with a sandboxed shell both tools return the
+error code `capability_unsupported`.
 A Runtime that names none of these five tools is unchanged, its requests
 carry the same bytes.
 
@@ -5132,7 +5747,9 @@ Session's working root, permission cwd and subsequent environment prompts,
 without changing the process cwd or another Session. Relative file operations
 and Bash use the current working root, including calls later in the same batch.
 The stack persists across Runs; `keep` and `remove` both restore the previous
-root, and `remove` reports whether Git removed the worktree. The CLI keeps its
+root, and `remove` reports whether Git removed the worktree. In a Session with
+a sandboxed shell, Git creates and removes the worktree inside the sandbox and
+runs none of the repository's hooks or filters. The CLI keeps its
 process-cwd behavior.
 
 The registry coverage test in `abi_cli_parity_test.zig` enumerates every
@@ -5253,7 +5870,12 @@ with `decision` `reject` records the decision and starts nothing (`outcome`
 `rejected`); with `approve` it starts the run on the proposal, or on `text`
 when the user edited it, and returns `outcome` `started`. A `run_id` that is
 not the pending proposal's is `run_id_mismatch`, no pending proposal
-`no_proposal`, `start` before `interview` `not_interviewed`.
+`no_proposal`, `start` before `interview` `not_interviewed`. Teamwork seats
+run outside the project rule gate, so on a Session whose `project_rules` is
+enforced, `prepare`, `interview` and `start` return `INVALID_STATE` while the
+project has active rules (the message names
+`ProjectRulesUnsupportedForTeamwork` and the rules directory) or while the
+rules lookup cannot check a location (the message names that path).
 
 With the `teamwork` preview and `CALLBACK_FLAG_EXTENDED_EVENTS`, a Session
 publishes two additional single-key JSON observations through `on_event`.
@@ -5319,6 +5941,11 @@ start an ordinary Run or prepare a new proposal on the same Session.
 | `append_input` | Idle-only; never overlaps a Run, compact, checkpoint or mutation | Validation, image-capability, allocation or budget refusal leaves history unchanged; accepted records follow ordinary transcript warning/repair semantics |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
 | `goal->set`, `update`, `clear` | Idle-Session mutations like `set_prompt_profile` | Busy Session returns `STATUS_BUSY`; every refusal leaves the goal unchanged |
+| `transcript->read_messages`, `transcript->list_sessions` | Any thread, also while a Session of the same Runtime runs; `read_messages` waits briefly for the save of the session it reads | Read-only; a refusal changes nothing |
+| `transcript->session_occupancy` | Any thread, any time | Takes no lock another caller waits for and changes no file |
+| `handoff` `poll` and `decline` | Any thread, also while the Session runs; they never make another call `BUSY` | A refusal changes nothing |
+| `handoff` `prepare_yield`, `abort_yield` and `confirm_synced` | One at a time, not from a callback | See "Handing a session over" |
+| `runtime->describe_directories` | Any thread, any time, with or without a Runtime | Changes no file and fixes no directory |
 | `lock_process_spawn`, `unlock_process_spawn` | Any thread, any time, independent of Runtimes and Sessions; each lock is paired with one unlock on the same thread | Cannot fail; holding the lock across a library call or from a callback can deadlock the library's own spawns |
 
 User input that arrives while a Run is active goes to that Run through
@@ -5609,7 +6236,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 36 remains
+`struct_size`; every reserved field must be zero. While Revision 39 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -5640,11 +6267,11 @@ from [fork release tags](../sdk/README.md#release-version). Upstream policy:
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 36's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 39's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 36 has no root capability mask. The fifteen typed table pointers and
+Revision 39 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

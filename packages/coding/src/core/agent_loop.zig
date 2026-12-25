@@ -20,6 +20,8 @@ const execution_effect = @import("metacodes-guard").core.execution_effect;
 const response_candidate = @import("response_candidate.zig");
 const json_mod = @import("metacodes-ai").json;
 const tools_mod = @import("../tools.zig");
+const write_target = @import("../sandbox/filesystem.zig");
+const git_confinement = @import("../sandbox/git_confinement.zig");
 const tools_common = @import("metacodes-guard").tools.common;
 const permission_mod = @import("metacodes-guard").permission_root;
 const message_repair_mod = @import("message_repair.zig");
@@ -32,6 +34,7 @@ const Conversation = conversation_mod.Conversation;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const ReadState = @import("read_state.zig").ReadState;
 const api_stream = @import("metacodes-ai").api.stream;
+const leaked_tool_call = @import("metacodes-ai").api.leaked_tool_call;
 const tool_error = @import("tool_error.zig");
 const context_pressure_mod = @import("metacodes-ai").core.context_pressure;
 const context_caps = @import("context_caps.zig");
@@ -40,6 +43,7 @@ const compact_kernel = @import("compact_kernel.zig");
 const compaction_control = @import("compaction_control.zig");
 const result_projection = @import("result_projection.zig");
 const rejected_image = @import("rejected_image.zig");
+const rejected_thinking = @import("rejected_thinking.zig");
 const result_budget_mod = @import("metacodes-kernel").result_budget;
 const verification_progress_mod = @import("verification_progress.zig");
 const requirement_ledger_mod = @import("requirement_ledger.zig");
@@ -94,8 +98,15 @@ pub const MAX_ENVIRONMENT_FAULTS: u32 = 3;
 /// manual /retry finished the same request in 18.7 s.
 pub const STREAM_RETRIES_PER_REQUEST: u8 = 1;
 
+const TRUNCATED_TOOL_CALL = "ToolArgumentsTruncated: the response reached the output token limit before the arguments of this call were complete, so it did not run. Send the call again with shorter arguments, or split the work into several smaller calls.";
+
+const MALFORMED_UNEXPLAINED_STOP = "The provider ended the answer with a stop reason this version does not recognize while a tool call's arguments were not valid JSON, so no tool was run.";
+
 pub const CONTINUE_AFTER_TRUNCATION = @import("metacodes-base").transcript_continuation;
 pub const RESPOND_AFTER_SILENT_TRUNCATION = "Your previous response reached the output token limit before producing any visible output. Stop deliberating: give a brief response or make a tool call right away.";
+const RESEND_LEAKED_TOOL_CALL = "Your last reply wrote a tool call as plain text, where it cannot be run, and it was not executed. Send it again as a real tool call.";
+const LEAKED_TOOL_CALLS_EXHAUSTED = "The model kept writing tool calls as plain text instead of sending them, so they could not be run.";
+const MAX_LEAKED_CALL_RESENDS: u32 = 3;
 pub const RESTART_AFTER_STREAM_CUT = "Your previous response was cut off mid-stream and none of it was kept. Answer again from the start and get to the point: reason briefly, then give the response or make a tool call.";
 
 /// How long a re-issue of an attempt that showed output waits after its
@@ -365,6 +376,7 @@ pub const RunResult = struct {
     /// seamless concatenation, so this is the only trace a host that reads
     /// only the result has of it (issue #269).
     continuations: u32 = 0,
+    tool_calls_truncated: bool = false,
     /// Non-null when a learning turn was armed and the run reached its
     /// terminal boundary (`learning_turn.zig`). `stop_reason` stays the
     /// attempt's own; this says what the learning turn did after it.
@@ -387,6 +399,23 @@ pub const JobWaitOptions = struct {
     max_wakeups: u32 = 20,
     timeout_ms: ?u64 = null,
     poll_slice_ms: u64 = 200,
+};
+
+pub const RetryObserver = struct {
+    ctx: *anyopaque,
+    notifyFn: *const fn (ctx: *anyopaque, retry: Retry) void,
+
+    pub const Retry = struct {
+        failed_attempt: u32,
+        max_attempts: u32,
+        failure: []const u8,
+        waited_ms: u64,
+        delay_ms: u64,
+    };
+
+    pub fn notify(self: RetryObserver, retry: Retry) void {
+        self.notifyFn(self.ctx, retry);
+    }
 };
 
 pub const Options = struct {
@@ -424,6 +453,7 @@ pub const Options = struct {
     /// own Conversation; what reaches this one is a tool result, already
     /// governed by the tool-result side of whatever policy installed this.
     response_observer: ?response_candidate.Observer = null,
+    retry_observer: ?RetryObserver = null,
     /// Optional durable-state compaction control (issue #430).
     ///
     /// Installed by an embedding layer that owns durable state (AgentCore's
@@ -487,7 +517,9 @@ pub const Options = struct {
     auto_compact_threshold: ?usize = null,
     /// Wire-size safety net for image results (they bypass the byte budgets):
     /// before each request the oldest *delivered* image results are stubbed
-    /// until the active history's image bytes fit under this cap. Defaults to
+    /// until the active history's image bytes fit under this cap and under
+    /// what types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST leaves after the request's
+    /// non-image bytes and a headroom. Defaults to
     /// types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST; tests lower it.
     image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST,
     /// 自动 compact 保留的消息数（最新的 N 条）
@@ -566,6 +598,7 @@ pub const Options = struct {
     disable_shell_execution: bool = false,
     /// Sandbox 配置(Bash 工具用):非 null 且 enabled 时包平台沙箱(sandbox-exec / bwrap)。
     sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
+    hidden_watch: ?*const git_confinement.Watch = null,
     /// cwd 绝对路径 + HOME(sandbox profile 用)。
     cwd_abs: []const u8 = "",
     /// 相对工具路径是否以 cwd_abs 为基准解析。默认 false 保持 CLI 既有输出/路径语义；
@@ -1350,6 +1383,84 @@ fn adoptRunInputs(
     }
 }
 
+fn lastCallWithoutRequiredArguments(blocks: []const msg.Block, tool_defs: []const json_mod.ToolDefinition) ?usize {
+    var last: ?msg.ToolUse = null;
+    var calls: usize = 0;
+    for (blocks) |block| if (block == .tool_use) {
+        last = block.tool_use;
+        calls += 1;
+    };
+    const call = last orelse return null;
+    if (!std.mem.eql(u8, call.input, "{}")) return null;
+    for (tool_defs) |definition| {
+        if (!std.mem.eql(u8, definition.name, call.name)) continue;
+        const required = definition.input_schema.required orelse return null;
+        return if (required.len != 0) calls - 1 else null;
+    }
+    return null;
+}
+
+fn mayHoldLeakedCall(draft: *const kernel.AssistantDraft, stop_reason: api_stream.StopReason) bool {
+    if (stop_reason == .max_tokens or stop_reason.isAbnormalTerminal()) return false;
+    return draft.tool_uses.items.len == 0 and draft.blocks.items.len == 0;
+}
+
+const LeakPlace = enum { reasoning, answer };
+
+fn leakPlace(draft: *const kernel.AssistantDraft) LeakPlace {
+    return if (std.mem.trim(u8, draft.text.items, " \t\r\n").len == 0) .reasoning else .answer;
+}
+
+const AnswerCalls = enum {
+    ordinary_text,
+    restored,
+
+    fn of(provider: provider_mod.Provider, model_override: ?[]const u8) AnswerCalls {
+        const from_deepseek = namesDeepSeek(model_override orelse provider.model()) or namesDeepSeek(provider.endpointId());
+        return if (from_deepseek) .restored else .ordinary_text;
+    }
+};
+
+fn namesDeepSeek(name: []const u8) bool {
+    return std.ascii.indexOfIgnoreCase(name, "deepseek") != null;
+}
+
+fn inspectLeak(arena: std.mem.Allocator, draft: *const kernel.AssistantDraft, place: LeakPlace, answer_calls: AnswerCalls, offered: []const json_mod.ToolDefinition) !leaked_tool_call.Finding {
+    return switch (place) {
+        .reasoning => leaked_tool_call.inspectReasoning(arena, draft.thinking.items, offered),
+        .answer => switch (answer_calls) {
+            .ordinary_text => leaked_tool_call.Finding.none,
+            .restored => leaked_tool_call.inspectAnswer(arena, draft.text.items, offered),
+        },
+    };
+}
+
+fn replaceLeakWithCalls(
+    draft: *kernel.AssistantDraft,
+    place: LeakPlace,
+    kept_len: usize,
+    calls: []const leaked_tool_call.Call,
+    rid: log.RequestId,
+) !void {
+    try draft.tool_uses.ensureUnusedCapacity(draft.gpa, calls.len);
+    for (calls, 0..) |call, index| {
+        const id = try std.fmt.allocPrint(draft.gpa, "call_{s}_{d}", .{ rid.asSlice(), index });
+        errdefer draft.gpa.free(id);
+        const name = try draft.gpa.dupe(u8, call.name);
+        errdefer draft.gpa.free(name);
+        const input = try draft.gpa.dupe(u8, call.input);
+        draft.tool_uses.appendAssumeCapacity(.{ .id = id, .name = name, .input = input });
+    }
+    switch (place) {
+        .reasoning => {
+            draft.thinking.shrinkRetainingCapacity(kept_len);
+            for (draft.reasoning.items) |signed_copy| draft.gpa.free(signed_copy);
+            draft.reasoning.clearRetainingCapacity();
+        },
+        .answer => draft.text.shrinkRetainingCapacity(kept_len),
+    }
+}
+
 fn invalidToolCallIdJson(id_len: usize, allocator: std.mem.Allocator) ![]u8 {
     if (id_len == 0) {
         return tool_error.errorToJson(
@@ -1488,6 +1599,49 @@ test "CLI permission classification uses builtin metadata after dynamic lookup" 
 /// (ANSI 颜色 / 工具卡渲染)由 backend 实现(TuiBackend / WriterBackend)完成。
 /// Shared admission for model-authored calls and JavaScript host requests.
 /// Permissions and PreToolUse execute exactly once, on the calling loop thread.
+fn workingRootNow(opts: Options) []const u8 {
+    if (opts.host_services) |hs| if (hs.workingRoot()) |root| return root;
+    return @import("child_environment.zig").ChildEnvironment.from(opts).cwd_abs;
+}
+
+fn isWriteTool(name: []const u8) bool {
+    for ([_][]const u8{ "Write", "Edit", "NotebookEdit", "ApplyPatch" }) |tool| {
+        if (std.mem.eql(u8, name, tool)) return true;
+    }
+    return false;
+}
+
+const RootChangeReadmission = struct {
+    admission: *const ToolAdmission,
+    allocator: std.mem.Allocator,
+
+    fn readmit(raw: *anyopaque, slot_raw: *anyopaque) error{OutOfMemory}!void {
+        const self: *RootChangeReadmission = @ptrCast(@alignCast(raw));
+        const slot: *tool_exec_mod.Slot = @ptrCast(@alignCast(slot_raw));
+        if (slot.decision != .run or slot.prefetched or !isWriteTool(slot.name)) return;
+        if (std.mem.eql(u8, slot.admitted_root, workingRootNow(self.admission.opts))) return;
+        const input = try self.allocator.dupe(u8, slot.input);
+        var input_owned = true;
+        defer if (input_owned) self.allocator.free(input);
+        var again = self.admission.*;
+        again.after_root_change = true;
+        var fresh = again.admit(.{ .id = slot.id, .name = slot.name, .input = input }, self.allocator) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            slot.decision = .denied;
+            slot.is_error = true;
+            if (slot.content) |old| self.allocator.free(old);
+            slot.content = tool_error.errorToJson("PermissionDenied", "'{s}' did not run: the working directory changed after it was checked; please issue this write again", .{slot.name}, self.allocator) catch return error.OutOfMemory;
+            return;
+        };
+        if (fresh.admitted_input == null and fresh.input.ptr == input.ptr) {
+            fresh.admitted_input = input;
+            input_owned = false;
+        }
+        slot.deinit(self.allocator);
+        slot.* = fresh;
+    }
+};
+
 const ToolAdmission = struct {
     opts: Options,
     permission_ctx: *const permission_mod.PermissionContext,
@@ -1498,6 +1652,7 @@ const ToolAdmission = struct {
     rid: log.RequestId,
     learning_pass: bool,
     verifier_leads: bool,
+    after_root_change: bool = false,
 
     fn admit(self: *const ToolAdmission, requested: msg.ToolUse, allocator: std.mem.Allocator) !tool_exec_mod.Slot {
         if (try admitToolCallId(requested, allocator)) |rejected| return rejected;
@@ -1598,7 +1753,7 @@ const ToolAdmission = struct {
         };
         errdefer allocator.free(eff_input);
         // PreToolUse hook(有配置才跑):可 block(拒)或 updatedInput(改写工具输入)。
-        if (hookset) |hs| if (hs.hasPre()) {
+        if (!self.after_root_change) if (hookset) |hs| if (hs.hasPre()) {
             const pre = hooks_mod.runPreToolUseFull(hs, allocator, canonical_name, eff_input, opts.abort);
             if (pre.modified_input) |mi| {
                 allocator.free(eff_input);
@@ -1645,6 +1800,15 @@ const ToolAdmission = struct {
                 return dslot;
             }
         };
+        if (try @import("../tools/unsupported_path.zig").refusal(allocator, canonical_name, eff_input)) |content| return .{
+            .decision = .denied,
+            .name = tu.name,
+            .id = tu.id,
+            .input = eff_input,
+            .admitted_input = eff_input,
+            .content = content,
+            .is_error = true,
+        };
         const offered_category = if (opts.tool_dispatcher) |dispatcher| dispatcher.category(tu.name) else null;
         const not_offered = if (opts.tool_dispatcher) |dispatcher|
             dispatcher.unknown_tool_policy == .reject and offered_category == null
@@ -1654,17 +1818,39 @@ const ToolAdmission = struct {
             offered_category orelse .execute
         else
             legacyToolCategory(opts.dyn_registry, opts.host_run, canonical_name);
+        var bind_ctx = tools_mod.ToolContext{ .allocator = allocator, .host_services = opts.host_services };
+        @import("child_environment.zig").ChildEnvironment.from(opts).apply(&bind_ctx);
+        if (opts.host_services) |hs| if (hs.workingRoot()) |root| {
+            bind_ctx.cwd_abs = root;
+        };
+        var write_binding = try write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator);
+        var binding_moved = false;
+        const rule_spec = @import("metacodes-guard").permission.rule_spec;
+        const saved_bound_paths = rule_spec.bound_paths;
+        rule_spec.bound_paths = write_binding.boundPaths();
+        defer rule_spec.bound_paths = saved_bound_paths;
         var perm_result: permission_mod.PermissionResult = if (not_offered)
             .deny
         else
             permission_mod.checkPermissionClassified(&pc_nohooks, canonical_name, eff_input, classified);
+        if (write_binding != .none) {
+            var rebound = write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator) catch |err| {
+                write_binding.deinit(allocator);
+                return err;
+            };
+            defer rebound.deinit(allocator);
+            if (!write_binding.eql(rebound)) {
+                binding_moved = true;
+                perm_result = .deny;
+            }
+        }
         // A confirmation demanded from outside the chain (sealed `confirm:
         // true`) only tightens: an allow becomes an ask whose prompt skips
         // "allow always" memory; deny and ask are untouched.
         const forced_confirm = if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, canonical_name) else false;
         if (forced_confirm and perm_result == .allow) perm_result = .ask;
         log.infoId("permission", rid, "tool={s} decision={s}{s}", .{ tu.name, @tagName(perm_result), if (forced_confirm) " (confirm required)" else "" });
-        var slot = tool_exec.Slot{ .decision = .run, .name = tu.name, .id = tu.id, .input = eff_input };
+        var slot = tool_exec.Slot{ .decision = .run, .name = tu.name, .id = tu.id, .input = eff_input, .write_binding = write_binding, .admitted_root = bind_ctx.cwd_abs };
         var policy_allowed = perm_result == .allow;
         switch (perm_result) {
             .deny => {
@@ -1672,6 +1858,8 @@ const ToolAdmission = struct {
                 slot.decision = .denied;
                 slot.content = if (not_offered)
                     try tool_error.errorToJson("UnknownTool", "tool '{s}' is not offered in this session; call only the tools this request lists", .{tu.name}, allocator)
+                else if (binding_moved)
+                    try tool_error.errorToJson("PermissionDenied", "tool '{s}' denied: its target path changed while permissions were being checked", .{tu.name}, allocator)
                 else
                     try tool_error.errorToJson("PermissionDenied", "tool '{s}' denied by permission rule or permission mode", .{tu.name}, allocator);
                 slot.is_error = true;
@@ -1697,7 +1885,9 @@ const ToolAdmission = struct {
                 log.infoId("permission", rid, "prompt tool={s} user_allowed={} unanswered={s}", .{ tu.name, allowed, if (unanswered) |cause| @errorName(cause) else "-" });
                 if (!allowed) {
                     slot.decision = .denied;
-                    slot.content = if (unanswered) |cause|
+                    slot.content = if (unanswered != null and self.after_root_change)
+                        try tool_error.errorToJson("PermissionPromptUnanswered", "'{s}' did not run: the working directory changed after it was checked; please issue this write again", .{tu.name}, allocator)
+                    else if (unanswered) |cause|
                         try unansweredPromptJson(cause, tu.name, allocator)
                     else
                         try tool_error.errorToJson("PermissionDenied", "user declined '{s}' via prompt", .{tu.name}, allocator);
@@ -1918,7 +2108,10 @@ pub fn run(
         },
         .max_tokens_exhausted => {
             out.* = model_error.Detail{};
-            model_error.Detail.outputLimit(&out.*.?);
+            if (result.tool_calls_truncated)
+                model_error.Detail.outputLimitInToolCalls(&out.*.?)
+            else
+                model_error.Detail.outputLimit(&out.*.?);
         },
         else => {},
     };
@@ -2142,6 +2335,10 @@ noinline fn recordLearningTurn(opts: *const Options, state: *const learning_turn
     }
 }
 
+fn gitConfinement(opts: *const Options) git_confinement.GitConfinement {
+    return .{ .sandbox = opts.sandbox, .home_dir = opts.home_dir, .watch = opts.hidden_watch };
+}
+
 noinline fn recordTestIntegrity(
     opts: *const Options,
     integrity: test_integrity_mod.Options,
@@ -2167,6 +2364,7 @@ noinline fn recordTestIntegrity(
                 .kept_cited => .kept_cited,
                 .kept_silent => .kept_silent,
                 .observed => .observed,
+                .unchecked => .unchecked,
             },
             .files_weakened = state.weakenedNow(),
             .files_weakened_peak = state.peak,
@@ -2283,6 +2481,7 @@ fn verifierDeps(
         .state_root = opts.state_root,
         .home_dir = opts.home_dir,
         .sandbox = opts.sandbox,
+        .hidden_watch = opts.hidden_watch,
         .model_tiers = opts.model_tiers,
         .artifact_root = opts.artifact_root,
     };
@@ -2301,7 +2500,7 @@ fn verifierSpawn(
 ) !isolated_verifier_mod.VerifyResult {
     if (!gate.budgetAllowsSpawn()) return isolated_verifier_mod.unavailableResult(allocator, .run_budget);
     if (gate.snapshot == null) {
-        gate.snapshot = @import("../agents/isolation.zig").Snapshot.create(allocator, deps.state_root, root, gate.base_head, deps.abort) catch |err| {
+        gate.snapshot = @import("../agents/isolation.zig").Snapshot.create(allocator, deps.state_root, root, gate.base_head, deps.gitConfinement(), deps.abort) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             log.warn("verifier", "snapshot unavailable: {s}", .{@errorName(err)});
             return isolated_verifier_mod.unavailableResult(allocator, .snapshot_failed);
@@ -2494,10 +2693,11 @@ fn runCounted(
     // RunResult。它只用于报告,不用于封顶。
     const continuations = &counters.continuations;
     // 连续续写计数:防止模型一直撞上限导致无限续写,上限 MAX_CONTINUATIONS 次。
-    // 一旦某轮不再以 max_tokens 收尾,或这轮带了 tool_use(模型已恢复并在行动),
-    // 就归零。按整个 Run 累计封顶会把"偶尔一轮想太长、续写后就恢复"的长任务在
+    // 一旦某轮不再以 max_tokens 收尾(也没有写出残缺的工具调用),或这轮带了 tool_use(模型已恢复并在行动),
+    // 就归零;tool_use 是从文字里还原出来的一轮除外。按整个 Run 累计封顶会把"偶尔一轮想太长、续写后就恢复"的长任务在
     // 第 4 次截断时直接判为 max_tokens_exhausted。
     var continuation_streak: u32 = 0;
+    var leaked_call_resends: u32 = 0;
     // 上一轮以 max_tokens 续写提示收尾 → 下一个 turn 边界不消费 UI 队列(见 drainUiEvents)。
     var continuation_pending = false;
     // 输出语义通道:每个 provider stream 一个可见输出段,定性在 loop **真正知道**时才发。
@@ -2511,6 +2711,10 @@ fn runCounted(
     // the Run's count. The per-request allowance is counted per turn below.
     var stream_turn_retries: u8 = 0;
     var requirement_ledger_state = requirement_ledger_mod.State{};
+    var pending_task_review: ?usize = if (opts.preview.task_evidence)
+        if (opts.tasks) |store| store.closureCount() else null
+    else
+        null;
     var delivery_cadence_state = delivery_cadence_mod.State{};
     // 进度更新义务(#114):沉默段 = 连续"只调工具不说话"的轮数 + 距上一次可见文本的时长;任何可见
     // 文本或一次决策归零。终局记录与交付节奏门同款(评测 trace 据此归因 host 注入)。
@@ -2539,10 +2743,18 @@ fn runCounted(
     // Test-integrity sensor (TestIntegrity.lean): the suite as it was when the
     // run started. The check gate reads it too, to taint a pass over weakened
     // tests; only an armed obligation messages, records and reports.
+    var hidden_watch: git_confinement.Watch = .{ .gpa = allocator };
+    defer hidden_watch.deinit();
+    if (opts.hidden_watch == null and (opts.test_integrity != null or opts.check_gate != null) and (depth == 0 or opts.root_process_obligations)) {
+        if (opts.sandbox) |sandbox| if (sandbox.enabled) {
+            hidden_watch = try .takeIn(allocator, opts.cwd_abs, sandbox.deny_read);
+        };
+        opts.hidden_watch = &hidden_watch;
+    }
     var test_integrity_state = test_integrity_mod.State{};
     defer test_integrity_state.deinit(allocator);
     if ((opts.test_integrity != null or opts.check_gate != null) and (depth == 0 or opts.root_process_obligations)) {
-        try test_integrity_state.arm(allocator, if (opts.cwd_abs.len > 0) opts.cwd_abs else null, opts.abort);
+        try test_integrity_state.arm(allocator, if (opts.cwd_abs.len > 0) opts.cwd_abs else null, gitConfinement(&opts), opts.abort);
     }
     // A run that ended without a scan after its last tool (turn cap, abort,
     // error) is scanned once more there, so the report shows the end state.
@@ -2559,7 +2771,7 @@ fn runCounted(
     var verifier_borrowed_turns: u32 = 0;
     if (verifier_armed) {
         verifier_gate.task_statement = try allocator.dupe(u8, latestUserText(conversation));
-        verifier_gate.base_head = @import("../agents/isolation.zig").headOf(allocator, opts.cwd_abs, opts.abort);
+        verifier_gate.base_head = @import("../agents/isolation.zig").headOf(gitConfinement(&opts), allocator, opts.cwd_abs, opts.abort);
     }
     // 元规则①:全部 host 注入共享一个计量器——各门自证有界不蕴含合成
     // 有界(Lean HostInjectionMeter.consumed_never_exceeds_cap 对任意门
@@ -2631,12 +2843,14 @@ fn runCounted(
         .environment_faults = &environment_faults,
         .continuations = continuations,
         .continuation_streak = &continuation_streak,
+        .leaked_call_resends = &leaked_call_resends,
         .continuation_pending = &continuation_pending,
         .output_channel = &output_channel,
         .verification_nudges = &verification_nudges,
         .required_first_repairs = &required_first_repairs,
         .stream_turn_retries = &stream_turn_retries,
         .requirement_ledger_state = &requirement_ledger_state,
+        .pending_task_review = &pending_task_review,
         .delivery_cadence_state = &delivery_cadence_state,
         .progress_state = &progress_state,
         .stall_state = stall_state,
@@ -2679,6 +2893,36 @@ fn runCounted(
     return result;
 }
 
+const IMAGE_REQUEST_HEADROOM_BYTES: usize = 128 * 1024;
+
+fn imageAllowance(image_cap: usize, non_image_bytes: usize) usize {
+    return @min(image_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES);
+}
+
+fn lastAssistantBytes(conversation: *const Conversation) usize {
+    var index = conversation.messages.items.len;
+    while (index > conversation.activeStart()) {
+        index -= 1;
+        const m = conversation.messages.items[index];
+        if (m.role == .assistant) return messageNonImageBytes(m);
+    }
+    return 0;
+}
+
+fn messageNonImageBytes(m: msg.Message) usize {
+    var total: usize = 0;
+    for (m.blocks) |block| switch (block) {
+        .image => {},
+        .tool_result => |result| if (json_mod.extractImageResult(result.content) == null) {
+            total +|= result.content.len +| result.tool_use_id.len;
+        },
+        .text, .thinking, .unknown => |text| total +|= text.len,
+        .tool_use => |use| total +|= use.input.len +| use.name.len +| use.id.len,
+        .reasoning_item => |item| total +|= item.json.len,
+    };
+    return total;
+}
+
 const TurnDriver = struct {
     conversation: *Conversation,
     provider: provider_mod.Provider,
@@ -2704,12 +2948,14 @@ const TurnDriver = struct {
     environment_faults: *u32,
     continuations: *u32,
     continuation_streak: *u32,
+    leaked_call_resends: *u32,
     continuation_pending: *bool,
     output_channel: *OutputChannel,
     verification_nudges: *u8,
     required_first_repairs: *u8,
     stream_turn_retries: *u8,
     requirement_ledger_state: *requirement_ledger_mod.State,
+    pending_task_review: *?usize,
     delivery_cadence_state: *delivery_cadence_mod.State,
     progress_state: *progress_updates_mod.State,
     stall_state: ?*stall_gate_mod.State,
@@ -2737,6 +2983,16 @@ const TurnDriver = struct {
     cache_detector: *@import("cache_break.zig").CacheBreakDetector,
     context_warning_emitted: *bool,
     compact_summary_reserve_tokens: *usize,
+    last_request_non_image_bytes: usize = 0,
+
+    fn turnImageAllowance(driver: *@This(), items: []const result_projection.Item) usize {
+        var pending: usize = 0;
+        for (items) |item| {
+            if (json_mod.extractImageResult(item.content.*) == null) pending +|= item.content.*.len;
+        }
+        const non_image = driver.last_request_non_image_bytes +| lastAssistantBytes(driver.conversation) +| pending;
+        return imageAllowance(driver.opts.image_request_bytes_cap, non_image +| non_image / 8) -| driver.conversation.nonTrimmableImageBytes();
+    }
 
     fn turnLimit(driver: *@This()) u32 {
         return driver.opts.max_turns +| driver.kg_coverage_borrowed_turns.* +| driver.learning_borrowed_turns.* +| driver.verifier_borrowed_turns.*;
@@ -2805,6 +3061,7 @@ const TurnDriver = struct {
         var total_tool_calls = driver.total_tool_calls.*;
         var environment_faults = driver.environment_faults.*;
         var continuation_streak = driver.continuation_streak.*;
+        var leaked_call_resends = driver.leaked_call_resends.*;
         var continuation_pending = driver.continuation_pending.*;
         var verification_nudges = driver.verification_nudges.*;
         var required_first_repairs = driver.required_first_repairs.*;
@@ -2829,6 +3086,7 @@ const TurnDriver = struct {
             driver.total_tool_calls.* = total_tool_calls;
             driver.environment_faults.* = environment_faults;
             driver.continuation_streak.* = continuation_streak;
+            driver.leaked_call_resends.* = leaked_call_resends;
             driver.continuation_pending.* = continuation_pending;
             driver.verification_nudges.* = verification_nudges;
             driver.required_first_repairs.* = required_first_repairs;
@@ -3255,6 +3513,9 @@ const TurnDriver = struct {
             session: @import("metacodes-kernel").session_id.SessionId,
             boundary: ?execution_effect.Boundary,
             actor_id: @import("metacodes-kernel").session_id.SessionId,
+            observer: ?RetryObserver,
+            attempt_started_ns: util_time.Nanos = 0,
+            last_failure: []const u8 = "",
             request_sha256: [64]u8 = [_]u8{'0'} ** 64,
             logical_turn: u32 = 0,
             context_generation: u32 = 0,
@@ -3277,6 +3538,11 @@ const TurnDriver = struct {
                 return self.startAttempt(first_attempt);
             }
 
+            fn noteFailure(state: *anyopaque, failure: []const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(state));
+                self.last_failure = failure;
+            }
+
             fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
                 if (attempt != self.active_attempt or max == 0 or
@@ -3285,7 +3551,19 @@ const TurnDriver = struct {
                 // TLS setup failures can tighten the generic retry ceiling.
                 self.max_attempts = max;
                 self.be.emitEvent(self.session, .{ .retry_notice = .{ .attempt = attempt, .max = max, .delay_ms = delay_ms } });
+                self.announce(attempt, max, self.last_failure, delay_ms);
                 return true;
+            }
+
+            fn announce(self: *const @This(), failed_attempt: u32, max_attempts: u32, failure: []const u8, delay_ms: u64) void {
+                const observer = self.observer orelse return;
+                observer.notify(.{
+                    .failed_attempt = failed_attempt,
+                    .max_attempts = max_attempts,
+                    .failure = failure,
+                    .waited_ms = elapsedSinceNs(self.attempt_started_ns),
+                    .delay_ms = delay_ms,
+                });
             }
 
             fn beforeAttempt(state: *anyopaque, attempt: u32, max: u32) bool {
@@ -3298,6 +3576,7 @@ const TurnDriver = struct {
 
             fn startAttempt(self: *@This(), physical_attempt: u32) bool {
                 if (physical_attempt == 0 or physical_attempt > self.max_attempts) return false;
+                self.attempt_started_ns = util_time.nowNs();
                 model_error.noteAttempt();
                 const boundary = self.boundary orelse {
                     self.active_attempt = physical_attempt;
@@ -3351,11 +3630,13 @@ const TurnDriver = struct {
             .session = sess,
             .boundary = opts.execution_boundary,
             .actor_id = opts.agent_ident orelse sess,
+            .observer = opts.retry_observer,
         };
         var reporter = provider_mod.RetryReporter{
             .state = @ptrCast(&retry_ui),
             .failedFn = RetryUi.failed,
             .beforeAttemptFn = RetryUi.beforeAttempt,
+            .failureFn = RetryUi.noteFailure,
         };
 
         // 1+2. 构造当前这一轮的 API 请求并发送。若建连/收头阶段或 SSE error
@@ -3369,12 +3650,16 @@ const TurnDriver = struct {
         var request_stream_retries: u8 = 0;
         var request_overload_retries: u32 = 0;
         var request_image_retries: u8 = 0;
+        var request_thinking_retries: u8 = 0;
+        var suspected_replay: model_error.ReplayedReasoning = .none;
         var request_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
         // The Run's count when this request started: the Run allowance this
         // request may still draw on, and how many of its re-issues it made.
         const run_stream_retries_at_request = stream_turn_retries;
         var turn_stop_reason: api_stream.StopReason = .unknown;
+        var leaked_call_lost = false;
+        var leaked_call_recovered = false;
         var rid_for_turn: log.RequestId = undefined;
         // Re-issue counter for this turn. A context recovery or a mid-stream
         // retry produces a *different* Provider response, so it opens a new
@@ -3401,6 +3686,8 @@ const TurnDriver = struct {
         var draft = kernel.AssistantDraft.init(allocator);
         defer draft.deinit();
         const assistant_text = &draft.text;
+        var repaired_calls: std.ArrayList(usize) = .empty;
+        defer repaired_calls.deinit(allocator);
         var visible_model_text_bytes: usize = 0;
 
         // P0.4 流式预取:纯只读工具(Read/Grep/Glob)在其 tool_use_start 到达时就开线程执行,流末
@@ -3493,19 +3780,34 @@ const TurnDriver = struct {
             }
             const model_request_started_ns = util_time.nowNs();
             var stream: api_stream.StreamHandle = undefined;
-            const image_trim = result_projection.trimDeliveredImageBytes(conversation, opts.image_request_bytes_cap);
-            if (image_trim.reduction.changed()) {
-                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, opts.image_request_bytes_cap });
-            }
-            if (image_trim.remaining_over_cap > 0) {
-                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, opts.image_request_bytes_cap });
-            }
             const history_images: HistoryImages = if (provider.imageInput(opts.model_override).supported) .native else .omitted;
             var api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                 .harnessmm = harnessmm_enabled,
                 .rsi = opts.rsi,
             }, history_images);
             defer freeApiMessages(&api_messages, allocator);
+            const image_cap = image_cap: {
+                const est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
+                defer allocator.free(est.body);
+                driver.last_request_non_image_bytes = est.body.len;
+                break :image_cap if (history_images == .native) imageAllowance(opts.image_request_bytes_cap, est.body.len) else opts.image_request_bytes_cap;
+            };
+            const image_trim = result_projection.trimDeliveredImageBytes(conversation, image_cap);
+            if (image_trim.reduction.changed()) {
+                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
+                const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
+                    .harnessmm = harnessmm_enabled,
+                    .rsi = opts.rsi,
+                }, history_images);
+                freeApiMessages(&api_messages, allocator);
+                api_messages = rebuilt;
+            }
+            if (image_trim.remaining_over_cap > 0) {
+                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, image_cap });
+            }
+            const signed_route = conversation_mod.SignedReplays.Route.of(provider.endpointId(), opts.model_override orelse provider.model());
+            if (conversation.signed_replays.stopped(signed_route) or suspected_replay != .none)
+                try rejected_thinking.withholdReplayed(allocator, api_messages.items);
             if (opts.request_gate) |gate| {
                 const max_input_tokens = serializedRequestInputTokenReserve(
                     allocator,
@@ -3522,7 +3824,7 @@ const TurnDriver = struct {
                     // admits or refuses a child request on the wrong number.
                     .max_output_tokens = provider.maxTokensFor(opts.model_override),
                 }))
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = if (suspected_replay != .none) .api_error else .budget, .turns = turns, .tool_calls = total_tool_calls }) };
             }
 
             // 击穿检测必须跟真实 provider 前缀走：swarm addendum 会改变 effective
@@ -3543,7 +3845,7 @@ const TurnDriver = struct {
                 );
             }
 
-            const max_provider_attempts = providerAttemptLimit(opts.request_gate != null);
+            const max_provider_attempts = if (suspected_replay != .none) request_attempts_spent + 1 else providerAttemptLimit(opts.request_gate != null);
             reporter.attempts_before = request_attempts_spent;
             const request_sha256 = if (opts.execution_boundary != null)
                 canonicalAgentRequestSha256(
@@ -3567,7 +3869,8 @@ const TurnDriver = struct {
             // discriminator the second attempt's id collides with the first's
             // — and a later resume's journal validation rejects the duplicate.
             // Fold every same-turn re-issue (context recovery, bounded
-            // mid-stream retry, overload retry and the rejected-image retry)
+            // mid-stream retry, overload retry and the rejected-image and
+            // rejected-thinking retries)
             // into the recorded generation; each outer
             // `continue :request_recovery` advances exactly one of these
             // counters, so the sum strictly increases per turn.
@@ -3575,7 +3878,8 @@ const TurnDriver = struct {
                 @as(usize, stream_turn_retries) +
                 @as(usize, request_stream_retries) +
                 @as(usize, request_overload_retries) +
-                @as(usize, request_image_retries);
+                @as(usize, request_image_retries) +
+                @as(usize, request_thinking_retries);
             if (!retry_ui.prepare(
                 request_sha256,
                 turns + 1,
@@ -3639,6 +3943,14 @@ const TurnDriver = struct {
                     else
                         "api_error",
                 } });
+                if (suspected_replay != .none) switch (err) {
+                    error.Aborted, error.DurableCapacityExceeded => {},
+                    else => {
+                        log.err("agent", "request without replayed reasoning failed too turn={d}: {s}; keeping the reasoning and the first failure", .{ turns + 1, @errorName(err) });
+                        model_error.restoreHeldFailure();
+                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                    },
+                };
                 switch (err) {
                     // Refused before any network I/O by the durable-state
                     // owner, which asks for compaction first (issue #430).
@@ -3722,6 +4034,21 @@ const TurnDriver = struct {
                                 .stop => log.warn("agent", "provider rejected an undelivered user image turn={d}: replaced with a stub", .{turns + 1}),
                             };
                         }
+                        if (request_thinking_retries == 0) {
+                            const removed = try rejected_thinking.recover(conversation, signed_route);
+                            if (removed > 0) {
+                                request_thinking_retries += 1;
+                                log.warn("agent", "provider rejected replayed thinking turn={d}: removed {d} signed item(s), retrying once", .{ turns + 1, removed });
+                                continue :request_recovery;
+                            }
+                            suspected_replay = model_error.suspectedReplay();
+                            if (suspected_replay != .none) {
+                                request_thinking_retries += 1;
+                                model_error.holdFailure();
+                                log.warn("agent", "provider answered 400 to a request with replayed reasoning turn={d}: retrying once without it", .{turns + 1});
+                                continue :request_recovery;
+                            }
+                        }
                         log.err("agent", "sendMessageStream failed turn={d}: {s}", .{ turns + 1, @errorName(e) });
                         model_error.noteRequestError(e);
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
@@ -3763,6 +4090,7 @@ const TurnDriver = struct {
             if (opts.response_observer) |observer| observer.begin(candidate);
             candidate_open = opts.response_observer != null;
             var candidate_rejected = false;
+            repaired_calls.clearRetainingCapacity();
             var aborted_during_stream = false;
             var stream_error = false;
             // Which error ended the stream (null = none, or a context-window frame).
@@ -3828,9 +4156,19 @@ const TurnDriver = struct {
                         break;
                     },
                 };
+                if (suspected_replay != .none) {
+                    const kind = suspected_replay;
+                    suspected_replay = .none;
+                    const removed = rejected_thinking.confirmRefused(conversation, signed_route, kind) catch |err| blk: {
+                        log.warnId("agent", rid, "removing refused reasoning from the session stopped: {s}", .{@errorName(err)});
+                        break :blk 0;
+                    };
+                    log.warnId("agent", rid, "request without replayed reasoning was accepted: removed {d} item(s) from the session", .{removed});
+                }
                 const ev = ev_opt orelse break;
                 switch (ev) {
                     .text => |text| {
+                        defer allocator.free(text);
                         backend.emitEvent(sess, .{ .text_chunk = text });
                         output_channel.note(text.len);
                         try draft.appendText(text);
@@ -3841,8 +4179,6 @@ const TurnDriver = struct {
                             candidate,
                             .{ .text = text },
                         );
-                        // text bytes 是 stream 分配的 owned——用完必须 free，否则泄漏
-                        allocator.free(text);
                         if (admission == .reject) {
                             candidate_rejected = true;
                             break;
@@ -3852,6 +4188,7 @@ const TurnDriver = struct {
                         // 思考过程:不混入 assistant_text(最终回答),单独 emit 给 UI 折叠显示。
                         // preserved thinking:累加进 thinking_text,turn 末存入 thinking block,
                         // 下轮请求 serializeContent 回传给模型。
+                        defer allocator.free(text);
                         backend.emitEvent(sess, .{ .thinking_chunk = text });
                         try draft.appendThinking(text);
                         log.debugId("agent", rid, "thinking chunk bytes={d}", .{text.len});
@@ -3860,7 +4197,6 @@ const TurnDriver = struct {
                             candidate,
                             .{ .thinking = text },
                         );
-                        allocator.free(text);
                         if (admission == .reject) {
                             candidate_rejected = true;
                             break;
@@ -3871,7 +4207,8 @@ const TurnDriver = struct {
                         // P0.6 弱模型健壮性:tool input 非法 JSON(markdown 围栏/trailing comma/括号不
                         // 配平/前置噪声)→ 尽力 salvage,兜底 {}。单一 choke point 覆盖所有 provider。
                         // tu.input_json 是 owned(stream 转移),修复则 free 旧、换 owned repaired。
-                        if (!message_repair_mod.isValidJson(tu.input_json)) {
+                        const arrived_whole = message_repair_mod.isValidJson(tu.input_json);
+                        if (!arrived_whole) {
                             if (message_repair_mod.repairToolArgs(allocator, tu.input_json)) |repaired| {
                                 log.warnId("agent", rid, "tool input repaired name={s}: {s} → {s}", .{ tu.name, tu.input_json, repaired });
                                 allocator.free(tu.input_json);
@@ -3886,6 +4223,7 @@ const TurnDriver = struct {
                             .name = tu.name,
                             .input = tu.input_json,
                         });
+                        if (!arrived_whole) try repaired_calls.append(allocator, draft.tool_uses.items.len - 1);
                         // Observed *before* any prefetch starts: a rejected
                         // response tail must not start a tool effect that
                         // should not occur.
@@ -3916,7 +4254,7 @@ const TurnDriver = struct {
                         // started here it would run before the user answered.
                         const id_valid = tools_common.validToolCallId(tu.id);
                         const needs_confirm = id_valid and if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, tu.name) else false;
-                        if (id_valid and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
+                        if (id_valid and arrived_whole and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
                             prefetch_ctx.isPrefetchSafe(tu.name))
                         prefetch: {
                             // The same argument admission as the authoritative path
@@ -3937,11 +4275,13 @@ const TurnDriver = struct {
                         // 主对话:照打 UI 装饰(⏺ Web Search ...),TUI 字节与旧版一致。
                         // ui_text 是预渲染的可见 assistant 内容(例外:含 ANSI 但属"可见输出")。
                         // content_json(结构化结果)主对话不消费(仅 web_search.zig 子请求用)。
+                        defer {
+                            allocator.free(w.ui_text);
+                            allocator.free(w.content_json);
+                        }
                         backend.emitEvent(sess, .{ .text_chunk = w.ui_text });
                         output_channel.note(w.ui_text.len);
                         try draft.appendText(w.ui_text);
-                        allocator.free(w.ui_text);
-                        allocator.free(w.content_json);
                     },
                     .web_search_query => |q| {
                         // 主对话不消费 query_update 进度(仅 web_search.zig 子请求驱动 TUI);释放。
@@ -3995,6 +4335,7 @@ const TurnDriver = struct {
             else
                 .succeeded;
             if (provider_outcome == .succeeded) {
+                if (stream.signed_thinking_sent) conversation.signed_replays.noteAccepted(signed_route);
                 counters.saw_successful_provider_response = true;
                 if (!response_usage.reported) counters.usage_unknown = true;
             }
@@ -4010,7 +4351,7 @@ const TurnDriver = struct {
                 conversation.setUsageAnchor(@intCast(response_usage.promptTokens()));
                 // An accepted prompt is a measurement too: a stated cap below it
                 // was wrong (forget it), an observed bound below it was low (raise it).
-                switch (context_caps.noteAccepted(provider.endpointId(), opts.model_override orelse provider.model(), response_usage.promptTokens())) {
+                switch (context_caps.noteAcceptedWith(provider.endpointId(), opts.model_override orelse provider.model(), response_usage.promptTokens(), provider.maxTokensFor(opts.model_override))) {
                     .invalidated => log.warnId("agent", rid, "learned context cap invalidated: server accepted {d} prompt tokens above its stated limit", .{response_usage.promptTokens()}),
                     .raised => log.debugId("agent", rid, "learned context cap raised to {d} accepted prompt tokens", .{response_usage.promptTokens()}),
                     .none => {},
@@ -4053,6 +4394,33 @@ const TurnDriver = struct {
                 aborted_during_stream,
                 stream_error,
             });
+
+            const stream_completed = !candidate_rejected and !aborted_during_stream and !stream_error;
+            if (stream_completed and mayHoldLeakedCall(&draft, turn_stop_reason)) {
+                var leak_arena = std.heap.ArenaAllocator.init(allocator);
+                defer leak_arena.deinit();
+                const place = leakPlace(&draft);
+                switch (try inspectLeak(leak_arena.allocator(), &draft, place, .of(provider, opts.model_override), gated_tool_defs)) {
+                    .none => {},
+                    .unrecoverable => leaked_call_lost = true,
+                    .recovered => |leak| {
+                        leaked_call_recovered = true;
+                        log.warnId("agent", rid, "recovered {d} tool call(s) leaked into the {s}", .{ leak.calls.len, @tagName(place) });
+                        try replaceLeakWithCalls(&draft, place, leak.kept_len, leak.calls, rid);
+                        turn_stop_reason = .tool_use;
+                        for (draft.tool_uses.items) |call| {
+                            if (observeCandidate(opts.response_observer, candidate, .{ .tool_use = .{
+                                .id = call.id,
+                                .name = call.name,
+                                .input = call.input,
+                            } }) == .reject) {
+                                candidate_rejected = true;
+                                break;
+                            }
+                        }
+                    },
+                }
+            }
 
             // A runtime policy refused this candidate. Treat it exactly like a
             // discarded partial — the visible bytes are withdrawn, nothing is
@@ -4139,6 +4507,10 @@ const TurnDriver = struct {
                 prefetch.joinAll();
                 draft.clear();
                 visible_model_text_bytes = 0;
+                if (suspected_replay != .none) {
+                    model_error.restoreHeldFailure();
+                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                }
                 if (can_recover_context_error) {
                     if (recoverContextWindowExceeded(.{
                         .conversation = conversation,
@@ -4172,6 +4544,21 @@ const TurnDriver = struct {
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls }) };
                     }
                     continue :request_recovery;
+                }
+                if (request_thinking_retries == 0 and !showed_output and !tool_call_started) {
+                    const removed = try rejected_thinking.recover(conversation, signed_route);
+                    if (removed > 0) {
+                        request_thinking_retries += 1;
+                        log.warnId("agent", rid_for_turn, "provider rejected replayed thinking in the stream: removed {d} signed item(s), retrying once", .{removed});
+                        continue :request_recovery;
+                    }
+                    suspected_replay = model_error.suspectedReplay();
+                    if (suspected_replay != .none) {
+                        request_thinking_retries += 1;
+                        model_error.holdFailure();
+                        log.warnId("agent", rid_for_turn, "provider refused a request with replayed reasoning in the stream: retrying once without it", .{});
+                        continue :request_recovery;
+                    }
                 }
                 // Mid-stream transient (connection drop, malformed tail):
                 // the partial turn was fully discarded above, so a bounded
@@ -4208,6 +4595,7 @@ const TurnDriver = struct {
                             try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                         }
                         announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, attempts_used, overload_attempts, @intCast(delay_ms));
+                        retry_ui.announce(attempts_used, overload_attempts, streamFailureName(stream_failure), delay_ms);
                         if (!client_mod.interruptibleSleepMs(delay_ms, opts.abort)) {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
@@ -4225,13 +4613,19 @@ const TurnDriver = struct {
                         stream_cut_nudged = true;
                         try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                     }
+                    // Every attempt this request may make: the first, its
+                    // own re-issue (when this failure qualifies for it or
+                    // it was spent), and what is left of the Run's.
+                    const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
+                    const max_streams: u32 = 1 + @as(u32, own) +
+                        @as(u32, run_retry_cap -| run_stream_retries_at_request);
+                    retry_ui.announce(
+                        failed_streams,
+                        @max(max_streams, failed_streams + 1),
+                        streamFailureName(stream_failure),
+                        if (showed_output) opts.stream_retry_backoff_ms else 0,
+                    );
                     if (showed_output) {
-                        // Every attempt this request may make: the first, its
-                        // own re-issue (when this failure qualifies for it or
-                        // it was spent), and what is left of the Run's.
-                        const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
-                        const max_streams: u32 = 1 + @as(u32, own) +
-                            @as(u32, run_retry_cap -| run_stream_retries_at_request);
                         announceRetractedAttempt(
                             backend,
                             sess,
@@ -4252,6 +4646,33 @@ const TurnDriver = struct {
                     log.errId("agent", rid_for_turn, "stream failed after {d} attempt(s): {s}", .{ attempts_used, @errorName(error.ServiceUnavailable) });
                     last_error.noteAttempts(attempts_used);
                 }
+                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+            }
+
+            const malformed_unexplained_stop = turn_stop_reason == .unknown and repaired_calls.items.len != 0;
+            if (malformed_unexplained_stop) turn_stop_reason = .malformed_tool_call;
+            if (turn_stop_reason.isAbnormalTerminal()) {
+                settleCandidate(
+                    opts.response_observer,
+                    &candidate_open,
+                    candidate,
+                    .{ .discarded = .stream_error },
+                );
+                // 非正常协议终止(refusal/content_filtered/pause_turn/context_window_exceeded
+                // /malformed_tool_call/cancelled):已流出字节只是未完成残片 → partial(不进 final
+                // text),绝不 commit 进 Conversation 污染后续轮次,也不触发后置宿主门控(#1731)。
+                output_channel.close(.partial, assistant_text.items);
+                prefetch.joinAll();
+                const partial_bytes = assistant_text.items.len;
+                draft.clear();
+                visible_model_text_bytes = 0;
+                model_error.ensureAbnormalStop(
+                    if (turn_stop_reason == .context_window_exceeded) .context_window else .unknown,
+                    if (turn_stop_reason == .context_window_exceeded) "model_context_window_exceeded" else @tagName(turn_stop_reason),
+                    if (malformed_unexplained_stop) MALFORMED_UNEXPLAINED_STOP else "",
+                );
+                log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, partial_bytes });
+                backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
 
@@ -4314,8 +4735,33 @@ const TurnDriver = struct {
         progress_state.observeTurn(visible_model_text_bytes, has_tool_use, util_time.nowNs());
         // 本轮跟着工具调用 → 这段文字是执行过程中的可见说明,不是最终答案。
         if (has_tool_use) output_channel.close(.commentary, assistant_text.items);
-        // 模型这一轮恢复了(没被截断,或带着工具调用往下走)→ 连续续写归零。
-        if (turn_stop_reason != .max_tokens or has_tool_use) continuation_streak = 0;
+        // 模型这一轮恢复了(没被截断也没写出残缺的调用,或带着完整的工具调用往下走;调用是从文字里还原出来的不算)→ 连续截断和重发计数一起归零。
+        if (turn_stop_reason == .max_tokens) {
+            if (lastCallWithoutRequiredArguments(last_msg.blocks, gated_tool_defs)) |call_index| try repaired_calls.append(allocator, call_index);
+        }
+        const cut_calls: []const usize = if (turn_stop_reason == .max_tokens) repaired_calls.items else &.{};
+        const cut_calls_exhausted = cut_calls.len != 0 and continuation_streak >= MAX_CONTINUATIONS;
+        if (cut_calls.len != 0) continuation_streak = @min(continuation_streak + 1, MAX_CONTINUATIONS);
+        const turn_settled = !leaked_call_recovered and (if (turn_stop_reason == .max_tokens) has_tool_use and cut_calls.len == 0 else !leaked_call_lost);
+        if (turn_settled) {
+            continuation_streak = 0;
+            leaked_call_resends = 0;
+        }
+
+        if (leaked_call_lost) {
+            backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+            if (leaked_call_resends == MAX_LEAKED_CALL_RESENDS) {
+                output_channel.close(.partial, assistant_text.items);
+                log.warnId("agent", rid, "tool call leaked as text again after {d} resend request(s); stopping", .{leaked_call_resends});
+                model_error.ensureAbnormalStop(.unknown, "malformed_tool_call", LEAKED_TOOL_CALLS_EXHAUSTED);
+                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+            }
+            leaked_call_resends += 1;
+            output_channel.close(.commentary, assistant_text.items);
+            log.warnId("agent", rid, "tool call leaked as text could not be recovered; asking for it again {d}/{d}", .{ leaked_call_resends, MAX_LEAKED_CALL_RESENDS });
+            try conversation.appendHostText(RESEND_LEAKED_TOOL_CALL);
+            return .continue_run;
+        }
 
         if (!has_tool_use) {
             // A verifier leads round ended (isolated_verifier.zig §6): its
@@ -4538,6 +4984,17 @@ const TurnDriver = struct {
                     },
                 }
             }
+            if (driver.pending_task_review.*) |first_closure| {
+                if (try opts.tasks.?.renderClosureReview(allocator, first_closure)) |review| {
+                    defer allocator.free(review);
+                    driver.pending_task_review.* = null;
+                    output_channel.close(.commentary, assistant_text.items);
+                    log.infoId("agent", rid, "task review of the conclusions closed in this run", .{});
+                    backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+                    try conversation.appendHostText(review);
+                    return .continue_run;
+                }
+            }
             // 任务义务门:author 上一轮为本任务学得的收尾义务未满足 →
             // 有界 nudge(每义务一次,全局 ≤2,纯注入绝不硬拒)。
             if (opts.obligations) |obligation_runtime| {
@@ -4697,7 +5154,7 @@ const TurnDriver = struct {
                 // Where the work is now: a Run may have moved into a worktree.
                 const root = if (opts.host_services) |hs| hs.workingRoot() orelse opts.cwd_abs else opts.cwd_abs;
                 const cwd: ?[]const u8 = if (root.len > 0) root else null;
-                var outcome = check_gate_mod.runCheck(allocator, gate, cwd, opts.abort, check_gate_state) catch |err| {
+                var outcome = check_gate_mod.runCheck(allocator, gate, cwd, gitConfinement(&opts), opts.abort, check_gate_state) catch |err| {
                     backend.emitEvent(sess, .clear_current_tool);
                     switch (err) {
                         // Ctrl+C while the check ran: the answer before it stays final.
@@ -4711,6 +5168,10 @@ const TurnDriver = struct {
                 backend.emitEvent(sess, .clear_current_tool);
                 defer outcome.deinit(allocator);
                 check_gate_state.noteVerdict(&outcome);
+                if (try outcome.hiddenChangeNotice(allocator)) |text| {
+                    defer allocator.free(text);
+                    backend.emitEvent(sess, .{ .notification = .{ .message = text } });
+                }
                 // Only an enforced learning turn ever quotes the verdict.
                 if (opts.learning_turn) |learning| if (learning.mode == .enforce and (depth == 0 or opts.root_process_obligations))
                     learning_state.captureVerdict(allocator, gate.command, &outcome);
@@ -4869,14 +5330,25 @@ const TurnDriver = struct {
         };
         defer code_bridge.deinit();
         var required_first_accepted = false;
+        var next_call: usize = 0;
         for (last_msg.blocks) |b| {
             const tu = switch (b) {
                 .tool_use => |t| t,
                 else => continue,
             };
+            const call_index = next_call;
+            next_call += 1;
             total_tool_calls += 1;
             if (try admitToolCallId(tu, allocator)) |rejected| {
                 var denied = rejected;
+                errdefer denied.deinit(allocator);
+                try slots.append(allocator, denied);
+                continue;
+            }
+            if (std.mem.indexOfScalar(usize, cut_calls, call_index) != null) {
+                log.warnId("agent", rid, "tool call id={s} name={s} was cut off by the output token limit; not run", .{ tu.id, tu.name });
+                var denied = tool_exec.Slot{ .decision = .denied, .name = tu.name, .id = tu.id, .input = tu.input, .is_error = true };
+                denied.content = try tool_error.errorToJson("ToolArgumentsTruncated", TRUNCATED_TOOL_CALL, .{}, allocator);
                 errdefer denied.deinit(allocator);
                 try slots.append(allocator, denied);
                 continue;
@@ -5021,6 +5493,8 @@ const TurnDriver = struct {
             .cron_registry = opts.cron_registry,
         };
         @import("child_environment.zig").ChildEnvironment.from(opts).apply(&base_ctx);
+        var root_change_readmission = RootChangeReadmission{ .admission = &admission, .allocator = allocator };
+        base_ctx.readmit = .{ .ctx = @ptrCast(&root_change_readmission), .readmitFn = RootChangeReadmission.readmit };
 
         // 工具执行期 progress 通路(对齐 cc onProgress):把 WebSearch 子请求的
         // query_update/results_received 格式化成第二行文本,经 backend.emit(.tool_progress) 喂 UI。
@@ -5153,6 +5627,9 @@ const TurnDriver = struct {
         // action must mark the run dirty before any early return.
         if (!in_learning_pass and opts.check_gate != null) check_gate_state.observeSlots(allocator, observed_slots);
         if (!in_learning_pass and test_integrity_state.armed) test_integrity_state.observeSlots(allocator, observed_slots);
+        if (opts.preview.task_verification) {
+            if (opts.tasks) |store| store.verification_runs.observeTurn(store.allocator, observed_slots);
+        }
         // Stall-gate sensor, same placement: the content is still on the slots
         // (it moves into result_blocks below). First forget what the model can
         // no longer see — compaction or microcompaction since the last round —
@@ -5306,7 +5783,7 @@ const TurnDriver = struct {
             const suspended_projection_stats = try result_projection.project(allocator, suspended_items, .{
                 .session_root = opts.artifact_root,
                 .budget = toolResultBudget(provider, opts),
-                .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
+                .per_turn_image_bytes = driver.turnImageAllowance(suspended_items),
             });
             if (opts.tool_result_metrics) |metrics| metrics.recordProjection(suspended_projection_stats);
             // result_blocks 这轮不提交(挂起不落 partial user 消息);释放已 append 的(本应为空)。
@@ -5451,7 +5928,7 @@ const TurnDriver = struct {
         const projection_stats = try result_projection.project(allocator, projection_items, .{
             .session_root = opts.artifact_root,
             .budget = toolResultBudget(provider, opts),
-            .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
+            .per_turn_image_bytes = driver.turnImageAllowance(projection_items),
         });
         if (opts.tool_result_metrics) |metrics| metrics.recordProjection(projection_stats);
         if (projection_stats.changed() or projection_stats.budget_exhausted) {
@@ -5537,6 +6014,12 @@ const TurnDriver = struct {
         // The round's results are now the last message, one block per slot:
         // the stall gate anchors each key to the block the model will see.
         if (!in_learning_pass) if (stall_state) |state| state.anchorRound(conversation.messages.items);
+
+        if (cut_calls_exhausted and !in_learning_pass) {
+            log.warnId("agent", rid, "tool calls cut off by the output token limit {d} turns in a row; stopping", .{MAX_CONTINUATIONS + 1});
+            backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .max_tokens_exhausted, .turns = turns + 1, .tool_calls = total_tool_calls, .tool_calls_truncated = true }) };
+        }
 
         // 环境故障熔断:第 MAX_ENVIRONMENT_FAULTS 次之后停。放在结果提交进对话**之后**,
         // 续接时模型看得到全部证据;用 .tool_loop 收口(ABI 里保留的熔断停止原因),并发
@@ -5672,6 +6155,10 @@ test "enumeration coverage gate ignores query wording before a successful recall
     try std.testing.expectEqual(KgEnumerationPending.none, kgEnumerationPending(&ledger, &.{}, true));
 }
 
+fn streamFailureName(failure: ?anyerror) []const u8 {
+    return if (failure) |err| @errorName(err) else "StreamError";
+}
+
 fn elapsedSinceNs(started_ns: util_time.Nanos) u64 {
     const now = util_time.nowNs();
     if (now <= started_ns) return 0;
@@ -5796,6 +6283,9 @@ const OptimizationNotes = struct { harnessmm: bool, rsi: bool };
 
 const HistoryImages = enum { native, omitted };
 
+const COMPACTED_HISTORY_NOTE = "[Earlier conversation history was compacted.]";
+const COMPACTED_HISTORY_END = "\n\n[End of the compacted history. The conversation continues below.]\n\n";
+
 const OMITTED_HISTORY_IMAGE = "[an image from an earlier message was omitted: this model does not support image input]";
 
 fn buildApiMessagesWithFeatures(
@@ -5818,22 +6308,39 @@ fn buildApiMessagesWithFeatures(
     if (inject_user_context) |ctx_text| {
         if (ctx_text.len > 0) {
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = ctx_text };
             try out.append(allocator, .{ .role = .user, .content = contents });
         }
     }
 
-    // P1.5 纯投影:压缩摘要作为边界前一条 assistant 消息注入(原始消息仍全量留在 conversation,
-    // 只是不发)。发给模型 = [inject_ctx] + [summary] + activeMessages()。与 totalTokens 投影一致。
+    // P1.5 纯投影:压缩摘要作为边界前一条 user 消息注入(原始消息仍全量留在 conversation,
+    // 只是不发)。用 user 角色有两道硬协议原因:
+    // 1. inject_user_context 为空(如 subagent / SDK 会话)时,Anthropic 与 Bedrock 均拒绝
+    //    首条 role == "assistant" 的请求(400);
+    // 2. activeMessages()[0] 若为含 thinking/reasoning_item 的 assistant 消息,把摘要标为
+    //    assistant 会在 mergeConsecutiveRoles 时把摘要文本拼到 thinking 块之前,触发 400。
+    var compacted: ?[]const u8 = null;
     if (conversation.compact_summary) |summ| {
         if (summ.len > 0) {
+            compacted = summ;
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = summ }; // 借用 conversation 拥有的摘要字节
-            try out.append(allocator, .{ .role = .assistant, .content = contents });
+            try out.append(allocator, .{ .role = .user, .content = contents });
         }
     }
 
     const active = conversation.activeMessages();
+    if (out.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
+        compacted = COMPACTED_HISTORY_NOTE;
+        const contents = try allocator.alloc(types.ApiContent, 1);
+        errdefer allocator.free(contents);
+        contents[0] = .{ .text = COMPACTED_HISTORY_NOTE };
+        try out.append(allocator, .{ .role = .user, .content = contents });
+    }
+    const restored_summary = compacted == null and leadsWithRestoredSummary(allocator, active);
+    if (restored_summary) compacted = active[0].blocks[0].text;
     const current_prompt = latestUserPromptIndex(active);
     for (active, 0..) |m, index| {
         // A restored host instruction cannot reactivate a disabled feature.
@@ -5845,13 +6352,16 @@ fn buildApiMessagesWithFeatures(
                 (!notes.rsi and std.mem.startsWith(u8, text, @import("../skills/rsi.zig").PREFIX))) continue;
         }
         const appended = out.items.len;
-        try kernel.appendHistoryMessage(&out, allocator, m);
+        var projected = m;
+        if (index == 0 and restored_summary) projected.role = .user;
+        try kernel.appendHistoryMessage(&out, allocator, projected);
         if (history_images == .omitted and index < current_prompt and out.items.len > appended)
             try omitImages(allocator, &out.items[appended]);
     }
     if (synthetic_user_input) |synthetic_text| {
         if (synthetic_text.len > 0) {
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = synthetic_text };
             try out.append(allocator, .{ .role = .user, .content = contents });
         }
@@ -5859,7 +6369,38 @@ fn buildApiMessagesWithFeatures(
     // P0.6 弱模型健壮性层:发请求前规范化——剥孤儿 tool_result + 补缺失结果 + 合并连续同角色。
     // 维持 content 数组 owned / block 借用的内存契约(见 message_repair 顶注)。
     try @import("message_repair.zig").normalizeApiMessages(allocator, &out);
+    if (conversation.compact_boundary > 0 and (out.items.len == 0 or out.items[0].role == .assistant)) {
+        const contents = try allocator.alloc(types.ApiContent, 1);
+        errdefer allocator.free(contents);
+        contents[0] = .{ .text = COMPACTED_HISTORY_NOTE };
+        try out.insert(allocator, 0, .{ .role = .user, .content = contents });
+    }
+    if (compacted) |text| try separateCompactedHistory(allocator, out.items, text);
     return out;
+}
+
+fn leadsWithRestoredSummary(allocator: std.mem.Allocator, active: []const msg.Message) bool {
+    if (active.len == 0 or active[0].role != .assistant or active[0].blocks.len != 1) return false;
+    return switch (active[0].blocks[0]) {
+        .text => |text| @import("compact_summary.zig").isCompactedHistory(allocator, text),
+        else => false,
+    };
+}
+
+fn separateCompactedHistory(allocator: std.mem.Allocator, messages: []types.ApiMessage, compacted: []const u8) !void {
+    for (messages) |*message| {
+        for (message.content, 1..) |part, next| {
+            if (part != .text or part.text.ptr != compacted.ptr) continue;
+            if (next == message.content.len or message.content[next] != .text) return;
+            const content = try allocator.alloc(types.ApiContent, message.content.len + 1);
+            @memcpy(content[0..next], message.content[0..next]);
+            content[next] = .{ .text = COMPACTED_HISTORY_END };
+            @memcpy(content[next + 1 ..], message.content[next..]);
+            allocator.free(message.content);
+            message.content = content;
+            return;
+        }
+    }
 }
 
 fn latestUserPromptIndex(messages: []const msg.Message) usize {
@@ -5913,6 +6454,8 @@ fn estimateNextRequestTokens(
     // 冷路径(首轮/后端不报 usage/前缀被 compact 改写):序列化真实下一请求做全量估算。
     var api_messages = try buildApiMessages(conversation, allocator, inject_user_context, synthetic_user_input);
     defer freeApiMessages(&api_messages, allocator);
+    if (conversation.signed_replays.stopped(.of(provider.endpointId(), model_override orelse provider.model())))
+        try rejected_thinking.withholdReplayed(allocator, api_messages.items);
     return estimateApiRequestTokens(allocator, provider, api_messages.items, system_prompt, tool_defs, model_override);
 }
 
@@ -6033,6 +6576,7 @@ fn serializeForEstimation(
         .stream = true,
         .tools = tool_defs,
         .reasoning_effort = provider.reasoningEffort(),
+        .signed_thinking = .measured_in_full,
     }, allocator);
     return .{ .body = body, .image_tokens = image_tokens };
 }
@@ -6144,6 +6688,29 @@ const AutoCompactOutcome = enum {
     api_error,
 };
 
+fn emitSummaryFallbackNotice(
+    allocator: std.mem.Allocator,
+    backend: *const UiBackend,
+    sess: @import("metacodes-kernel").session_id.SessionId,
+    failure: ?compact_kernel.SummaryFailure,
+) void {
+    const fallback = "Older messages were dropped from the model's context without a summary. Their full text is still in the session transcript.";
+    const reason = failure orelse {
+        backend.emitEvent(sess, .{ .notification = .{ .message = fallback } });
+        return;
+    };
+    const notice = std.fmt.allocPrint(
+        allocator,
+        "Older messages were dropped from the model's context without a summary ({f}). Their full text is still in the session transcript.",
+        .{reason},
+    ) catch {
+        backend.emitEvent(sess, .{ .notification = .{ .message = fallback } });
+        return;
+    };
+    defer allocator.free(notice);
+    backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
+}
+
 /// The stop a compaction outcome imposes on the Run, or null when the Run
 /// continues. One mapping for every boundary, so a new outcome cannot be
 /// silently treated as "continue".
@@ -6188,16 +6755,187 @@ fn pressureFor(
     configured_threshold: ?usize,
     request_tokens: usize,
 ) context_pressure_mod.ContextPressure {
+    return pressureWithReserve(provider, model_override, configured_threshold, request_tokens, provider.outputReserveFor(model_override));
+}
+
+fn pressureWithReserve(
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    configured_threshold: ?usize,
+    request_tokens: usize,
+    output_reserve: u32,
+) context_pressure_mod.ContextPressure {
     const model = model_override orelse provider.model();
-    const learned = context_caps.learnedInputCap(provider.endpointId(), model);
+    const learned = context_caps.inputCapAt(provider.endpointId(), model, provider.maxTokensFor(model_override));
     return context_pressure_mod.ContextPressure.fromModelWithCap(
         provider.maxInputTokensFor(model_override),
-        provider.maxTokensFor(model_override),
+        output_reserve,
         configured_threshold,
         request_tokens,
         if (learned) |cap| @intCast(@min(cap, @as(u64, std.math.maxInt(usize)))) else null,
     );
 }
+
+pub const InputOverflow = struct {
+    pub const Kind = enum {
+        message,
+        pending_message,
+
+        pub fn code(self: Kind) []const u8 {
+            return switch (self) {
+                .message => "message_exceeds_context_window",
+                .pending_message => "pending_message_exceeds_context_window",
+            };
+        }
+    };
+
+    kind: Kind,
+    message_tokens: usize,
+    limit_tokens: usize,
+    window_tokens: usize,
+    position: usize = 0,
+
+    pub fn describe(self: InputOverflow, buf: []u8) []const u8 {
+        var size_buf: [3][24]u8 = undefined;
+        const size = approxTokens(&size_buf[0], self.message_tokens);
+        const limit = approxTokens(&size_buf[1], self.limit_tokens);
+        const window = approxTokens(&size_buf[2], self.window_tokens);
+        return switch (self.kind) {
+            .message => std.fmt.bufPrint(buf, "The message is about {s} tokens; this model takes at most {s} tokens for a message in one request (context window {s}). It was not sent and is not part of the conversation.", .{ size, limit, window }),
+            .pending_message => std.fmt.bufPrint(buf, "An earlier message (position {d}) that got no answer is about {s} tokens; this model takes at most {s} tokens for a message in one request (context window {s}). Nothing can be sent until that message is removed; the new message was not sent and is not part of the conversation.", .{ self.position, size, limit, window }),
+        } catch "The message is larger than this model's context window; it was not sent and is not part of the conversation.";
+    }
+
+    pub fn approxTokens(buf: []u8, tokens: usize) []const u8 {
+        if (tokens < 1000) return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "";
+        return std.fmt.bufPrint(buf, "{d}K", .{(tokens + 500) / 1000}) catch "";
+    }
+};
+
+pub fn userTextTokens(text: []const u8) usize {
+    return run_input_mod.recordTokens(text);
+}
+
+pub fn userMessageTokens(message: msg.Message) usize {
+    return estimateMessageTokens(message);
+}
+
+pub const InputRoom = struct {
+    fixed_tokens: usize,
+    limit_tokens: usize,
+    window_tokens: usize,
+
+    pub fn tokens(self: InputRoom) usize {
+        return self.limit_tokens -| self.fixed_tokens;
+    }
+
+    pub fn overflow(self: InputRoom, kind: InputOverflow.Kind, message_tokens: usize) InputOverflow {
+        return .{ .kind = kind, .message_tokens = message_tokens, .limit_tokens = self.tokens(), .window_tokens = self.window_tokens };
+    }
+};
+
+pub const RequestTools = struct {
+    defs: []const json_mod.ToolDefinition,
+    hide_deferred_tools: bool,
+    execution_policy: ?tools_mod.ToolExecutionPolicy,
+};
+
+pub fn inputRoom(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    system_prompt: ?[]const u8,
+    tools: RequestTools,
+    conversation: *const Conversation,
+) ?InputRoom {
+    const fixed = sentFixedTokens(allocator, provider, model_override, system_prompt, tools, conversation) catch
+        estimateNextRequestTokensFallback(&Conversation.init(allocator), system_prompt, null, null, tools.defs);
+    const pressure = pressureFor(provider, model_override, null, fixed);
+    if (pressure.isAtBlockingLimit()) return null;
+    return .{ .fixed_tokens = fixed, .limit_tokens = pressure.blocking_limit, .window_tokens = pressure.raw_context_window };
+}
+
+fn sentFixedTokens(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    system_prompt: ?[]const u8,
+    tools: RequestTools,
+    conversation: *const Conversation,
+) !usize {
+    const window_start = toolWindowStart(conversation, tools.hide_deferred_tools);
+    const tool_window = try tool_window_mod.open(allocator, tools.defs, conversation.messages.items[0..window_start]);
+    defer tool_window.deinit(allocator);
+    var effective_tools = try buildEffectiveToolSet(allocator, tool_window.defs, tools.hide_deferred_tools, tools.execution_policy, provider);
+    defer effective_tools.deinit(allocator);
+    var projected_prompt = ProjectedPrompt{};
+    defer projected_prompt.deinit(allocator);
+    const prompt = try projected_prompt.project(allocator, system_prompt, effective_tools.policy_filtered orelse tool_window.defs, effective_tools.defs);
+    return estimateApiRequestTokens(allocator, provider, &.{}, prompt, effective_tools.defs, model_override);
+}
+
+pub fn inputOverflow(room: InputRoom, conversation: *const Conversation, input_tokens: usize) ?InputOverflow {
+    if (input_tokens >= room.tokens()) return room.overflow(.message, input_tokens);
+    const active = conversation.activeMessages();
+    var index = active.len;
+    while (index > 0) {
+        index -= 1;
+        const message = active[index];
+        if (message.role == .assistant) break;
+        if (!conversation_mod.isUserPrompt(message)) continue;
+        const tokens = estimateMessageTokens(message);
+        if (tokens >= room.tokens()) {
+            var pending = room.overflow(.pending_message, tokens);
+            pending.position = conversation.activeStart() + index + 1;
+            return pending;
+        }
+    }
+    return null;
+}
+
+const OutputCrowding = struct {
+    output_tokens: u64,
+    window_tokens: u64,
+    refused_before: bool,
+
+    fn of(provider: provider_mod.Provider, model_override: ?[]const u8, pressure: context_pressure_mod.ContextPressure, input_tokens: usize) ?OutputCrowding {
+        const output_tokens: u64 = provider.maxTokensFor(model_override);
+        const basis: context_caps.Basis = if (context_caps.lookup(provider.endpointId(), model_override orelse provider.model())) |learned| learned.basis else .input_limit;
+        const window_tokens: u64 = switch (basis) {
+            .window => |window| window.tokens,
+            .input_limit, .observed_with => pressure.raw_context_window,
+        };
+        const usual_reserve = @min(context_pressure_mod.OUTPUT_RESERVE_TOKENS, window_tokens / 2);
+        if (output_tokens <= usual_reserve or input_tokens < pressure.blocking_limit) return null;
+        if (input_tokens >= window_tokens - usual_reserve) return null;
+        const room = window_tokens -| output_tokens;
+        if (input_tokens < room - @min(context_pressure_mod.BLOCKING_LIMIT_BUFFER_TOKENS, room / 2)) return null;
+        return .{
+            .output_tokens = output_tokens,
+            .window_tokens = window_tokens,
+            .refused_before = switch (basis) {
+                .input_limit => false,
+                .observed_with => |observed| observed == output_tokens,
+                .window => true,
+            },
+        };
+    }
+
+    fn explain(self: OutputCrowding, buf: *[320]u8) []const u8 {
+        return std.fmt.bufPrint(
+            buf,
+            "The output limit of {d} tokens leaves only {d} of the model's {d}-token context window for input, too little for this request. Lower the output limit (--max-tokens, or max_tokens in request_overrides), or leave it unset.",
+            .{ self.output_tokens, self.window_tokens -| self.output_tokens, self.window_tokens },
+        ) catch unreachable;
+    }
+
+    fn report(self: OutputCrowding) void {
+        var buf: [320]u8 = undefined;
+        const message = self.explain(&buf);
+        log.err("agent", "{s}", .{message});
+        model_error.explainContextWindow(message);
+    }
+};
 
 /// Per-turn context-window recovery state.
 const ContextRecoveryState = struct {
@@ -6288,7 +7026,13 @@ fn recoverContextWindowExceeded(args: RecoveryArgs) ?StopReason {
         break :blk @intCast(local_estimate);
     };
     const source: context_caps.Source = if (server_cap != null) .server_message else .observed;
-    const learn = context_caps.learnInputCap(endpoint, model, input_cap, source);
+    const basis: context_caps.Basis = if (args.numbers.input_limit != null)
+        .input_limit
+    else if (args.numbers.total_limit orelse args.numbers.unspecified_limit) |window|
+        .{ .window = .{ .tokens = window, .output_tokens = assumed_completion } }
+    else
+        .{ .observed_with = assumed_completion };
+    const learn = context_caps.learnInputCapWith(endpoint, model, input_cap, source, basis);
     const pressure = pressureFor(provider, args.model_override, null, local_estimate);
     log.warn("agent", "context window exceeded turn={d} attempt={d} model={s} server_limit={?d} server_actual={?d} input_cap={d} cap_source={s} learn={s} anchor={?d} local_estimate={d} catalog_effective={d} effective={d} auto_threshold={d}", .{
         args.turn_number,
@@ -6691,6 +7435,22 @@ fn runAutoCompactControlled(
 
     var request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
     var pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
+    var output_reserve = provider.outputReserveFor(model_override);
+    if (forced or request_tokens_before >= autoCompactThreshold(pressure)) {
+        var empty = Conversation.init(allocator);
+        defer empty.deinit();
+        const fixed_tokens = estimateNextRequestTokensOrFallback(allocator, provider, &empty, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
+        if (OutputCrowding.of(provider, model_override, pressure, fixed_tokens)) |crowding| {
+            if (crowding.refused_before or (forced and !durable_recovery)) {
+                if (abort) |signal| if (signal.isAborted()) return .aborted;
+                log.info("agent", "output limit leaves no room for input: fixed_tokens={d} cause={s}", .{ fixed_tokens, trigger_cause });
+                crowding.report();
+                return .api_error;
+            }
+            output_reserve = context_pressure_mod.requestOutputTokens(output_reserve, @intCast(@min(pressure.raw_context_window, std.math.maxInt(u32))));
+            pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
+        }
+    }
     emitContextWarningIfNeeded(backend, sess, pressure, context_warning_emitted);
     // 正常:auto=min(max(formula, 32K floor), blocking limit);micro=其下一档,不高于 auto。强制旋钮(仅测试/power-user)存在时,
     // auto/micro 一起钉到强制值——让短对话也能触发真实 summary 压缩+投影。一次 getenv,不在热路径重复读。
@@ -6722,7 +7482,7 @@ fn runAutoCompactControlled(
             log.info("agent", "microcompact: cleared={d} truncated={d} old tool_results bytes={d}->{d} keep_recent_results={d} threshold={d} cause={s}", .{ reduced.cleared, reduced.truncated, reduced.bytes_before, reduced.bytes_after, conversation_mod.DEFAULT_RECENT_TOOL_RESULTS_TO_KEEP, micro_threshold, trigger_cause });
             emitContextProjection(backend, sess, conversation, "stale_tool_result_microcompact", trigger_cause, reduced);
             request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
-            pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
+            pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
         }
     }
 
@@ -6741,7 +7501,7 @@ fn runAutoCompactControlled(
         if (conversation.compactBoundary(eff_keep_recent) <= conversation.compact_boundary) {
             if (durable_pressure) if (control) |c| c.settle(.durable_capacity, .nothing_to_compact);
             if (forced or durable_recovery) return outcome;
-            return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
+            return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
         }
         // 任务锚:进行中的任务确定性追加到摘要尾(压缩有损,闭环纪律硬保底)。
         const task_anchor: ?[]u8 = if (tasks) |ts| compact_summary.buildTaskAnchor(allocator, ts) else null;
@@ -6841,7 +7601,7 @@ fn runAutoCompactControlled(
         // PostCompact hook below has extended the summary.
         defer if (control) |c| c.settle(trigger, switch (report.outcome) {
             .compacted, .degraded => .{ .committed = conversation },
-            .no_change, .aborted, .budget, .refused => .not_committed,
+            .no_change, .aborted, .budget, .refused, .summary_failed => .not_committed,
         });
         // Persist metered usage before the diagnostic event. If the process is
         // hard-killed between the two complete NDJSON records, budget evidence
@@ -6874,6 +7634,10 @@ fn runAutoCompactControlled(
                 compact_lifecycle_outcome = "refused";
                 return .refused;
             },
+            .summary_failed => {
+                compact_lifecycle_outcome = "summary_failed";
+                return .api_error;
+            },
             .no_change => {
                 if (compact_with == null and report.summary_request != null) {
                     if (summary_reserve_tokens) |reserve|
@@ -6883,7 +7647,7 @@ fn runAutoCompactControlled(
                 log.warn("agent", "auto-compact skipped: summary savings below {d}% before_tokens={d} after_tokens={d} summary_reserve_tokens={d} paid_request={} cause={s}", .{ COMPACT_MIN_SAVED_PERCENT, report.before_tokens, report.after_tokens, active_reserve, report.summary_request != null, trigger_cause });
                 compact_lifecycle_outcome = "no_change";
                 if (forced or durable_recovery) return .skipped_no_savings;
-                return checkContextBlockingLimit(pressure, .skipped_no_savings, trigger_cause, abort);
+                return blockedByContext(provider, model_override, pressure, .skipped_no_savings, trigger_cause, abort);
             },
             .compacted, .degraded => {
                 compact_lifecycle_outcome = if (report.outcome == .compacted) "compacted" else "degraded";
@@ -6917,9 +7681,10 @@ fn runAutoCompactControlled(
                     .after_tokens = @intCast(report.after_tokens),
                     .cause = cause,
                 } });
+                if (report.outcome == .degraded) emitSummaryFallbackNotice(allocator, backend, sess, report.summary_failure);
                 outcome = .compacted;
                 request_tokens_before = report.after_tokens;
-                pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
+                pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
             },
         }
     }
@@ -6939,7 +7704,7 @@ fn runAutoCompactControlled(
                 outcome = .compacted;
                 const before_block_tokens = request_tokens_before;
                 request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
-                pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
+                pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
                 log.warn("agent", "blocking-limit recovery microcompact: bytes={d}->{d} before_tokens={d} after_tokens={d} cause={s}", .{ reduced.bytes_before, reduced.bytes_after, before_block_tokens, request_tokens_before, trigger_cause });
                 // This is the same lossy operation as the earlier stale-result
                 // pressure valve.  Keep the mechanism kind stable; the trigger
@@ -6952,11 +7717,26 @@ fn runAutoCompactControlled(
     // caller is about to make is the real test, not this local model
     // (whose learned cap may be a small observed lower bound).
     if (forced and outcome == .compacted) return outcome;
-    return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
+    return blockedByContext(provider, model_override, pressure, outcome, trigger_cause, abort);
 }
 
 fn autoCompactThreshold(pressure: context_pressure_mod.ContextPressure) usize {
     return @min(@max(pressure.auto_compact_threshold, MIN_AUTO_COMPACT_THRESHOLD), pressure.blocking_limit);
+}
+
+fn blockedByContext(
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    pressure: context_pressure_mod.ContextPressure,
+    outcome: AutoCompactOutcome,
+    cause: []const u8,
+    abort: ?*const AbortSignal,
+) AutoCompactOutcome {
+    const checked = checkContextBlockingLimit(pressure, outcome, cause, abort);
+    if (checked == .api_error) {
+        if (OutputCrowding.of(provider, model_override, pressure, pressure.current_context_tokens)) |crowding| crowding.report();
+    }
+    return checked;
 }
 
 fn checkContextBlockingLimit(
@@ -8355,7 +9135,7 @@ test "auto-compact summary carries in_progress task anchor through compaction" {
     );
     try std.testing.expectEqual(AutoCompactOutcome.compacted, outcome);
 
-    // 投影:摘要存在 compact_summary(投影时作边界前一条 assistant 消息注入),不在 messages.items。
+    // 投影:摘要存在 compact_summary(投影时作边界前一条 user 消息注入),不在 messages.items。
     // 里面必须带确定性任务锚(进行中任务 + 闭合指引),completed 不进锚。
     try std.testing.expect(c.compact_summary != null);
     const summ = c.compact_summary.?;
@@ -8418,6 +9198,592 @@ const NullBackend = struct {
         return null;
     }
 };
+
+fn writeAdmission(opts: Options, pc: *const permission_mod.PermissionContext, backend: *const UiBackend) ToolAdmission {
+    return .{
+        .opts = opts,
+        .permission_ctx = pc,
+        .backend = backend,
+        .sess = .single,
+        .trace_id = [_]u8{0} ** 12,
+        .depth = 0,
+        .rid = .{ .bytes = [_]u8{'0'} ** 12 },
+        .learning_pass = false,
+        .verifier_leads = false,
+    };
+}
+
+test "a write admitted for a workspace path is refused when a directory on that path becomes a link before it runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/a");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const target = try std.fs.path.join(a, &.{ ws, "a", "authorized_keys" });
+    defer a.free(target);
+
+    var pc = permission_mod.createContext(.accept_edits, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "planted" }, .{});
+    defer a.free(input);
+    var slots = [_]tool_exec_mod.Slot{try admission.admit(.{ .id = "w1", .name = "Write", .input = input }, a)};
+    defer slots[0].deinit(a);
+    try std.testing.expect(slots[0].decision == .run);
+
+    try tmp.dir.deleteTree(io, "ws/a");
+    try tmp.dir.symLink(io, outside, "ws/a", .{ .is_directory = true });
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    try std.testing.expect(slots[0].is_error);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/authorized_keys", .{}));
+}
+
+test "a write admitted through a link whose target does not exist is denied, not asked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const missing = try std.fs.path.join(a, &.{ root, "missing.txt" });
+    defer a.free(missing);
+    try tmp.dir.symLink(io, missing, "ws/ghost.txt", .{});
+    const ghost = try std.fs.path.join(a, &.{ ws, "ghost.txt" });
+    defer a.free(ghost);
+
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    for ([_]@import("metacodes-guard").permission.mode.Mode{ .default, .accept_edits, .bypass_permissions }) |mode| {
+        var pc = permission_mod.createContext(mode, a);
+        pc.no_interactive_prompt = true;
+        pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+        const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+        const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = ghost, .content = "x" }, .{});
+        defer a.free(input);
+        var slot = try admission.admit(.{ .id = "g", .name = "Write", .input = input }, a);
+        defer slot.deinit(a);
+        try std.testing.expect(slot.decision == .denied);
+        try std.testing.expect(std.mem.indexOf(u8, slot.content.?, "denied by permission rule or permission mode") != null);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing.txt", .{}));
+}
+
+const MovingRoot = struct {
+    root: []const u8,
+
+    fn current(raw: *anyopaque) []const u8 {
+        const self: *MovingRoot = @ptrCast(@alignCast(raw));
+        return self.root;
+    }
+};
+
+const MovedRootCall = struct { name: []const u8, input: []const u8 };
+
+fn runAfterRootMove(
+    a: std.mem.Allocator,
+    pc: *permission_mod.PermissionContext,
+    moving: *MovingRoot,
+    new_root: []const u8,
+    calls: []const MovedRootCall,
+    slots: []tool_exec_mod.Slot,
+) !usize {
+    pc.no_interactive_prompt = true;
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const host = tools_mod.HostServices{ .ctx = @ptrCast(moving), .workingRootFn = MovingRoot.current };
+    const admission = writeAdmission(.{ .cwd_abs = moving.root, .resolve_relative_paths = true, .host_services = host }, pc, &backend);
+    var admitted: usize = 0;
+    errdefer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    for (calls, 0..) |call, i| {
+        slots[i] = try admission.admit(.{ .id = "m", .name = call.name, .input = call.input }, a);
+        admitted += 1;
+    }
+    moving.root = new_root;
+    pc.match_ctx.cwd = new_root;
+    pc.match_ctx.project_root = new_root;
+    var readmission = RootChangeReadmission{ .admission = &admission, .allocator = a };
+    const ctx = tools_mod.ToolContext{
+        .allocator = a,
+        .permission_ctx = pc,
+        .cwd_abs = new_root,
+        .resolve_relative_paths = true,
+        .host_services = host,
+        .readmit = .{ .ctx = @ptrCast(&readmission), .readmitFn = RootChangeReadmission.readmit },
+    };
+    for (slots[0..admitted]) |*slot| try tool_exec_mod.executeSlots(slot[0..1], &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    return admitted;
+}
+
+const moved_root_notebook =
+    \\{"cells":[{"cell_type":"code","id":"c1","metadata":{},"source":"x = 1","outputs":[],"execution_count":null}],"metadata":{"language_info":{"name":"python"}},"nbformat":4,"nbformat_minor":5}
+;
+
+fn movedRootCalls(a: std.mem.Allocator, prefix: []const u8) ![4]MovedRootCall {
+    const written = try std.fs.path.join(a, &.{ prefix, "written.txt" });
+    defer a.free(written);
+    const edited = try std.fs.path.join(a, &.{ prefix, "edited.txt" });
+    defer a.free(edited);
+    const book = try std.fs.path.join(a, &.{ prefix, "book.ipynb" });
+    defer a.free(book);
+    const patched = try std.fs.path.join(a, &.{ prefix, "patched.txt" });
+    defer a.free(patched);
+    const patch = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Add File: {s}\n+patched\n*** End Patch\n", .{patched});
+    defer a.free(patch);
+    return .{
+        .{ .name = "Write", .input = try std.json.Stringify.valueAlloc(a, .{ .file_path = written, .content = "written" }, .{}) },
+        .{ .name = "Edit", .input = try std.json.Stringify.valueAlloc(a, .{ .file_path = edited, .old_string = "before", .new_string = "after" }, .{}) },
+        .{ .name = "NotebookEdit", .input = try std.json.Stringify.valueAlloc(a, .{ .notebook_path = book, .cell_id = "c1", .new_source = "x = 2" }, .{}) },
+        .{ .name = "ApplyPatch", .input = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{}) },
+    };
+}
+
+fn freeMovedRootCalls(a: std.mem.Allocator, calls: []const MovedRootCall) void {
+    for (calls) |call| a.free(call.input);
+}
+
+fn seedMovedRootFiles(dir: std.Io.Dir, io: std.Io, sub: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    try dir.createDirPath(io, sub);
+    try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/edited.txt", .{sub}), .data = "before\n" });
+    try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/book.ipynb", .{sub}), .data = moved_root_notebook });
+}
+
+test "writes admitted before the working root moves are checked again and land under the new root" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try seedMovedRootFiles(tmp.dir, io, "ws/checkout");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var moving = MovingRoot{ .root = ws };
+    const calls = try movedRootCalls(a, "");
+    defer freeMovedRootCalls(a, &calls);
+    var slots: [calls.len]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &calls, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    for (slots[0..admitted]) |slot| {
+        std.testing.expect(!slot.is_error) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ slot.name, slot.content orelse "" });
+            return err;
+        };
+    }
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("written", try tmp.dir.readFile(io, "ws/checkout/written.txt", &buf));
+    try std.testing.expectEqualStrings("after\n", try tmp.dir.readFile(io, "ws/checkout/edited.txt", &buf));
+    try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFile(io, "ws/checkout/book.ipynb", &buf), "x = 2") != null);
+    try std.testing.expectEqualStrings("patched\n", try tmp.dir.readFile(io, "ws/checkout/patched.txt", &buf));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/written.txt", .{}));
+}
+
+const WorktreeHost = struct {
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root_len: usize = 0,
+    pc: *permission_mod.PermissionContext,
+
+    fn current(raw: *anyopaque) []const u8 {
+        const self: *WorktreeHost = @ptrCast(@alignCast(raw));
+        return self.root_buf[0..self.root_len];
+    }
+
+    fn push(raw: *anyopaque, wt_path: []const u8, _: []const u8) anyerror!void {
+        const self: *WorktreeHost = @ptrCast(@alignCast(raw));
+        @memcpy(self.root_buf[0..wt_path.len], wt_path);
+        self.root_len = wt_path.len;
+        self.pc.match_ctx.cwd = self.root_buf[0..self.root_len];
+        self.pc.match_ctx.project_root = self.root_buf[0..self.root_len];
+    }
+
+    fn pop(_: *anyopaque, _: std.mem.Allocator) anyerror!?@import("../tools/worktree.zig").WorktreeEntry {
+        return null;
+    }
+};
+
+test "a write later in the same batch as EnterWorktree is checked again and lands in the worktree" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.no_interactive_prompt = true;
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var wt = WorktreeHost{ .pc = &pc };
+    try WorktreeHost.push(@ptrCast(&wt), ws, ws);
+    const host = tools_mod.HostServices{
+        .ctx = @ptrCast(&wt),
+        .worktree_scope = .session,
+        .worktreePushFn = WorktreeHost.push,
+        .worktreePopFn = WorktreeHost.pop,
+        .workingRootFn = WorktreeHost.current,
+    };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true, .host_services = host }, &pc, &backend);
+    var slots: [2]tool_exec_mod.Slot = undefined;
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    const enter_input = try std.json.Stringify.valueAlloc(a, .{ .path = checkout }, .{});
+    defer a.free(enter_input);
+    slots[0] = try admission.admit(.{ .id = "e", .name = "EnterWorktree", .input = enter_input }, a);
+    defer slots[0].deinit(a);
+    slots[1] = try admission.admit(.{ .id = "w", .name = "Write", .input = "{\"file_path\":\"inside.txt\",\"content\":\"inside\"}" }, a);
+    defer slots[1].deinit(a);
+    var readmission = RootChangeReadmission{ .admission = &admission, .allocator = a };
+    const ctx = tools_mod.ToolContext{
+        .allocator = a,
+        .permission_ctx = &pc,
+        .cwd_abs = ws,
+        .resolve_relative_paths = true,
+        .host_services = host,
+        .readmit = .{ .ctx = @ptrCast(&readmission), .readmitFn = RootChangeReadmission.readmit },
+    };
+    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    for (slots) |slot| {
+        std.testing.expect(!slot.is_error) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ slot.name, slot.content orelse "" });
+            return err;
+        };
+    }
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("inside", try tmp.dir.readFile(io, "ws/checkout/inside.txt", &buf));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/inside.txt", .{}));
+}
+
+test "after the working root moves, a write through a link under the new root that leads outside is not written without asking" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |entering| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "ws/checkout");
+        try seedMovedRootFiles(tmp.dir, io, "outside");
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+        const ws = try std.fs.path.join(a, &.{ root, "ws" });
+        defer a.free(ws);
+        const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+        defer a.free(checkout);
+        const outside = try std.fs.path.join(a, &.{ root, "outside" });
+        defer a.free(outside);
+        const new_root = if (entering) checkout else ws;
+        const old_root = if (entering) ws else checkout;
+        try tmp.dir.symLink(io, outside, if (entering) "ws/checkout/out" else "ws/out", .{ .is_directory = true });
+        var pc = permission_mod.createContext(.accept_edits, a);
+        pc.match_ctx = .{ .cwd = old_root, .project_root = old_root, .alloc = a };
+        var moving = MovingRoot{ .root = old_root };
+        const calls = try movedRootCalls(a, "out");
+        defer freeMovedRootCalls(a, &calls);
+        var slots: [calls.len]tool_exec_mod.Slot = undefined;
+        const admitted = try runAfterRootMove(a, &pc, &moving, new_root, &calls, &slots);
+        defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+        for (slots[0..admitted]) |slot| {
+            std.testing.expect(slot.is_error) catch |err| {
+                std.debug.print("entering={} {s} ran: {s}\n", .{ entering, slot.name, slot.content orelse "" });
+                return err;
+            };
+        }
+        var buf: [256]u8 = undefined;
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/written.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/patched.txt", .{}));
+        try std.testing.expectEqualStrings("before\n", try tmp.dir.readFile(io, "outside/edited.txt", &buf));
+        try std.testing.expectEqualStrings(moved_root_notebook, try tmp.dir.readFile(io, "outside/book.ipynb", &buf));
+    }
+}
+
+test "after the working root moves, a protected path reached under the new root is not written without asking" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    try tmp.dir.createDirPath(io, "home/.ssh");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    const ssh = try std.fs.path.join(a, &.{ root, "home", ".ssh" });
+    defer a.free(ssh);
+    try tmp.dir.symLink(io, ssh, "ws/checkout/keys", .{ .is_directory = true });
+    var pc = permission_mod.createContext(.accept_edits, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var moving = MovingRoot{ .root = ws };
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "keys/authorized_keys", .content = "planted" }, .{});
+    defer a.free(input);
+    var slots: [1]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "Write", .input = input }}, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    try std.testing.expect(slots[0].is_error);
+    try std.testing.expect(std.mem.indexOf(u8, slots[0].content.?, "working directory changed") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "home/.ssh/authorized_keys", .{}));
+}
+
+const CountingHostDecision = struct {
+    answers: []const ?@import("metacodes-guard").permission.decision.Decision,
+    calls: usize = 0,
+    calls_for_id: usize = 0,
+    prompts: usize = 0,
+
+    fn decide(raw: *anyopaque, _: []const u8, _: []const u8, _: @import("metacodes-guard").permission.decision.ImportedDecision) ?@import("metacodes-guard").permission.decision.Decision {
+        const self: *CountingHostDecision = @ptrCast(@alignCast(raw));
+        return self.answer();
+    }
+
+    fn decideCall(raw: *anyopaque, tool_call_id: []const u8, _: []const u8, _: []const u8, _: @import("metacodes-guard").permission.decision.ImportedDecision) ?@import("metacodes-guard").permission.decision.Decision {
+        const self: *CountingHostDecision = @ptrCast(@alignCast(raw));
+        if (std.mem.eql(u8, tool_call_id, "m")) self.calls_for_id += 1;
+        return self.answer();
+    }
+
+    fn answer(self: *CountingHostDecision) ?@import("metacodes-guard").permission.decision.Decision {
+        const index = @min(self.calls, self.answers.len - 1);
+        self.calls += 1;
+        return self.answers[index];
+    }
+
+    fn request(raw: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId, _: std.mem.Allocator, _: *const @import("metacodes-guard").core.protocol.ui_request.UiRequest, _: *@import("metacodes-guard").core.protocol.ui_request.UiResponse) anyerror!@import("metacodes-guard").core.protocol.ui_request.RequestOutcome {
+        const self: *CountingHostDecision = @ptrCast(@alignCast(raw));
+        self.prompts += 1;
+        return .unavailable;
+    }
+};
+
+fn hostDecisionAfterRootMove(a: std.mem.Allocator, host: *CountingHostDecision) !struct { ran: bool, content: []u8, written: bool } {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    var pc = permission_mod.createContext(.default, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    pc.decision_override = .{ .ctx = @ptrCast(host), .decideFn = CountingHostDecision.decide, .decideCallFn = CountingHostDecision.decideCall };
+    pc.ui_requester = .{ .ctx = @ptrCast(host), .requestFn = CountingHostDecision.request };
+    var moving = MovingRoot{ .root = ws };
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "notes.txt", .content = "x" }, .{});
+    defer a.free(input);
+    var slots: [1]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "Write", .input = input }}, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    var written = true;
+    tmp.dir.access(io, "ws/checkout/notes.txt", .{}) catch {
+        written = false;
+    };
+    return .{ .ran = !slots[0].is_error, .content = try a.dupe(u8, slots[0].content orelse ""), .written = written };
+}
+
+test "after the working root moves, the host decides the call again under its id and its last answer counts" {
+    const a = std.testing.allocator;
+    var host = CountingHostDecision{ .answers = &.{.allow} };
+    const outcome = try hostDecisionAfterRootMove(a, &host);
+    defer a.free(outcome.content);
+    try std.testing.expect(outcome.ran);
+    try std.testing.expect(outcome.written);
+    try std.testing.expectEqual(@as(usize, 2), host.calls_for_id);
+    try std.testing.expectEqual(@as(usize, 0), host.prompts);
+}
+
+test "after the working root moves, an earlier host allow is not carried over when the host now asks" {
+    const a = std.testing.allocator;
+    var host = CountingHostDecision{ .answers = &.{ .allow, .ask } };
+    const outcome = try hostDecisionAfterRootMove(a, &host);
+    defer a.free(outcome.content);
+    try std.testing.expect(!outcome.ran);
+    try std.testing.expect(!outcome.written);
+    try std.testing.expectEqual(@as(usize, 2), host.calls_for_id);
+    try std.testing.expectEqual(@as(usize, 1), host.prompts);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.content, "working directory changed") != null);
+}
+
+test "an ApplyPatch allowed under the old root is decided again when its target leads outside through a link under the new root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    try tmp.dir.symLink(io, outside, "ws/checkout/out", .{ .is_directory = true });
+    var host = CountingHostDecision{ .answers = &.{ .allow, .ask } };
+    var pc = permission_mod.createContext(.default, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    pc.decision_override = .{ .ctx = @ptrCast(&host), .decideFn = CountingHostDecision.decide, .decideCallFn = CountingHostDecision.decideCall };
+    pc.ui_requester = .{ .ctx = @ptrCast(&host), .requestFn = CountingHostDecision.request };
+    var moving = MovingRoot{ .root = ws };
+    const input = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Add File: out/patched.txt\n+planted\n*** End Patch\n" }, .{});
+    defer a.free(input);
+    var slots: [1]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "ApplyPatch", .input = input }}, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    try std.testing.expect(slots[0].is_error);
+    try std.testing.expectEqual(@as(usize, 2), host.calls_for_id);
+    try std.testing.expectEqual(@as(usize, 1), host.prompts);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/patched.txt", .{}));
+}
+
+test "after the working root moves, a deny rule still refuses the write in bypass mode" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    const rule_path = try a.dupe(u8, checkout);
+    defer a.free(rule_path);
+    for (rule_path) |*c| if (c.* == '\\') {
+        c.* = '/';
+    };
+    const deny_rule = if (@import("builtin").os.tag == .windows)
+        try std.fmt.allocPrint(a, "Write(//{s}/**)", .{rule_path})
+    else
+        try std.fmt.allocPrint(a, "Write(/{s}/**)", .{rule_path});
+    defer a.free(deny_rule);
+    var rules = try settings_mod.buildRuleSet(a, .{ .deny = &.{deny_rule} }, .{});
+    defer rules.deinit();
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.settings = &rules;
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var moving = MovingRoot{ .root = ws };
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "secret.txt", .content = "x" }, .{});
+    defer a.free(input);
+    const patch_input = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Add File: patched-secret.txt\n+x\n*** End Patch\n" }, .{});
+    defer a.free(patch_input);
+    var slots: [2]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{ .{ .name = "Write", .input = input }, .{ .name = "ApplyPatch", .input = patch_input } }, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    try std.testing.expect(slots[0].decision == .denied);
+    try std.testing.expect(slots[1].is_error);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/checkout/secret.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/checkout/patched-secret.txt", .{}));
+}
+
+test "a write admitted through a link that points inside the workspace still lands at the link's target" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/real.txt", .data = "old" });
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, "real.txt", "ws/alias.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const alias = try std.fs.path.join(a, &.{ ws, "alias.txt" });
+    defer a.free(alias);
+
+    var pc = permission_mod.createContext(.accept_edits, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = alias, .content = "new" }, .{});
+    defer a.free(input);
+    var slots = [_]tool_exec_mod.Slot{try admission.admit(.{ .id = "w2", .name = "Write", .input = input }, a)};
+    defer slots[0].deinit(a);
+    try std.testing.expect(slots[0].decision == .run);
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    try std.testing.expect(!slots[0].is_error);
+    var real_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "ws/real.txt", &real_buf));
+}
+
+test "an ApplyPatch admitted for workspace paths is refused when a directory on those paths becomes a link before it runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/a");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/a/victim.txt", .data = "workspace copy\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/victim.txt", .data = "keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+    const patches = [_][]const u8{
+        "*** Begin Patch\n*** Add File: a/tool\n+planted\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: a/victim.txt\n*** End Patch\n",
+    };
+    var slots: [patches.len]tool_exec_mod.Slot = undefined;
+    var admitted: usize = 0;
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    for (patches, 0..) |patch, i| {
+        const input = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+        defer a.free(input);
+        slots[i] = try admission.admit(.{ .id = "p", .name = "ApplyPatch", .input = input }, a);
+        admitted += 1;
+        try std.testing.expect(slots[i].decision == .run);
+    }
+
+    try tmp.dir.deleteTree(io, "ws/a");
+    try tmp.dir.symLink(io, outside, "ws/a", .{ .is_directory = true });
+    const ctx = tools_mod.ToolContext{ .allocator = a, .permission_ctx = &pc, .cwd_abs = ws, .resolve_relative_paths = true };
+    for (slots[0..admitted]) |*slot| {
+        try tool_exec_mod.executeSlots(slot[0..1], &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+        try std.testing.expect(slot.is_error);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/tool", .{}));
+    var keep_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep\n", try tmp.dir.readFile(io, "outside/victim.txt", &keep_buf));
+}
 
 test "issue #430: a compaction control sees every attempt and its refusal keeps the Conversation" {
     const a = std.testing.allocator;
@@ -8591,9 +9957,9 @@ test "auto-compact 触发 PreCompact + PostCompact hook(G-rest 接线,端到端)
     const pre_marker = try std.fmt.bufPrintZ(&marker_buf, "{s}/precompact-fired.marker", .{root_buf[0..root_len]});
     const pre_cmd = try std.fmt.allocPrint(a, "touch -- {s}", .{pre_marker});
     defer a.free(pre_cmd);
-    const pre_cmds = [_][]const u8{pre_cmd};
+    const pre_cmds = [_]hooks_mod.HookCommand{.{ .command = pre_cmd }};
     const pre_entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &pre_cmds }};
-    const post_cmds = [_][]const u8{"echo '{\"additionalContext\":\"ACTIVE_SKILL_REINJECTED\"}'"};
+    const post_cmds = [_]hooks_mod.HookCommand{.{ .command = "echo '{\"additionalContext\":\"ACTIVE_SKILL_REINJECTED\"}'" }};
     const post_entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &post_cmds }};
     const hs = hooks_mod.HookSet{ .pre_tool_use = &.{}, .pre_compact = &pre_entries, .post_compact = &post_entries, .allocator = a };
 
@@ -8622,7 +9988,7 @@ test "fireStopHook:顶层触发 + 传入 last_message;subagent(depth!=0)不触�
     pfs.unlinkPath(marker.ptr) catch {};
     const hook_cmd = try std.fmt.allocPrint(a, "cat > {s}", .{marker});
     defer a.free(hook_cmd);
-    const cmds = [_][]const u8{hook_cmd};
+    const cmds = [_]hooks_mod.HookCommand{.{ .command = hook_cmd }};
     const entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const hs = hooks_mod.HookSet{ .pre_tool_use = &.{}, .stop = &entries, .allocator = a };
 
@@ -9150,6 +10516,35 @@ test "buildEffectiveToolSet hides deferred tools for compact estimate" {
     defer effective.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), effective.defs.len);
     try std.testing.expectEqualStrings("Read", effective.defs[0].name);
+}
+
+test "input room: deferred tools the request leaves out do not shrink the room a message has" {
+    const a = std.testing.allocator;
+    const description = "deferred tool description " ** 1024;
+    const deferred = [_]json_mod.ToolDefinition{
+        .{ .name = "Read", .description = "Read file contents", .input_schema = .{} },
+        .{ .name = "mcp__a__one", .description = description, .input_schema = .{}, .deferred = true },
+        .{ .name = "mcp__a__two", .description = description, .input_schema = .{}, .deferred = true },
+        .{ .name = "mcp__a__three", .description = description, .input_schema = .{}, .deferred = true },
+    };
+    const sent = [_]json_mod.ToolDefinition{deferred[0]};
+    var state = TestProviderState{ .max_input_tokens = 60_000 };
+    const provider = testProvider(&state);
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+
+    const hidden = inputRoom(a, provider, null, "system", .{ .defs = &deferred, .hide_deferred_tools = true, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    const only_sent = inputRoom(a, provider, null, "system", .{ .defs = &sent, .hide_deferred_tools = true, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    const shown = inputRoom(a, provider, null, "system", .{ .defs = &deferred, .hide_deferred_tools = false, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(only_sent.fixed_tokens, hidden.fixed_tokens);
+    try std.testing.expect(shown.fixed_tokens >= hidden.fixed_tokens + 3 * Conversation.estimateTokens(description));
+
+    const fitting = hidden.tokens() - 1;
+    try std.testing.expect(fitting >= shown.tokens());
+    try std.testing.expectEqual(@as(?InputOverflow, null), inputOverflow(hidden, &conversation, fitting));
+    const left_out = inputOverflow(hidden, &conversation, hidden.tokens()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(InputOverflow.Kind.message, left_out.kind);
+    try std.testing.expectEqual(hidden.tokens(), left_out.limit_tokens);
 }
 
 test "buildEffectiveToolSet applies an execution policy before provider exposure" {
@@ -10608,4 +12003,990 @@ test "usage anchor: truncating a post-anchor tool_result keeps the anchor (glm �
     const cleared = result_projection.microcompactToolResultsByRecentResults(&c, 0);
     try std.testing.expectEqual(@as(usize, 1), cleared.cleared);
     try std.testing.expect(c.usageAnchor() != null);
+}
+
+test "buildApiMessages keeps leading user role and assistant thinking-first order after compaction" {
+    const a = std.testing.allocator;
+    var c = Conversation.init(a);
+    defer c.deinit();
+
+    try c.appendText(.user, "initial prompt");
+    const asst_blocks = try a.alloc(msg.Block, 2);
+    asst_blocks[0] = .{ .thinking = try a.dupe(u8, "step-by-step thought") };
+    asst_blocks[1] = .{ .tool_use = .{
+        .id = try a.dupe(u8, "call_1"),
+        .name = try a.dupe(u8, "Read"),
+        .input = try a.dupe(u8, "{\"path\":\"x\"}"),
+    } };
+    try c.append(.{ .role = .assistant, .blocks = asst_blocks });
+    const res_blocks = try a.alloc(msg.Block, 1);
+    res_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "call_1"),
+        .content = try a.dupe(u8, "contents"),
+        .is_error = false,
+    } };
+    try c.append(.{ .role = .user, .blocks = res_blocks });
+
+    // Compaction boundary lands on the assistant tool-use turn (index 1).
+    c.compact_boundary = 1;
+    c.compact_summary = try a.dupe(u8, "<context-summary>earlier context</context-summary>");
+
+    // 1. With inject_user_context == null: first message must still be .user,
+    //    and the assistant turn's .thinking block must remain at index 0.
+    {
+        var api = try buildApiMessages(&c, a, null, null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expect(api.items.len >= 3);
+        try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+        try std.testing.expectEqualStrings("<context-summary>earlier context</context-summary>", api.items[0].content[0].text);
+        try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+        try std.testing.expect(api.items[1].content[0] == .thinking);
+        try std.testing.expect(api.items[1].content[1] == .tool_use);
+    }
+
+    // 2. With inject_user_context present: summary merges with user context, NOT into assistant turn.
+    {
+        var api = try buildApiMessages(&c, a, "<system-reminder>ctx</system-reminder>", null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+        try std.testing.expectEqual(@as(usize, 2), api.items[0].content.len);
+        try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+        try std.testing.expect(api.items[1].content[0] == .thinking);
+    }
+
+    // 3. Degraded compaction (compact_summary == null) with inject_user_context == null:
+    //    still starts with a .user message instead of leading .assistant.
+    a.free(c.compact_summary.?);
+    c.compact_summary = null;
+    {
+        var api = try buildApiMessages(&c, a, null, null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+        try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+        try std.testing.expect(api.items[1].content[0] == .thinking);
+    }
+}
+
+test "issue #1731: abnormal provider stop reasons end as api_error with modelError, partial segment, and unpoisoned history" {
+    const a = std.testing.allocator;
+    const AbnormalFake = struct {
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        stop_reason: api_stream.StopReason,
+        upstream_code: []const u8,
+        sends: u32 = 0,
+        step: u8 = 0,
+        rid: log.RequestId = undefined,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            defer self.step += 1;
+            if (self.text.len > 0 and self.step == 0) {
+                return .{ .text = try self.allocator.dupe(u8, self.text) };
+            }
+            model_error.noteAbnormalStop(
+                if (self.stop_reason == .context_window_exceeded) .context_window else .unknown,
+                self.upstream_code,
+                "",
+            );
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            return state(ctx).stop_reason;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return state(ctx).rid;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.sends += 1;
+            self.step = 0;
+            self.rid = log.genRequestId();
+            model_error.noteResponseHead(200, "req_1731", null, "");
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "abnormal-stop-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    for ([_]struct { reason: api_stream.StopReason, code: []const u8, expected_cat: model_error.Category }{
+        .{ .reason = .refusal, .code = "refusal", .expected_cat = .unknown },
+        .{ .reason = .pause_turn, .code = "pause_turn", .expected_cat = .unknown },
+        .{ .reason = .content_filtered, .code = "SAFETY", .expected_cat = .unknown },
+        .{ .reason = .malformed_tool_call, .code = "MALFORMED_FUNCTION_CALL", .expected_cat = .unknown },
+        .{ .reason = .cancelled, .code = "cancelled", .expected_cat = .unknown },
+        .{ .reason = .context_window_exceeded, .code = "model_context_window_exceeded", .expected_cat = .context_window },
+    }) |case| {
+        for ([_][]const u8{ "", "Let me explain " }) |partial_text| {
+            var conversation = Conversation.init(a);
+            defer conversation.deinit();
+            try conversation.appendText(.user, "hello");
+
+            var fake = AbnormalFake{
+                .allocator = a,
+                .text = partial_text,
+                .stop_reason = case.reason,
+                .upstream_code = case.code,
+            };
+            var segments = CandidateSegments{ .allocator = a };
+            defer segments.deinit();
+            var ledger = output_semantics.Ledger.init(a);
+            defer ledger.deinit();
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const perm = permission_mod.createContext(.bypass_permissions, a);
+            var captured_err: ?model_error.Detail = null;
+
+            const result = try run(
+                &conversation,
+                fake.provider(),
+                &.{},
+                &perm,
+                .{
+                    .max_turns = 4,
+                    .colorize = false,
+                    .output_ledger = &ledger,
+                    .model_error_out = &captured_err,
+                    .requirement_ledger = true,
+                },
+                &backend,
+                a,
+            );
+
+            try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+            try std.testing.expectEqual(@as(u32, 1), fake.sends);
+            try std.testing.expectEqual(@as(u32, 1), result.turns);
+            // Partial / refused text must NOT be committed to Conversation or surfaced as finalText.
+            try std.testing.expectEqual(@as(usize, 1), conversation.len());
+            try std.testing.expect(ledger.finalText() == null);
+            try std.testing.expect(captured_err != null);
+            try std.testing.expectEqual(case.expected_cat, captured_err.?.category);
+            try std.testing.expectEqualStrings(case.code, captured_err.?.view().code.?);
+            if (partial_text.len > 0) {
+                try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, segments.dispositions.items);
+            }
+        }
+    }
+}
+
+test "a call whose arguments arrived cut is not prefetched before the stream says how it stopped" {
+    const a = std.testing.allocator;
+    const RefusedRead = struct {
+        input: []const u8,
+        done: bool = false,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            if (self.done) return null;
+            self.done = true;
+            const gpa = std.testing.allocator;
+            const id = try gpa.dupe(u8, "call_r");
+            errdefer gpa.free(id);
+            const name = try gpa.dupe(u8, "Read");
+            errdefer gpa.free(name);
+            return .{ .tool_use_start = .{ .id = id, .name = name, .input_json = try gpa.dupe(u8, self.input) } };
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(_: *anyopaque) api_stream.StopReason {
+            return .refusal;
+        }
+        fn requestId(_: *anyopaque) log.RequestId {
+            return log.genRequestId();
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "refused-read-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "r.txt", .data = "hello\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPathFile(std.testing.io, ".", &root_buf)]);
+    const path = try std.fmt.allocPrint(a, "{s}/r.txt", .{root});
+    defer a.free(path);
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(a);
+    try input.appendSlice(a, "{\"file_path\":");
+    try @import("metacodes-base").util.json.serializeString(path, &input, a);
+    try input.append(a, '}');
+    for ([_]bool{ true, false }) |whole| {
+        var conversation = Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "hello");
+        var fake = RefusedRead{ .input = if (whole) input.items else input.items[0 .. input.items.len - 1] };
+        var reads = ReadState.init(a);
+        defer reads.deinit();
+        var segments = CandidateSegments{ .allocator = a };
+        defer segments.deinit();
+        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        const result = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &reads }, &backend, a);
+        try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(whole, reads.get(path) != null);
+    }
+}
+
+const CompactionWires = struct {
+    chat: []u8,
+    responses: []u8,
+    gemini: []u8,
+    bedrock: []u8,
+    anthropic: []u8,
+
+    fn render(a: std.mem.Allocator, messages: []const types.ApiMessage) !CompactionWires {
+        const api = @import("metacodes-ai").api;
+        const chat = try api.openai_client.serializeOpenAIRequest(a, "gpt-4o", messages, null, null, null, null);
+        errdefer a.free(chat);
+        const responses = try api.openai_client.serializeOpenAIResponsesRequest(a, "gpt-5", messages, null, null, .{}, api.dialect.dialectFor(.openai, "gpt-5"));
+        errdefer a.free(responses);
+        const gemini = try api.gemini_client.serializeGeminiRequest(a, messages, null, null, null, "gemini-2.5-pro", null, null);
+        errdefer a.free(gemini);
+        var report = json_mod.SerializationReport{};
+        defer report.deinit(a);
+        const model = "us.anthropic.claude-sonnet-4-6";
+        const bedrock = try api.bedrock_client.serializeConverseRequest(a, .{
+            .model = model,
+            .messages = messages,
+            .system = null,
+            .tools = null,
+            .max_tokens = 100,
+            .dialect = api.dialect.dialectFor(.bedrock, model),
+        }, &report);
+        errdefer a.free(bedrock);
+        const anthropic = try json_mod.serializeMessagesRequest(.{ .model = "claude-sonnet-4", .max_tokens = 100, .messages = messages }, a);
+        return .{ .chat = chat, .responses = responses, .gemini = gemini, .bedrock = bedrock, .anthropic = anthropic };
+    }
+
+    fn all(self: CompactionWires) [5][]const u8 {
+        return .{ self.chat, self.responses, self.gemini, self.bedrock, self.anthropic };
+    }
+
+    fn deinit(self: CompactionWires, a: std.mem.Allocator) void {
+        for (self.all()) |wire| a.free(wire);
+    }
+};
+
+test "compacted history keeps a boundary before the next user text on every wire" {
+    const a = std.testing.allocator;
+    const marker = "[End of the compacted history. The conversation continues below.]";
+
+    var compacted = Conversation.init(a);
+    defer compacted.deinit();
+    try compacted.appendText(.user, "old question");
+    try compacted.appendText(.assistant, "old answer");
+    try compacted.appendText(.user, "NEXT-PROMPT");
+    compacted.compact_boundary = 2;
+    compacted.compact_summary = try a.dupe(u8, "SUMMARY-END");
+    for ([_]?[]const u8{ null, "<system-reminder>ctx</system-reminder>\n" }) |context| {
+        var api = try buildApiMessages(&compacted, a, context, null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expectEqual(@as(usize, 1), api.items.len);
+        const wires = try CompactionWires.render(a, api.items);
+        defer wires.deinit(a);
+        for (wires.all()) |wire| {
+            try std.testing.expect(std.mem.indexOf(u8, wire, "SUMMARY-ENDNEXT-PROMPT") == null);
+            const summary = std.mem.indexOf(u8, wire, "SUMMARY-END").?;
+            const end = std.mem.indexOf(u8, wire, marker) orelse return error.BoundaryMissing;
+            try std.testing.expect(summary < end and end < std.mem.indexOf(u8, wire, "NEXT-PROMPT").?);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, marker));
+        }
+    }
+
+    var degraded = Conversation.init(a);
+    defer degraded.deinit();
+    try degraded.appendText(.user, "old question");
+    const thinking = try a.alloc(msg.Block, 1);
+    thinking[0] = .{ .thinking = try a.dupe(u8, "only thinking") };
+    try degraded.append(.{ .role = .assistant, .blocks = thinking });
+    try degraded.appendText(.user, "NEXT-PROMPT");
+    degraded.compact_boundary = 1;
+    var note = try buildApiMessages(&degraded, a, null, null);
+    defer freeApiMessages(&note, a);
+    const note_wires = try CompactionWires.render(a, note.items);
+    defer note_wires.deinit(a);
+    for (note_wires.all()) |wire| try std.testing.expect(std.mem.indexOf(u8, wire, marker) != null);
+}
+
+test "compacted history adds no boundary without a following user text and none without compaction" {
+    const a = std.testing.allocator;
+    var plain = Conversation.init(a);
+    defer plain.deinit();
+    try plain.appendText(.user, "hello");
+    try plain.appendText(.assistant, "hi");
+    var untouched = try buildApiMessages(&plain, a, "CTX", null);
+    defer freeApiMessages(&untouched, a);
+    const wires = try CompactionWires.render(a, untouched.items);
+    defer wires.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, wires.chat, "\"messages\":[{\"role\":\"user\",\"content\":\"CTXhello\"},{\"role\":\"assistant\",\"content\":\"hi\"}]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wires.anthropic, "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"CTX\"},{\"type\":\"text\",\"text\":\"hello\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]") != null);
+
+    plain.compact_boundary = 1;
+    plain.compact_summary = try a.dupe(u8, "SUMMARY");
+    var last = try buildApiMessages(&plain, a, "CTX", null);
+    defer freeApiMessages(&last, a);
+    try std.testing.expectEqual(@as(usize, 2), last.items[0].content.len);
+    try std.testing.expectEqual(types.MessageRole.assistant, last.items[1].role);
+}
+
+fn separateOwnedCopy(a: std.mem.Allocator, parts: []const types.ApiContent) !void {
+    var messages = [_]types.ApiMessage{.{ .role = .user, .content = try a.dupe(types.ApiContent, parts) }};
+    defer a.free(messages[0].content);
+    try separateCompactedHistory(a, &messages, parts[0].text);
+    try std.testing.expectEqual(@as(usize, 3), messages[0].content.len);
+}
+
+test "compacted history boundary keeps the message owned when an allocation fails" {
+    const parts = [_]types.ApiContent{ .{ .text = "SUMMARY" }, .{ .text = "next" } };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, separateOwnedCopy, .{&parts});
+}
+const ScriptedStopFake = struct {
+    const Ev = union(enum) { text: []const u8, thinking: []const u8, reasoning: []const u8, tool: struct { id: []const u8, name: []const u8, input: []const u8 }, usage: u64 };
+    allocator: std.mem.Allocator,
+    script: []const Ev,
+    stop_reason: api_stream.StopReason,
+    sends: u32 = 0,
+    step: usize = 0,
+    leaked_fragment: bool = false,
+    rid: log.RequestId = undefined,
+    model_name: []const u8 = "deepseek-chat",
+    endpoint: []const u8 = "https://scripted.stop",
+    every_other_reply: ?Reply = null,
+    const Reply = struct { script: []const Ev, stop_reason: api_stream.StopReason };
+    fn reply(self: *const @This()) Reply {
+        if (self.every_other_reply) |other| if (self.sends % 2 == 0) return other;
+        return .{ .script = self.script, .stop_reason = self.stop_reason };
+    }
+    fn state(ctx: *anyopaque) *@This() {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+        const self = state(ctx);
+        const script = self.reply().script;
+        if (self.step >= script.len) {
+            return null;
+        }
+        defer self.step += 1;
+        const a = self.allocator;
+        return switch (script[self.step]) {
+            .text => |t| .{ .text = try a.dupe(u8, t) },
+            .thinking => |t| .{ .thinking = try a.dupe(u8, t) },
+            .reasoning => |t| .{ .reasoning_item = try a.dupe(u8, t) },
+            .usage => |n| .{ .usage = .{ .input_tokens = n, .output_tokens = 5 } },
+            .tool => |t| blk: {
+                const id = try a.dupe(u8, t.id);
+                errdefer a.free(id);
+                const name = try a.dupe(u8, t.name);
+                errdefer a.free(name);
+                break :blk .{ .tool_use_start = .{ .id = id, .name = name, .input_json = try a.dupe(u8, t.input) } };
+            },
+        };
+    }
+    fn streamDeinit(_: *anyopaque) void {}
+    fn stop(ctx: *anyopaque) api_stream.StopReason {
+        return state(ctx).reply().stop_reason;
+    }
+    fn requestId(ctx: *anyopaque) log.RequestId {
+        return state(ctx).rid;
+    }
+    fn sendStreamRetry(ctx: *anyopaque, messages: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+        const self = state(ctx);
+        self.sends += 1;
+        self.step = 0;
+        for (messages) |m| {
+            if (m.role == .assistant) self.leaked_fragment = true;
+            for (m.content) |c| if (c == .text and std.mem.indexOf(u8, c.text, "FRAGMENT") != null) {
+                self.leaked_fragment = true;
+            };
+        }
+        self.rid = log.genRequestId();
+        return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+    }
+    fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+        return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+    }
+    fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+        return error.UnexpectedTestCall;
+    }
+    fn model(ctx: *anyopaque) []const u8 {
+        return state(ctx).model_name;
+    }
+    fn maxTokens(_: *anyopaque) u32 {
+        return 16_384;
+    }
+    fn maxInputTokens(_: *anyopaque) u32 {
+        return 200_000;
+    }
+    fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+        return null;
+    }
+    fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+        return false;
+    }
+    fn endpointId(ctx: *anyopaque) []const u8 {
+        return state(ctx).endpoint;
+    }
+    fn provider(self: *@This()) provider_mod.Provider {
+        return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports, .endpointIdFn = endpointId };
+    }
+};
+
+const ScriptedStopRun = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root_len: usize = 0,
+    conversation: Conversation,
+    read_state: ReadState,
+    segments: CandidateSegments,
+    detail: ?model_error.Detail = null,
+    sends: u32 = 0,
+    max_turns: u32 = 1,
+    permission_mode: types.PermissionMode = .bypass_permissions,
+    tool_defs: []const json_mod.ToolDefinition = &.{},
+    model: []const u8 = "deepseek-chat",
+    endpoint: []const u8 = "https://scripted.stop",
+    every_other_reply: ?ScriptedStopFake.Reply = null,
+
+    fn init(self: *ScriptedStopRun) !void {
+        const a = std.testing.allocator;
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .conversation = Conversation.init(a), .read_state = ReadState.init(a), .segments = .{ .allocator = a } };
+        errdefer self.deinit();
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.txt", .data = "hello\n" });
+        self.root_len = try self.tmp.dir.realPathFile(std.testing.io, ".", &self.root_buf);
+        _ = tt.normalizeSlashes(self.root_buf[0..self.root_len]);
+        try self.conversation.appendText(.user, "write it");
+    }
+
+    fn deinit(self: *ScriptedStopRun) void {
+        self.segments.deinit();
+        self.read_state.deinit();
+        self.conversation.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn input(self: *ScriptedStopRun, arena: std.mem.Allocator, comptime format: []const u8) ![]const u8 {
+        const escaped = try std.json.Stringify.valueAlloc(arena, self.root_buf[0..self.root_len], .{});
+        return std.fmt.allocPrint(arena, format, .{escaped[1 .. escaped.len - 1]});
+    }
+
+    fn go(self: *ScriptedStopRun, stop_reason: api_stream.StopReason, script: []const ScriptedStopFake.Ev) !RunResult {
+        const a = std.testing.allocator;
+        var fake = ScriptedStopFake{ .allocator = a, .script = script, .stop_reason = stop_reason, .model_name = self.model, .endpoint = self.endpoint, .every_other_reply = self.every_other_reply };
+        const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const perm = permission_mod.createContext(self.permission_mode, a);
+        defer self.sends = fake.sends;
+        return run(&self.conversation, fake.provider(), self.tool_defs, &perm, .{ .max_turns = self.max_turns, .colorize = false, .read_state = &self.read_state, .model_error_out = &self.detail }, &backend, a);
+    }
+
+    fn wrote(self: *ScriptedStopRun) bool {
+        self.tmp.dir.access(std.testing.io, "out.txt", .{}) catch return false;
+        return true;
+    }
+
+    fn didRead(self: *ScriptedStopRun, arena: std.mem.Allocator) !bool {
+        const path = try std.fmt.allocPrint(arena, "{s}/in.txt", .{self.root_buf[0..self.root_len]});
+        return self.read_state.get(path) != null;
+    }
+};
+
+const MALFORMED_WRITE = "{{\"file_path\":\"{s}/out.txt\",\"content\":\"half\"";
+const MALFORMED_READ = "{{\"file_path\":\"{s}/in.txt\"";
+
+test "an unrecognized stop reason with malformed tool arguments runs nothing and commits nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try fixture.go(.unknown, &.{
+        .{ .text = "Writing it now." },
+        .{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena, MALFORMED_READ) } },
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE) } },
+    });
+    try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+    try std.testing.expect(!fixture.wrote());
+    try std.testing.expect(!try fixture.didRead(arena));
+    try std.testing.expectEqual(@as(u32, 1), fixture.sends);
+    try std.testing.expectEqual(@as(usize, 1), fixture.conversation.len());
+    try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, fixture.segments.dispositions.items);
+    try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
+    try std.testing.expectEqualStrings(MALFORMED_UNEXPLAINED_STOP, fixture.detail.?.view().message);
+}
+
+test "malformed tool arguments are still repaired and run when the provider said how it stopped" {
+    for ([_]api_stream.StopReason{ .tool_use, .end_turn }) |stop_reason| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const result = try fixture.go(stop_reason, &.{
+            .{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena, MALFORMED_READ) } },
+            .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE) } },
+        });
+        try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+        try std.testing.expect(fixture.wrote());
+        try std.testing.expect(try fixture.didRead(arena));
+        try std.testing.expectEqual(@as(usize, 3), fixture.conversation.len());
+    }
+}
+
+test "an unrecognized stop reason with valid tool arguments still runs the call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try fixture.go(.unknown, &.{
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE ++ "}}") } },
+    });
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expect(fixture.wrote());
+}
+
+test "a run that ends on an abnormal stop leaks nothing when any allocation fails" {
+    const script = [_]ScriptedStopFake.Ev{
+        .{ .thinking = "think" },
+        .{ .reasoning = "{\"type\":\"reasoning\",\"id\":\"r\"}" },
+        .{ .text = "text" },
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = "{\"file_path\":\"/nonexistent/x\",\"content\":\"half\"" } },
+        .{ .usage = 10 },
+    };
+    var exhausted = false;
+    for (0..4096) |fail_after| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
+        const a = failing.allocator();
+        {
+            var conversation = Conversation.init(a);
+            defer conversation.deinit();
+            try conversation.appendText(.user, "hello");
+            var segments = CandidateSegments{ .allocator = std.testing.allocator };
+            defer segments.deinit();
+            var fake = ScriptedStopFake{ .allocator = a, .script = &script, .stop_reason = .refusal };
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const perm = permission_mod.createContext(.bypass_permissions, a);
+            failing.fail_index = failing.alloc_index + fail_after;
+            if (run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .stream_retry_backoff_ms = 0 }, &backend, a)) |result| {
+                try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+            for (conversation.messages.items) |message| try std.testing.expect(message.role == .user);
+            exhausted = !failing.has_induced_failure;
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (exhausted) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn projectCompacted(a: std.mem.Allocator, conversation: *const Conversation) !void {
+    var api = try buildApiMessages(conversation, a, "CTX", "SYNTHETIC");
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+}
+
+test "a restored summary that leads as an assistant message is sent exactly as the live compaction sends it" {
+    const a = std.testing.allocator;
+    const summaries = [_][]u8{
+        try @import("compact_summary.zig").applySummaryPrefix(a, "SUMMARY-END"),
+        try a.dupe(u8, "Earlier conversation was compacted without a model summary. Only the user's own requests survive, verbatim:\n[1] first"),
+    };
+    defer for (summaries) |summary| a.free(summary);
+    for (summaries) |summary| for ([_]?[]const u8{ null, "CTX" }) |context| for ([_]bool{ false, true }) |answer_first| {
+        var live = Conversation.init(a);
+        defer live.deinit();
+        try live.appendText(.user, "old question");
+        live.compact_boundary = 1;
+        live.compact_summary = try a.dupe(u8, summary);
+        var restored = Conversation.init(a);
+        defer restored.deinit();
+        try restored.appendText(.assistant, summary);
+        for ([_]*Conversation{ &live, &restored }) |conversation| {
+            if (answer_first) try conversation.appendText(.assistant, "answer");
+            try conversation.appendText(.user, "NEXT-PROMPT");
+        }
+
+        var live_api = try buildApiMessages(&live, a, context, null);
+        defer freeApiMessages(&live_api, a);
+        var restored_api = try buildApiMessages(&restored, a, context, null);
+        defer freeApiMessages(&restored_api, a);
+        const live_wires = try CompactionWires.render(a, live_api.items);
+        defer live_wires.deinit(a);
+        const restored_wires = try CompactionWires.render(a, restored_api.items);
+        defer restored_wires.deinit(a);
+        for (live_wires.all(), restored_wires.all()) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqual(types.MessageRole.user, restored_api.items[0].role);
+        try std.testing.expectEqual(msg.Role.assistant, restored.messages.items[0].role);
+    };
+}
+
+test "an ordinary leading assistant message keeps its role" {
+    const a = std.testing.allocator;
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.assistant, "Hello, how can I help?");
+    try conversation.appendText(.user, "hi");
+    var api = try buildApiMessages(&conversation, a, null, null);
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(types.MessageRole.assistant, api.items[0].role);
+    try std.testing.expectEqual(@as(usize, 1), api.items[1].content.len);
+}
+
+test "compacted history still leads with a user message after an orphan tool result is stripped" {
+    const a = std.testing.allocator;
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "old question");
+    const results = try a.alloc(msg.Block, 1);
+    results[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "gone"), .content = try a.dupe(u8, "late"), .is_error = false } };
+    try conversation.append(.{ .role = .user, .blocks = results });
+    conversation.compact_boundary = 1;
+    {
+        var alone = try buildApiMessages(&conversation, a, null, null);
+        defer freeApiMessages(&alone, a);
+        try std.testing.expectEqual(@as(usize, 1), alone.items.len);
+        try std.testing.expectEqualStrings(COMPACTED_HISTORY_NOTE, alone.items[0].content[0].text);
+    }
+    try conversation.appendText(.assistant, "answer");
+    try conversation.appendText(.user, "next");
+    var api = try buildApiMessages(&conversation, a, null, null);
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(@as(usize, 3), api.items.len);
+    try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+    try std.testing.expectEqualStrings(COMPACTED_HISTORY_NOTE, api.items[0].content[0].text);
+    try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+}
+
+test "projecting compacted history releases everything when an allocation fails" {
+    const a = std.testing.allocator;
+    var with_summary = Conversation.init(a);
+    defer with_summary.deinit();
+    try with_summary.appendText(.user, "old question");
+    try with_summary.appendText(.assistant, "old answer");
+    try with_summary.appendText(.user, "next");
+    with_summary.compact_boundary = 2;
+    with_summary.compact_summary = try a.dupe(u8, "SUMMARY");
+    try std.testing.checkAllAllocationFailures(a, projectCompacted, .{&with_summary});
+}
+
+test "a signed reasoning item goes with the turn when an unrecognized stop meets malformed arguments, and stays with a kept one" {
+    const signed = "{\"anthropic_messages\":{\"prefix\":\"p\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"SIG\"}]}}";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ true, false }) |malformed| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const cut = try fixture.input(arena, MALFORMED_READ);
+        const input = if (malformed) cut else try std.mem.concat(arena, u8, &.{ cut, "}" });
+        _ = try fixture.go(.unknown, &.{
+            .{ .tool = .{ .id = "call_r", .name = "Read", .input = input } },
+            .{ .reasoning = signed },
+        });
+        var kept: usize = 0;
+        for (fixture.conversation.messages.items) |m| for (m.blocks) |block| {
+            if (block == .reasoning_item) kept += 1;
+        };
+        try std.testing.expectEqual(@as(usize, @intFromBool(!malformed)), kept);
+        if (malformed) try std.testing.expectEqual(@as(usize, 1), fixture.conversation.len());
+    }
+}
+
+const WRITE_TOOL = [_]json_mod.ToolDefinition{.{ .name = "Write", .description = "", .input_schema = .{ .required = &.{ "file_path", "content" } } }};
+const LEAKED_WRITE = "Write it.</think>\n\n" ++ LEAKED_WRITE_CALL;
+const LEAKED_WRITE_CALL = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Write\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">{s}/out.txt</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">whole</｜DSML｜ parameter>";
+
+test "a tool call leaked into the reasoning runs as a real call and leaves the reasoning" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.tool_defs = &WRITE_TOOL;
+    const result = try fixture.go(.end_turn, &.{
+        .{ .thinking = try fixture.input(arena_state.allocator(), LEAKED_WRITE) },
+        .{ .reasoning = "{\"signature\":\"covers the leak\"}" },
+    });
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expect(fixture.wrote());
+    try std.testing.expectEqual(@as(usize, 3), fixture.conversation.len());
+    const reply = fixture.conversation.messages.items[1].blocks;
+    try std.testing.expectEqual(@as(usize, 2), reply.len);
+    try std.testing.expectEqualStrings("Write it.", reply[0].thinking);
+    try std.testing.expectEqualStrings("Write", reply[1].tool_use.name);
+}
+
+test "a tool call leaked into the answer runs as a real call and leaves the answer" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.tool_defs = &WRITE_TOOL;
+    const signed = "{\"signature\":\"covers the reasoning\"}";
+    const result = try fixture.go(.end_turn, &.{
+        .{ .thinking = "Need a file." },
+        .{ .reasoning = signed },
+        .{ .text = "Writing it.\n\n" },
+        .{ .text = try fixture.input(arena_state.allocator(), LEAKED_WRITE_CALL) },
+    });
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expect(fixture.wrote());
+    const reply = fixture.conversation.messages.items[1].blocks;
+    try std.testing.expectEqual(@as(usize, 4), reply.len);
+    try std.testing.expectEqualStrings(signed, reply[0].reasoning_item.json);
+    try std.testing.expectEqualStrings("Need a file.", reply[1].thinking);
+    try std.testing.expectEqualStrings("Writing it.", reply[2].text);
+    try std.testing.expectEqualStrings("Write", reply[3].tool_use.name);
+}
+
+test "a leaked tool call is still subject to the permission mode" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.permission_mode = .dont_ask;
+        const arena = arena_state.allocator();
+        _ = try fixture.go(.end_turn, &.{switch (place) {
+            .reasoning => .{ .thinking = try fixture.input(arena, LEAKED_WRITE) },
+            .answer => .{ .text = try fixture.input(arena, LEAKED_WRITE_CALL) },
+        }});
+        try std.testing.expect(!fixture.wrote());
+        try std.testing.expect(fixture.conversation.messages.items[2].blocks[0].tool_result.is_error);
+    }
+}
+
+test "a leaked tool call that cannot be recovered is asked for again and then stops the run" {
+    const fragment = "import numpy\nPY</｜DSML｜ parameter>";
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.max_turns = 10;
+        const result = try fixture.go(.end_turn, &.{switch (place) {
+            .reasoning => .{ .thinking = fragment },
+            .answer => .{ .text = fragment },
+        }});
+        try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+        const request = fixture.conversation.messages.items[2].blocks;
+        try std.testing.expectEqualStrings(RESEND_LEAKED_TOOL_CALL, request[request.len - 1].text);
+        try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
+        try std.testing.expectEqualStrings(LEAKED_TOOL_CALLS_EXHAUSTED, fixture.detail.?.view().message);
+    }
+}
+
+const OTHER_MODELS = [_][]const u8{ "scripted-stop-fake", "claude-opus-5-6", "gpt-6-astra" };
+
+test "a complete call written into the answer stays ordinary text unless the model is DeepSeek" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (OTHER_MODELS) |model| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.max_turns = 10;
+        fixture.model = model;
+        const written = try fixture.input(arena_state.allocator(), "Writing it.\n\n" ++ LEAKED_WRITE_CALL);
+        const result = try fixture.go(.end_turn, &.{.{ .text = written }});
+        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+        try std.testing.expect(!fixture.wrote());
+        try std.testing.expectEqual(@as(u32, 1), fixture.sends);
+        try std.testing.expectEqual(@as(usize, 2), fixture.conversation.len());
+        const reply = fixture.conversation.messages.items[1].blocks;
+        try std.testing.expectEqual(@as(usize, 1), reply.len);
+        try std.testing.expectEqualStrings(written, reply[0].text);
+    }
+}
+
+test "an incomplete call written into the answer stays ordinary text unless the model is DeepSeek" {
+    const fragment = "import numpy\nPY</｜DSML｜ parameter>";
+    for (OTHER_MODELS) |model| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.max_turns = 10;
+        fixture.model = model;
+        const result = try fixture.go(.end_turn, &.{.{ .text = fragment }});
+        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(@as(u32, 1), fixture.sends);
+        try std.testing.expect(fixture.detail == null);
+        try std.testing.expectEqual(@as(usize, 2), fixture.conversation.len());
+        try std.testing.expectEqualStrings(fragment, fixture.conversation.messages.items[1].blocks[0].text);
+    }
+}
+
+test "a call written into the reasoning is recovered whatever the model is called" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (OTHER_MODELS) |model| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.model = model;
+        _ = try fixture.go(.end_turn, &.{.{ .thinking = try fixture.input(arena_state.allocator(), LEAKED_WRITE) }});
+        try std.testing.expect(fixture.wrote());
+    }
+}
+
+test "a call written into the answer runs when the model or its endpoint is DeepSeek" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const Route = struct { model: []const u8, endpoint: []const u8 };
+    for ([_]Route{
+        .{ .model = "deepseek-chat", .endpoint = "https://scripted.stop" },
+        .{ .model = "DeepSeek-V4.1-Flash-1017", .endpoint = "https://scripted.stop" },
+        .{ .model = "deepseek/deepseek-v4-pro", .endpoint = "https://scripted.stop" },
+        .{ .model = "house-deployment", .endpoint = "https://api.deepseek.com/anthropic" },
+    }) |route| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.model = route.model;
+        fixture.endpoint = route.endpoint;
+        const result = try fixture.go(.end_turn, &.{.{ .text = try fixture.input(arena_state.allocator(), "Writing it.\n\n" ++ LEAKED_WRITE_CALL) }});
+        try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+        try std.testing.expect(fixture.wrote());
+        const reply = fixture.conversation.messages.items[1].blocks;
+        try std.testing.expectEqualStrings("Writing it.", reply[0].text);
+        try std.testing.expectEqualStrings("Write", reply[1].tool_use.name);
+    }
+}
+
+test "incomplete calls written into the answer that alternate with truncated replies stop the run within both limits" {
+    const incomplete = ScriptedStopFake.Reply{ .script = &.{.{ .text = "import numpy\nPY</｜DSML｜ parameter>" }}, .stop_reason = .end_turn };
+    const truncated = ScriptedStopFake.Reply{ .script = &.{.{ .text = "The first half of an answer" }}, .stop_reason = .max_tokens };
+    const Order = struct { first: ScriptedStopFake.Reply, second: ScriptedStopFake.Reply, stop_reason: StopReason };
+    for ([_]Order{
+        .{ .first = incomplete, .second = truncated, .stop_reason = .api_error },
+        .{ .first = truncated, .second = incomplete, .stop_reason = .max_tokens_exhausted },
+    }) |order| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.max_turns = 40;
+        fixture.every_other_reply = order.second;
+        const result = try fixture.go(order.first.stop_reason, order.first.script);
+        try std.testing.expectEqual(order.stop_reason, result.stop_reason);
+        try std.testing.expectEqual(2 * MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+    }
+}
+
+test "a reply that is neither incomplete nor truncated starts both counts again" {
+    const incomplete = ScriptedStopFake.Reply{ .script = &.{.{ .text = "import numpy\nPY</｜DSML｜ parameter>" }}, .stop_reason = .end_turn };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.max_turns = 9;
+    fixture.every_other_reply = incomplete;
+    const result = try fixture.go(.tool_use, &.{.{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena_state.allocator(), MALFORMED_READ ++ "}}") } }});
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expectEqual(@as(u32, 9), fixture.sends);
+}
+
+test "a recovered call leaves both counts where they were, so alternating with incomplete or truncated replies still stops the run" {
+    const Ev = ScriptedStopFake.Ev;
+    const fragment = "import numpy\nPY</｜DSML｜ parameter>";
+    const incomplete_reasoning = [_]Ev{.{ .thinking = fragment }};
+    const incomplete_answer = [_]Ev{.{ .text = fragment }};
+    const truncated = [_]Ev{.{ .text = "The first half of an answer" }};
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        for ([_]StopReason{ .api_error, .max_tokens_exhausted }) |expected| {
+            var fixture: ScriptedStopRun = undefined;
+            try fixture.init();
+            defer fixture.deinit();
+            fixture.tool_defs = &WRITE_TOOL;
+            fixture.max_turns = 40;
+            if (place == .reasoning) fixture.model = "claude-opus-5-6";
+            const recovered = [_]Ev{switch (place) {
+                .reasoning => .{ .thinking = try fixture.input(arena, LEAKED_WRITE) },
+                .answer => .{ .text = try fixture.input(arena, LEAKED_WRITE_CALL) },
+            }};
+            fixture.every_other_reply = .{ .script = &recovered, .stop_reason = .end_turn };
+            const result = if (expected == .api_error)
+                try fixture.go(.end_turn, if (place == .reasoning) &incomplete_reasoning else &incomplete_answer)
+            else
+                try fixture.go(.max_tokens, &truncated);
+            try std.testing.expectEqual(expected, result.stop_reason);
+            try std.testing.expectEqual(2 * MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+            try std.testing.expect(fixture.wrote());
+        }
+    }
 }

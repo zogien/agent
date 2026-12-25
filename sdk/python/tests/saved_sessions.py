@@ -75,7 +75,11 @@ class SavedSessions(unittest.TestCase):
             self.assertEqual(project.parent, state / "projects")
             meta = json.loads((project / sid / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(entry["last_modified_ns"], meta["last_modified_ns"])
-            self.assertEqual(runtime.resolve_session_id(cwd, sid[:6]), entry)
+            for query in (sid, entry["title"]):
+                self.assertEqual(runtime.resolve_session_id(cwd, query), entry)
+            self.assertEqual(runtime.resolve_session_id(cwd, latest=True), entry)
+            error = self.status("INVALID_ARGUMENT", runtime.resolve_session_id, cwd, sid[:6])
+            self.assertEqual(error.failure["error"], "no_matching_session")
             error = self.status("INVALID_ARGUMENT", runtime.resolve_session_id, cwd, "absent")
             self.assertEqual(error.failure["error"], "no_matching_session")
             messages = runtime.read_messages(cwd, sid)["messages"]
@@ -107,7 +111,13 @@ class SavedSessions(unittest.TestCase):
             self.assertIn("first reply", history)
             self.assertNotIn("discarded question", history)
             self.assertEqual(runtime.read_messages(cwd, sid)["total"], 4)
+            held, missing = runtime.session_occupancy(cwd, [sid, "0" * 24])["sessions"]
+            self.assertEqual((held["occupancy"]["state"], held["occupancy"]["self"]), ("held", True))
+            self.assertEqual(missing, {"session_id": "0" * 24, "exists": False, "deleted": False})
+            error = self.status("LOGICAL_SESSION_CONFLICT", runtime.rename_session, cwd, sid, "busy")
+            self.assertEqual(error.refusal, error.failure)
             reopened.close()
+            self.assertEqual(runtime.request_handoff(cwd, sid), {"outcome": "free"})
 
             dest_dir = str(Path(cwd, "export"))
             Path(dest_dir).mkdir()

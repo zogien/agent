@@ -78,6 +78,7 @@ static const char *status_name(uint32_t status) {
     case METASK_AGENTCORE_STATUS_CONFIG_CONFLICT: return "CONFIG_CONFLICT";
     case METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED: return "CHECKPOINT_SUPERSEDED";
     case METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED: return "TRANSCRIPT_FORMAT_UNSUPPORTED";
+    case METASK_AGENTCORE_STATUS_SESSION_HANDOFF_IN_PROGRESS: return "SESSION_HANDOFF_IN_PROGRESS";
     default: return "STATUS_ERROR";
     }
 }
@@ -667,12 +668,30 @@ fail_after_list:
     return NULL;
 }
 
+static void attach_refusal(napi_env env, const metask_agentcore_owned_bytes_v1 *refusal) {
+    napi_value error, global, json, parse, text, parsed;
+    if (refusal->ptr == NULL || refusal->len == 0) return;
+    if (napi_get_and_clear_last_exception(env, &error) != napi_ok) return;
+    if (napi_get_global(env, &global) == napi_ok &&
+        napi_get_named_property(env, global, "JSON", &json) == napi_ok &&
+        napi_get_named_property(env, json, "parse", &parse) == napi_ok &&
+        napi_create_string_utf8(env, (const char *)refusal->ptr, (size_t)refusal->len, &text) == napi_ok &&
+        napi_call_function(env, json, parse, 1, &text, &parsed) == napi_ok) {
+        napi_set_named_property(env, error, "refusal", parsed);
+    } else {
+        napi_value ignored;
+        napi_get_and_clear_last_exception(env, &ignored);
+    }
+    napi_throw(env, error);
+}
+
 static napi_value json_output(napi_env env, const char *operation, uint32_t status,
                               metask_agentcore_owned_bytes_v1 *output,
                               metask_agentcore_owned_bytes_v1 *diagnostic) {
     if (status != METASK_AGENTCORE_STATUS_OK) {
-        g_api->buffer_release(output);
         throw_status(env, operation, status, diagnostic);
+        attach_refusal(env, output);
+        g_api->buffer_release(output);
         return NULL;
     }
     g_api->buffer_release(diagnostic);
@@ -721,7 +740,8 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
 
 /* ---------- Session ---------- */
 
-enum runtime_operation { MCP_REFRESH, MCP_APPLY, MCP_DESCRIBE, LIST_SESSIONS, READ_MESSAGES, RESOLVE_SESSION_ID, IMPORT_SESSION, DELETE_SESSION, EXPORT_SESSION };
+enum runtime_operation { MCP_REFRESH, MCP_APPLY, MCP_DESCRIBE, LIST_SESSIONS, READ_MESSAGES, RESOLVE_SESSION_ID, IMPORT_SESSION, DELETE_SESSION, EXPORT_SESSION,
+    RENAME_SESSION, SET_ARCHIVED, MIGRATE_SESSIONS, SESSION_OCCUPANCY, REQUEST_HANDOFF, IMPORT_PROGRESS, DESCRIBE_DIRECTORIES };
 typedef struct {
     runtime_t *runtime;
     enum runtime_operation operation;
@@ -752,6 +772,13 @@ static THREAD_RESULT execute_runtime_job(void *data) {
     case IMPORT_SESSION: job->status = g_api->transcript->import_session(r, request, &job->document, &job->diagnostic); break;
     case DELETE_SESSION: job->status = g_api->transcript->delete_session(r, request, &job->document, &job->diagnostic); break;
     case EXPORT_SESSION: job->status = g_api->transcript->export_session(r, request, &job->document, &job->diagnostic); break;
+    case RENAME_SESSION: job->status = g_api->transcript->rename_session(r, request, &job->document, &job->diagnostic); break;
+    case SET_ARCHIVED: job->status = g_api->transcript->set_archived(r, request, &job->document, &job->diagnostic); break;
+    case MIGRATE_SESSIONS: job->status = g_api->transcript->migrate_sessions(r, request, &job->document, &job->diagnostic); break;
+    case SESSION_OCCUPANCY: job->status = g_api->transcript->session_occupancy(r, request, &job->document, &job->diagnostic); break;
+    case REQUEST_HANDOFF: job->status = g_api->transcript->request_handoff(r, request, &job->document, &job->diagnostic); break;
+    case IMPORT_PROGRESS: job->status = g_api->transcript->import_progress(r, request, &job->document, &job->diagnostic); break;
+    case DESCRIBE_DIRECTORIES: job->status = g_api->runtime->describe_directories(r, request, &job->document, &job->diagnostic); break;
     case MCP_REFRESH: job->status = g_api->mcp->refresh(r, &job->generation, &job->diagnostic); break;
     case MCP_DESCRIBE: job->status = g_api->mcp->describe(r, &job->document, &job->diagnostic); break;
     case MCP_APPLY: job->status = g_api->mcp->apply_configuration(r, &job->config, &job->report, &job->diagnostic); break;
@@ -892,6 +919,20 @@ static napi_value resolve_session_id(napi_env env, napi_callback_info info) { re
 static napi_value import_session(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, IMPORT_SESSION); }
 static napi_value delete_session(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, DELETE_SESSION); }
 static napi_value export_session(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, EXPORT_SESSION); }
+static napi_value rename_saved_session(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, RENAME_SESSION); }
+static napi_value set_archived(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, SET_ARCHIVED); }
+static napi_value migrate_sessions(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, MIGRATE_SESSIONS); }
+static napi_value session_occupancy(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, SESSION_OCCUPANCY); }
+static napi_value request_handoff(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, REQUEST_HANDOFF); }
+static napi_value import_progress(napi_env env, napi_callback_info info) {
+    if (!metask_agentcore_table_covers(g_api->transcript->struct_size, offsetof(metask_agentcore_transcript_api_v1, import_progress)) ||
+        g_api->transcript->import_progress == NULL) {
+        napi_throw_error(env, "UNSUPPORTED", "transcript.import_progress is unavailable in this library");
+        return NULL;
+    }
+    return queue_runtime_job(env, info, IMPORT_PROGRESS);
+}
+static napi_value describe_directories(napi_env env, napi_callback_info info) { return queue_runtime_job(env, info, DESCRIBE_DIRECTORIES); }
 
 typedef struct session_s {
     struct session_s *next;
@@ -1522,12 +1563,12 @@ static session_t *session_handle(napi_env env, napi_value value) {
 }
 
 static int session_has_run_input_constrained(const metask_agentcore_session_api_v1 *table) {
-    return table->struct_size >= offsetof(metask_agentcore_session_api_v1, run_input_constrained) + sizeof(void *) &&
+    return metask_agentcore_table_covers(table->struct_size, offsetof(metask_agentcore_session_api_v1, run_input_constrained)) &&
            table->run_input_constrained != NULL;
 }
 
 static int session_has_abort_shell(const metask_agentcore_session_api_v1 *table) {
-    return table->struct_size >= offsetof(metask_agentcore_session_api_v1, abort_shell) + sizeof(void *) &&
+    return metask_agentcore_table_covers(table->struct_size, offsetof(metask_agentcore_session_api_v1, abort_shell)) &&
            table->abort_shell != NULL;
 }
 
@@ -1990,6 +2031,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.model = view_of(&model);
     config.new_session_id = view_of(&new_session_id);
     if (!get_property_u32(env, cfg, "persistTranscript", &config.persist_transcript) ||
+        !get_property_u32(env, cfg, "autoTitleCode", &config.auto_title_code) ||
+        !get_property_u32(env, cfg, "syncGateCode", &config.sync_gate_code) ||
         !buffer_view(env, cfg, "savedSessionId", &config.saved_session_id)) {
         napi_throw_type_error(env, NULL, "invalid saved session options");
         goto done;
@@ -2040,7 +2083,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         g_api->buffer_release(&report);
     } else if (initial_goal.len != 0) {
         const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
-        if (control->struct_size < offsetof(metask_agentcore_session_control_api_v1, initialize) + sizeof(control->initialize) || control->initialize == NULL) {
+        if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, initialize)) ||
+        control->initialize == NULL) {
             napi_release_threadsafe_function(session->tsfn, napi_tsfn_abort);
             free(session);
             session = NULL;
@@ -2370,6 +2414,26 @@ static napi_value session_table_tails(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value transcript_table_has_import_progress(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (g_api == NULL) {
+        napi_throw_error(env, "NOT_LOADED", "the AgentCore library is not loaded");
+        return NULL;
+    }
+    uint32_t struct_size = 0;
+    if (argc < 1 || napi_get_value_uint32(env, argv[0], &struct_size) != napi_ok) {
+        napi_throw_type_error(env, NULL, "expected (structSize)");
+        return NULL;
+    }
+    if (struct_size > g_api->transcript->struct_size) struct_size = g_api->transcript->struct_size;
+    napi_value result;
+    napi_get_boolean(env, metask_agentcore_table_covers(struct_size, offsetof(metask_agentcore_transcript_api_v1, import_progress)) &&
+                               g_api->transcript->import_progress != NULL, &result);
+    return result;
+}
+
 /* sessionSubmit(session, runId, inputId, text) -> receipt sequence */
 static napi_value session_submit(napi_env env, napi_callback_info info) {
     size_t argc = 4;
@@ -2459,6 +2523,48 @@ static napi_value session_document(napi_env env, napi_callback_info info, enum s
     napi_create_string_utf8(env, output.ptr ? (const char *)output.ptr : "", (size_t)output.len, &value);
     g_api->buffer_release(&output);
     return value;
+}
+
+static napi_value session_rename_session(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and request are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
+    if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, rename_session)) ||
+        control->rename_session == NULL) {
+        napi_throw_error(env, "UNSUPPORTED", "session.rename_session is unavailable in this library");
+        return NULL;
+    }
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = control->rename_session(session->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, "session.rename_session", status, &output, &diagnostic);
+}
+
+static napi_value session_handoff(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and request are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
+    if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, handoff)) ||
+        control->handoff == NULL) {
+        napi_throw_error(env, "UNSUPPORTED", "session.handoff is unavailable in this library");
+        return NULL;
+    }
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = control->handoff(session->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, "session.handoff", status, &output, &diagnostic);
 }
 
 static napi_value session_set_run_policy(napi_env env, napi_callback_info info) {
@@ -3130,6 +3236,13 @@ NAPI_MODULE_INIT() {
     EXPORT("importSession", import_session);
     EXPORT("deleteSession", delete_session);
     EXPORT("exportSession", export_session);
+    EXPORT("renameSession", rename_saved_session);
+    EXPORT("setArchived", set_archived);
+    EXPORT("migrateSessions", migrate_sessions);
+    EXPORT("sessionOccupancy", session_occupancy);
+    EXPORT("requestHandoff", request_handoff);
+    EXPORT("importProgress", import_progress);
+    EXPORT("describeDirectories", describe_directories);
     EXPORT("refreshMcp", refresh_mcp);
     EXPORT("updateMcpSelection", update_mcp_selection);
     EXPORT("describeTeam", describe_team);
@@ -3145,6 +3258,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionAbort", session_abort);
     EXPORT("sessionAbortShell", session_abort_shell);
     EXPORT("sessionTableTails", session_table_tails);
+    EXPORT("transcriptTableHasImportProgress", transcript_table_has_import_progress);
     EXPORT("sessionSubmit", session_submit);
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
@@ -3159,6 +3273,8 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);
     EXPORT("sessionDestroy", session_destroy);
     EXPORT("runtimeConnectConfigured", runtime_connect_configured);
+    EXPORT("sessionRenameSession", session_rename_session);
+    EXPORT("sessionHandoff", session_handoff);
     EXPORT("sessionSetRunPolicy", session_set_run_policy);
     EXPORT("sessionSetRoute", session_set_route);
     EXPORT("sessionAbortTeamworkInterview", session_abort_teamwork_interview);

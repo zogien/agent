@@ -131,6 +131,7 @@ py:LayoutTest.test_product_runtime_still_runs_for_a_tui_only_change	py:LayoutTes
 zig:L2 CLI saved-session cross-version contract: legacy restore, v1 extension preservation, and future format refusal without disk mutation	zig:L2 CLI saved-session cross-version contract: -p keeps a legacy session v1 and a v1 session's extensions, and refuses future, v0 and corrupt v2 formats without disk mutation
 zig:L2 CLI shared sessions_dir across two isolated state_dirs: bidirectional resume, artifact read, config isolation, cross-process lock, and v2 refusal	zig:L2 CLI shared sessions_dir across two isolated state_dirs: turns from both sides, artifact read, config isolation, cross-process lock, and v2 refusal
 py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_no_zig_suite_cli_pty_or_sdk	py:RustTuiTest.test_a_rust_only_change_runs_the_checks_and_the_linux_cli_pty_job_and_no_zig_suite_or_sdk
+zig:--resume takes a session id for the REPL and fails closed without one or beside another mode	zig:--resume parses optional query, value-less latest, and A1-A14 vectors while keeping non-print exclusions
 zig:forwards the kernel subcommands after an optional --state-dir, and nothing else	zig:dispatches the kernel subcommands after an optional --state-dir, and nothing else
 zig:runner_forward keeps the command after more than 255 directory arguments	zig:dispatch keeps the command after more than 255 directory arguments
 zig:only a feedback reproduce that resumes is restored by the runner and opened here	zig:only a feedback reproduce that resumes is restored and opened directly
@@ -143,3 +144,16 @@ zig:a stable release refuses a unit without metacodes-tui, and a pre-release tak
 py:VerifyInstallPrefixTest.test_a_prefix_with_the_rust_interface_needs_its_notices	py:VerifyInstallPrefixTest.test_tui_layout_and_notices_are_checked_bidirectionally
 py:InstallShTest.test_a_dev_build_clears_the_bundle_an_earlier_build_staged	py:InstallShTest.test_a_dev_build_uses_staticlib_without_staging_an_agentcore_bundle
 py:InstallShTest.test_a_bundle_directory_that_is_a_symlink_is_replaced_and_not_followed	py:InstallShTest.test_a_symlinked_sdk_directory_under_tui_stage_is_left_alone_by_staticlib
+zig:S6: side-channel cost debit is preserved when a subsequent Run fails before calling the model, then debited once	zig:S6: side-channel cost debit is preserved when a subsequent Run is denied before network or fails with HTTP 400 before completing a turn, then debited once
+zig:findSession: an exact id or a prefix, newest match first; nothing for an empty or unknown query	zig:resolve replaces findSession: full 24-hex id and latest succeed while short prefixes, empty, unknown, and overlong queries fail
+zig:B1 resume_hint_quote_vectors.json matches all 28 POSIX and Windows vectors	zig:B1 resume_hint_quote_vectors.json matches every POSIX and Windows vector
+zig:B1 Windows shell probe verifies cmd.exe and PowerShell argv parsing for quoted resume hints	zig:B1 Windows resume hints split into the arguments metacodes.exe receives
+zig:serve completes a Run with active project-rules bundle when legacy kernel env vars are set	zig:serve completes a Run when legacy kernel env vars are set and a promoted bundle sits in the state root's unread project-rules directory
+zig:Revision 37 keeps MCP wire codes stable	zig:Revision 38 keeps MCP wire codes stable
+zig:L2 state initialization: transcript binding flushes checkpoint records beyond the disk baseline before an idle close	zig:L2 state initialization: a checkpoint exported by a detached Session is superseded by the saved conversation, and the bound one keeps recording
+zig:L2 restore superseded: a rewind and new turn, a different compact state, an incomplete tail and a damaged record each refuse the restore and stay on disk	zig:L2 restore superseded: a rewind and new turn, a different compact state and a damaged record each refuse the restore and stay on disk
+zig:L2 restore metadata: a missing, stale or unreadable meta.json is rewritten alone and reported written; an absent session is written whole	zig:L2 restore metadata: a missing, stale or unreadable meta.json is rewritten alone and reported written; a session never saved is written whole
+zig:a provider Io whose default async limit is 1 or 3 starts a request within 2 s when the first resolved address never answers	zig:a provider Io whose default async limit is 1 or 3 starts a request within 10 s when the first resolved address never answers
+zig:eight requests at once on one provider Io each start within 2 s when the first resolved address never answers	zig:eight requests at once on one provider Io each start within 10 s when the first resolved address never answers
+zig:Revision 38 keeps MCP wire codes stable	zig:the revision and the MCP wire codes are the ones the header names
+zig:update writeInstallerWarnings forwards only warning lines	zig:update writeInstallerNotices forwards only warning lines and the recovery line

@@ -86,6 +86,7 @@ test {
     _ = @import("component/openai_responses_test.zig");
     _ = @import("component/openrouter_login_flow_test.zig");
     _ = @import("component/openrouter_login_test.zig");
+    _ = @import("component/output_limit_test.zig");
     _ = @import("component/output_semantics_test.zig");
     _ = @import("component/overrides_test.zig");
     _ = @import("component/permission_name_normalization_test.zig");
@@ -115,6 +116,9 @@ test {
     _ = @import("component/rule_author_test.zig");
     _ = @import("component/rule_impact_governance_test.zig");
     _ = @import("component/rule_impact_operational_observation_test.zig");
+    _ = @import("component/sandbox_routes_test.zig");
+    _ = @import("component/sandboxed_git_test.zig");
+    _ = @import("component/sandboxed_tools_test.zig");
     _ = @import("component/schema_validation_test.zig");
     _ = @import("component/sealed_publication_test.zig");
     _ = @import("component/sealed_skill_test.zig");
@@ -124,6 +128,8 @@ test {
     _ = @import("component/session_host_submission_test.zig");
     _ = @import("component/session_host_test.zig");
     _ = @import("component/session_lock_test.zig");
+    _ = @import("component/session_migrate_test.zig");
+    _ = @import("component/signed_thinking_test.zig");
     _ = @import("component/skill_fileref_test.zig");
     _ = @import("component/skill_fork_test.zig");
     _ = @import("component/stall_gate_test.zig");
@@ -148,6 +154,8 @@ test {
     _ = @import("component/symbol_capability_test.zig");
     _ = @import("component/task_batch_test.zig");
     _ = @import("component/task_error_test.zig");
+    _ = @import("component/task_evidence_test.zig");
+    _ = @import("component/task_verification_test.zig");
     _ = @import("component/teammate_runtime_test.zig");
     _ = @import("component/test_integrity_test.zig");
     _ = @import("component/time_context_test.zig");

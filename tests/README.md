@@ -108,6 +108,8 @@ TLS 连接转到后端端口,请求照样由 `MockServer` 记录。后端关连�
 
 在 Linux 和 macOS 上设置 `METACODES_TEST_REQUIRE_TLS=1` 可要求环境提供 Python 和 OpenSSL。Windows 跳过 TLS 前端用例。
 
+沙箱测试(`tests/component/sandbox_bench.zig`)在 Linux 上没有可用的 bubblewrap 时跳过,设了 `METACODES_TEST_REQUIRE_SANDBOX=1` 则算失败;macOS 上没有 `sandbox-exec` 一律算失败。
+
 ## 已知执行覆盖缺口(登记非沉默)
 
 以下工具无法在纯 L2 自动化里做执行冒烟,只有 schema 覆盖

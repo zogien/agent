@@ -121,8 +121,8 @@ def typed_binding(root, language, tables, configs, inputs):
             prefix = f"pub const {title[:-2]} = struct" if zig else f"impl {title[:-2]}"
             access = r"return self\.raw\.(\w+)(?:\.\?)?;" if zig else r"self\.table\(\)\.(\w+)"
             exposed = set(re.findall(access, scoped(wrapper, prefix)))
-            if not zig:
-                exposed.update(re.findall(r"\(\*self\.raw\.as_ptr\(\)\)\.(\w+)", scoped(wrapper, prefix)))
+            optional = r'optionalSlot\(self\.raw, "(\w+)"\)' if zig else r"optional_slot!\(self\.raw\.as_ptr\(\), (\w+)\)"
+            exposed.update(re.findall(optional, scoped(wrapper, prefix)))
             missing.extend(f"{title[:-2]}.{field}" for field in fields - exposed)
     constants = set(re.findall(r"pub const (?:METASK_AGENTCORE_)?([A-Z][A-Z0-9_]+):", raw))
     return missing + sorted(inputs - constants)
@@ -195,11 +195,20 @@ def check(root=ROOT):
             calls.update("transcript." + field for field in re.findall(
                 r"self\._transcript\(self\._lib\.api\.transcript\.contents\.(\w+),", source))
             calls.update(f"{table}.{field}" for table, field in re.findall(
-                r"self\._session_json\(\"[^\"]+\", self\._lib\.api\.(\w+)\.contents\.(\w+),", source))
+                r"self\._(?:session_json|transcript_call)\(\"[^\"]+\", self\._lib\.api\.(\w+)\.contents\.(\w+),", source))
+            calls.update(f"{table}.{field}" for table, field in re.findall(
+                r"self\._destroy_handle\(self\._lib\.api\.(\w+)\.contents\.(\w+),", source))
+            calls.update(f"{table}.{field}" for table, field in re.findall(
+                r"slot = n\.optional_slot\(self\._lib\.api\.(\w+)\.contents, \"(\w+)\"\)", source))
         else:
             # A slot picked into a local and then called.
             for picked in re.findall(r"_fn_v1 slot = ([^;]+);", source):
                 calls.update(f"{table}.{field}" for table, field in re.findall(r"g_api->(\w+)->(\w+)", picked))
+        # A table picked into a local, whose slots are then called.
+        local, arrow = ((r"_api_v1 \*(\w+) = g_api->(\w+);", "->") if language == "node" else
+                        (r"^ +(\w+) = self\._lib\.api\.(\w+)\.contents$", r"\."))
+        for name, table in set(re.findall(local, source, re.M)):
+            calls.update(f"{table}.{field}" for field in re.findall(rf"\b{name}{arrow}(\w+)\(", source))
         manifest = json.loads((root / f"sdk/{language}/abi-coverage.json").read_text(encoding="utf-8"))
         for key in sorted(keys ^ manifest.keys()):
             errors.append(f"{language} {key}: " + ("missing from manifest" if key in keys else "absent from header"))

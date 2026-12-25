@@ -11,6 +11,7 @@
 //! 真 language server 的确定性测法,故不在本次修复内假装解决。CodeMap 的 glob cap 有明说。)
 const std = @import("std");
 const pfs = @import("platform").fs;
+const filesystem = @import("../sandbox/filesystem.zig");
 const common = @import("metacodes-guard").tools.common;
 const path_mod = @import("metacodes-base").util.path;
 const read_state = @import("../core/read_state.zig");
@@ -62,6 +63,7 @@ pub fn executeBody(ctx: *const ToolContext, args: []const u8) anyerror!ToolResul
 
 fn executeToWriter(ctx: *const ToolContext, args: []const u8, w: *std.Io.Writer) anyerror!void {
     const allocator = ctx.allocator;
+    if (filesystem.enabled(ctx)) return symbol_provider.refuseInSandbox(ctx, "FindSymbol");
     const name = common.extractJsonArg(args, "name") orelse return error.MissingName;
     if (name.len == 0) return error.EmptyName;
 
@@ -78,7 +80,9 @@ fn executeToWriter(ctx: *const ToolContext, args: []const u8, w: *std.Io.Writer)
     const path = try path_mod.normalizeChecked(allocator, path_raw, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs });
     defer allocator.free(path);
     // 存在性检查:rg 静默路径错误 → 先拦给明确错误。
-    _ = read_state.statPath(path) catch {
+    const absolute = try filesystem.absolutePath(ctx, allocator, path);
+    defer allocator.free(absolute);
+    _ = read_state.statPath(absolute) catch {
         common.setErrorDetail(ctx.error_detail, allocator, "path not found: '{s}' (用绝对路径或 ~/...?)", .{path});
         return error.PathNotFound;
     };
@@ -170,7 +174,7 @@ pub fn scanDefinitions(
         processed += 1;
         try ctx.throwIfAborted();
 
-        const source = readFile(allocator, file) catch continue;
+        const source = readFile(ctx, allocator, file) catch continue;
         defer allocator.free(source);
         if (source.len > MAX_SOURCE_BYTES) continue;
 
@@ -260,8 +264,13 @@ fn writeSymbolJson(w: *std.Io.Writer, s: symbols.Symbol) !void {
 
 const writeJsonString = @import("metacodes-base").util.json.writeJsonString;
 
-fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const fd = pfs.openZ(path, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const absolute = try filesystem.absolutePath(ctx, allocator, path);
+    defer allocator.free(absolute);
+    const fd = switch (pfs.openForReading(absolute) catch return error.FileNotFound) {
+        .file => |file| file,
+        .special => return error.NotRegularFile,
+    };
     defer pfs.close(fd);
     return try common.readAllFromFdCapped(fd, allocator, MAX_SOURCE_BYTES);
 }
@@ -291,8 +300,10 @@ fn listCandidateFiles(
         path_z.ptr,
         null,
     };
-    const raw = common.spawnCaptureStdoutCapped(argv[0..argv.len], allocator, ctx.abort, 0, LIST_BYTE_CAP) catch
+    const spawned = common.spawnCaptureWithStderrTimed(argv[0..argv.len], allocator, ctx.abort, 0, null, LIST_BYTE_CAP, filesystem.spawnCwd(ctx)) catch
         return try allocator.alloc([]const u8, 0);
+    allocator.free(spawned.stderr);
+    const raw = spawned.stdout;
     defer allocator.free(raw);
 
     var files: std.ArrayList([]const u8) = .empty;

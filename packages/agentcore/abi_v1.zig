@@ -43,6 +43,10 @@ const sandbox_admission = @import("sandbox_admission.zig");
 pub const runtime_settings = @import("runtime_settings.zig");
 const host_path = @import("host_path.zig");
 pub const auth_login = @import("auth.zig");
+const session_hold = @import("session_hold.zig");
+const session_presence = @import("session_presence.zig");
+const session_copies = @import("session_copies.zig");
+const session_sharing = @import("session_sharing.zig");
 const offer_catalog = @import("catalog.zig");
 pub const provider_config = @import("provider.zig");
 pub const models_config = @import("models.zig");
@@ -705,6 +709,8 @@ const AbiRuntime = struct {
     /// published later in this revision.
     mcp_manager: ?mcp_catalog.Manager = null,
     configured_mcp: core.mcp_configured.Manager = .{},
+    handoffs: session_sharing.Outbox = .{},
+    copies: session_copies.ActiveCopies = .{},
 
     fn handle(self: *AbiRuntime) *wire.RuntimeHandle {
         return @ptrCast(self);
@@ -1056,6 +1062,8 @@ fn encodePublicEventJson(
     return stringifyJson(event_allocator, normalized);
 }
 
+const STOPPED_BY_FULL_DISK = "The disk was full, so this conversation stopped here. Free some space, then open it again.";
+
 const AbiSession = struct {
     fn notifyClosing(raw: *anyopaque, reason: core.agent_session.ClosingReason) void {
         const self: *AbiSession = @ptrCast(@alignCast(raw));
@@ -1112,11 +1120,14 @@ const AbiSession = struct {
     policy_root: ?*policy_frame.PolicyFrame = null,
     call_mutex: sync.Mutex = .{},
     call_state: CallState = .idle,
+    hold: session_hold.Hold = .none,
+    presence: session_presence.Publisher = .{},
     transcript_writer: ?core.transcript.Writer = null,
     auto_title: core.session_autotitle_runner.AutoTitleRunner = core.session_autotitle_runner.AutoTitleRunner.init(allocator),
     auto_title_enabled: bool = false,
     transcript_model: []u8 = &.{},
     last_transcript_outcome: session_authority.TranscriptPersistOutcome = .none,
+    stopped_by_full_disk: std.atomic.Value(bool) = .init(false),
     teamwork: teamwork_session.State = .{},
     checkpoint_generation: u64 = 0,
     incremental_checkpoint: ?struct {
@@ -2114,6 +2125,15 @@ const AbiSession = struct {
         return failError(status, cause, out_error);
     }
 
+    fn lastTurnDidNotFit(self: *const AbiSession) bool {
+        const err = self.last_transcript_outcome.reason() orelse return false;
+        return err == .no_space;
+    }
+
+    fn poisonedBy(self: *const AbiSession) []const u8 {
+        return if (self.stopped_by_full_disk.load(.acquire)) STOPPED_BY_FULL_DISK else "Session is poisoned by a previous admitted Run failure";
+    }
+
     /// Error reconciliation shared by the three `run_input` kinds. `status` is
     /// the kind's own mapping of `err`; `core_poisoned` is passed in rather than
     /// read so the fake facade can exercise every branch. Two outcomes:
@@ -2139,10 +2159,17 @@ const AbiSession = struct {
             .poisoned
         else
             .failed;
-        if (phase == .poisoned) self.facade_poisoned.store(true, .release);
+        if (phase == .poisoned) {
+            if (err == error.NoSpace or self.lastTurnDidNotFit()) self.stopped_by_full_disk.store(true, .release);
+            self.facade_poisoned.store(true, .release);
+        }
         if (!self.emitTerminalRunStateIfOpen(session_id, run_id, phase))
             return self.failOnRecordedCallbackFailure(out_error);
-        if (err == error.JournalBusy) if (self.core_session.run_refusal_notice) |notice|
+        if (self.stopped_by_full_disk.load(.acquire)) {
+            var buf: [192]u8 = undefined;
+            return fail(status, std.fmt.bufPrint(&buf, "{s} ({s})", .{ STOPPED_BY_FULL_DISK, @errorName(err) }) catch STOPPED_BY_FULL_DISK, out_error);
+        }
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or err == error.ProjectRulesUnsupportedForIsolatedRun or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -2262,11 +2289,71 @@ const AbiSession = struct {
         try self.teamwork.pending.append(observation.runId(), json);
     }
 
+    fn computeLiveDisplayLabel(self: *AbiSession, arena: std.mem.Allocator, fallback: []const u8) []const u8 {
+        return core.session_query.displayLabelOrUntitled(self.computeLiveDisplayLabelRaw(arena, fallback));
+    }
+
+    fn computeLiveDisplayLabelRaw(self: *AbiSession, arena: std.mem.Allocator, fallback: []const u8) []const u8 {
+        var f: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+        const root_path = auth_login.resolvedSessionsRoot(&f) catch return fallback;
+        if (root_path.len == 0) return fallback;
+        const sessions = core.transcript.listSessionsMerged(
+            self.core_session.workspace.root,
+            .{ .path = root_path },
+            transcript_admin.legacyRoot(),
+            arena,
+        ) catch return fallback;
+        const sid = self.core_session.session_id.asSlice();
+        const label_info = (transcript_admin.findDisplayLabelForSession(arena, sessions, sid) catch return fallback) orelse return fallback;
+        return label_info.display_label;
+    }
+
+    fn encodeSessionTitleUpdatedJson(
+        self: *AbiSession,
+        alloc: std.mem.Allocator,
+        update: *const core.session_autotitle_runner.TitleUpdate,
+    ) error{OutOfMemory}![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const label = self.computeLiveDisplayLabel(arena_state.allocator(), update.display_label);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        const w = &buf.writer;
+        w.writeAll("{\"session_title_updated\":{\"session_id\":") catch return error.OutOfMemory;
+        core.util_json.writeJsonString(w, update.session_id.asSlice()) catch return error.OutOfMemory;
+        w.writeAll(",\"title\":") catch return error.OutOfMemory;
+        core.util_json.writeJsonString(w, update.title) catch return error.OutOfMemory;
+        w.writeAll(",\"display_label\":") catch return error.OutOfMemory;
+        core.util_json.writeJsonString(w, label) catch return error.OutOfMemory;
+        w.writeAll(",\"title_source\":") catch return error.OutOfMemory;
+        core.util_json.writeJsonString(w, @tagName(update.title_source)) catch return error.OutOfMemory;
+        if (update.usage) |usage| {
+            w.print(",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"cost_usd\":{d}}}", .{
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cost_usd,
+            }) catch return error.OutOfMemory;
+        }
+        w.writeAll("}}") catch return error.OutOfMemory;
+        return buf.toOwnedSlice() catch return error.OutOfMemory;
+    }
+
+    fn deliverPendingTitleUpdate(self: *AbiSession) !void {
+        const update = self.auto_title.takePendingUpdate() orelse return;
+        defer update.deinit(allocator);
+        const json = try self.encodeSessionTitleUpdatedJson(allocator, &update);
+        defer allocator.free(json);
+        try self.deliverTeamwork(json);
+    }
+
     fn pollEvents(self: *AbiSession) !void {
         if (self.teamwork.observers != null) {
             var items = try self.teamwork.pending.take();
             defer teamwork_session.ProgressQueue.release(&items);
             for (items.items) |item| try self.deliverTeamwork(item.json);
+        }
+        if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+            try self.deliverPendingTitleUpdate();
         }
         var ledger = try self.core_session.tasks.snapshotLedger(allocator);
         defer ledger.deinit();
@@ -2295,6 +2382,11 @@ const AbiSession = struct {
 
     fn requestUi(raw: *anyopaque, identity: core.agent_session.RunIdentity, response_allocator: std.mem.Allocator, req: *const ui_request.UiRequest, out: *ui_request.UiResponse) anyerror!ui_request.RequestOutcome {
         const self: *AbiSession = @ptrCast(@alignCast(raw));
+        const waits = self.callbacks.on_ui_request != null;
+        if (waits) _ = self.publishPresence(.{ .session = self, .awaiting = .begins });
+        defer if (waits) {
+            _ = self.publishPresence(.{ .session = self, .awaiting = .ends });
+        };
         return switch (req.*) {
             .permission => self.requestPermissionUi(
                 identity,
@@ -2896,16 +2988,91 @@ const AbiSession = struct {
         return if (status == wire.STATUS_OK) wire.STATUS_CALLBACK_FAILED else status;
     }
 
-    fn tryBeginRun(self: *AbiSession) bool {
+    fn tryEnter(self: *AbiSession, operation: session_hold.Operation, state: CallState) ?session_hold.Refused {
         self.call_mutex.lock();
         defer self.call_mutex.unlock();
-        if (self.call_state != .idle) return false;
-        self.call_state = .running;
-        self.run_thread = std.Thread.getCurrentId();
-        return true;
+        if (session_hold.refusal(self.hold, operation)) |refused| return refused;
+        if (self.call_state != .idle) return .busy;
+        self.call_state = state;
+        if (state == .running) self.run_thread = std.Thread.getCurrentId();
+        return null;
+    }
+
+    fn refusedByHold(self: *AbiSession, operation: session_hold.Operation) ?session_hold.Refused {
+        self.call_mutex.lock();
+        defer self.call_mutex.unlock();
+        return session_hold.refusal(self.hold, operation);
+    }
+
+    const PresenceChange = struct {
+        session: *AbiSession,
+        activity: ?session_presence.Activity = null,
+        awaiting: enum { same, begins, ends } = .same,
+        host_wakeups: ?u32 = null,
+        answers_requests: bool = false,
+
+        pub fn observe(self: PresenceChange, publisher: *session_presence.Publisher) void {
+            const facts = &publisher.facts;
+            if (self.activity) |activity| facts.activity = activity;
+            switch (self.awaiting) {
+                .same => {},
+                .begins => facts.awaiting_user +|= 1,
+                .ends => facts.awaiting_user -|= 1,
+            }
+            if (self.host_wakeups) |count| publisher.wakeups.host = count;
+            if (self.answers_requests) publisher.handoff = true;
+            facts.hold = hold: {
+                self.session.call_mutex.lock();
+                defer self.session.call_mutex.unlock();
+                break :hold self.session.hold;
+            };
+            if (facts.activity != .none) return;
+            facts.background = self.session.hasBackgroundWork();
+            publisher.wakeups.engine = self.session.scheduledWakeups() orelse publisher.wakeups.engine;
+        }
+    };
+
+    fn publishPresence(self: *AbiSession, change: PresenceChange) core.session_lock.Phase {
+        const lock = if (self.transcript_writer) |*writer| &writer.session_lock else return .idle;
+        return self.presence.observe(lock, change);
+    }
+
+    fn hasBackgroundWork(self: *AbiSession) bool {
+        const session = self.lifecycle_session orelse return false;
+        if (session.hasRunningAgentJobs() or self.teamwork.hasRunningWorker()) return true;
+        const jobs = session.backgroundJobs(allocator) catch return true;
+        defer allocator.free(jobs);
+        for (jobs) |job| if (job.status == .running) return true;
+        return false;
+    }
+
+    fn scheduledWakeups(self: *AbiSession) ?u32 {
+        const session = self.lifecycle_session orelse return 0;
+        return std.math.cast(u32, session.scheduledPromptCount() catch return null) orelse std.math.maxInt(u32);
+    }
+
+    fn beginActivity(self: *AbiSession, activity: session_presence.Activity) void {
+        const writer = if (self.transcript_writer) |*writer| writer else return;
+        _ = self.publishPresence(.{ .session = self, .activity = activity });
+        const pending = core.session_handoff.readRequest(writer.dir) orelse return;
+        core.session_handoff.refuse(writer.dir, pending.id, switch (activity) {
+            .compact => .compact,
+            .run, .none => .run,
+        });
+    }
+
+    fn endActivity(self: *AbiSession) void {
+        _ = self.publishPresence(.{ .session = self, .activity = .none });
+    }
+
+    fn tryBeginRun(self: *AbiSession, operation: session_hold.Operation) ?session_hold.Refused {
+        if (self.tryEnter(operation, .running)) |refused| return refused;
+        self.beginActivity(.run);
+        return null;
     }
 
     fn finishRun(self: *AbiSession) void {
+        self.endActivity();
         self.call_mutex.lock();
         std.debug.assert(self.call_state == .running);
         self.run_thread = null;
@@ -2976,78 +3143,121 @@ const AbiSession = struct {
         defer lease.deinit();
         const outcome: session_authority.TranscriptPersistOutcome = switch (writer.flushWithOutcome(lease.conversation)) {
             .written => .written,
+            .meta_failed => |err| .{ .meta_failed = err },
             .failed => |err| .{ .failed = err },
         };
         self.last_transcript_outcome = outcome;
+        if (outcome == .written) self.stopped_by_full_disk.store(false, .release);
         return outcome;
     }
 
-    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, writer_product: []const u8) !core.transcript.Writer {
+    fn persistFirst(self: *AbiSession) void {
+        switch (self.hold) {
+            .syncing => |*unconfirmed| if (self.transcript_writer != null and unconfirmed.opened == .none) {
+                unconfirmed.overdue = .initial;
+            },
+            .none, .yielding => _ = self.persistTranscript(),
+        }
+    }
+
+    fn saveUnsavedTurn(self: *AbiSession) void {
+        if (self.hold == .syncing or !self.last_transcript_outcome.owesSave()) return;
+        const outcome: core.transcript.FlushOutcome = switch (self.persistTranscript()) {
+            .none, .written => return,
+            .meta_failed => |err| .{ .meta_failed = err },
+            .failed => |err| .{ .failed = err },
+        };
+        core.util_log.warn("transcript", "{s}", .{core.transcript.unsavedTurn(outcome).?});
+    }
+
+    fn durableContentId(self: *AbiSession) ?core.content_id.ContentId {
+        const writer = if (self.transcript_writer) |*writer| writer else return null;
+        return writer.contentId() orelse .none;
+    }
+
+    fn acknowledgeHandoff(self: *AbiSession, runtime: *AbiRuntime) void {
+        const writer = if (self.transcript_writer) |*writer| writer else return;
+        const own_requests = runtime.handoffs.snapshot();
+        const pending = core.session_handoff.readRequest(writer.dir);
+        core.session_handoff.clear(writer.dir, own_requests.slice());
+        if (pending) |request| runtime.handoffs.forget(request.id);
+    }
+
+    fn writeOverdue(self: *AbiSession, overdue: session_hold.Overdue) !void {
+        switch (overdue) {
+            .nothing => {},
+            .failed => return error.EarlierWriteFailed,
+            .repair => {
+                const writer = &self.transcript_writer.?;
+                writer.follow(try core.transcript.repairTranscript(writer.dir, allocator, &writer.session_lock));
+            },
+            .initial => switch (self.persistTranscript()) {
+                .meta_failed, .failed => |err| return if (err == .out_of_memory) error.OutOfMemory else error.WriteFailed,
+                .none, .written => {},
+            },
+            .catch_up => |plan| {
+                const writer = &self.transcript_writer.?;
+                var claim = try core.transcript.Claim.acquire(allocator, writer.dir);
+                defer claim.release();
+                claim.setWriterProduct(runtime_settings.writerProduct());
+                try self.catchUpTranscript(&claim, plan, writer);
+            },
+        }
+    }
+
+    fn catchUpTranscript(self: *AbiSession, claim: *core.transcript.Claim, plan: core.transcript.CatchUp, writer: *core.transcript.Writer) !void {
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
-        const conversation = lease.conversation;
+        writer.follow(try claim.catchUp(plan, self.transcript_model, lease.conversation));
+        writer.markFlushed(lease.conversation);
+        self.last_transcript_outcome = if (plan.write == .nothing) .none else .written;
+    }
+
+    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, writer_product: []const u8, sync_gate: bool) !core.transcript.Writer {
         const dir = try allocator.dupe(u8, restored.claim.dir);
         const held_lock = restored.session_lock.* orelse {
             allocator.free(dir);
             return error.TranscriptBindingFailed;
         };
         restored.session_lock.* = null;
-        var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, conversation.len(), held_lock);
+        var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, restored.on_disk_messages, held_lock);
         errdefer writer.deinit();
         writer.setWriterProduct(writer_product);
+        writer.follow(restored.on_disk);
+        if (sync_gate) {
+            self.hold = .{ .syncing = .{ .opened = restored.on_disk.content, .overdue = .{ .catch_up = restored.plan } } };
+            return writer;
+        }
         restored.claim.setWriterProduct(writer_product);
-        self.last_transcript_outcome = switch (restored.state) {
-            .absent => outcome: {
-                restored.claim.writeInitial(self.transcript_model, conversation) catch |err|
-                    return transcriptWriteError(err);
-                break :outcome .written;
-            },
-            .behind => |on_disk| outcome: {
-                restored.claim.appendMissing(self.transcript_model, conversation, on_disk) catch |err|
-                    return transcriptWriteError(err);
-                break :outcome .written;
-            },
-            .same => |meta| outcome: {
-                if (meta) |saved| if (saved.eql(core.transcript.metaFields(self.transcript_model, conversation)))
-                    break :outcome .none;
-                restored.claim.writeMeta(self.transcript_model, conversation) catch |err|
-                    return transcriptWriteError(err);
-                break :outcome .written;
-            },
-        };
-        writer.markFlushed(conversation);
+        self.catchUpTranscript(restored.claim, restored.plan, &writer) catch |err| return transcriptWriteError(err);
         return writer;
     }
 
     fn setTranscriptModel(self: *AbiSession, model: []const u8) void {
         const writer = if (self.transcript_writer) |*writer| writer else return;
         const owned = allocator.dupe(u8, model) catch return;
-        allocator.free(self.transcript_model);
+        const previous = self.transcript_model;
         self.transcript_model = owned;
-        writer.model = owned;
+        writer.setModel(owned);
+        allocator.free(previous);
     }
 
-    fn tryBeginCompact(self: *AbiSession) bool {
-        self.call_mutex.lock();
-        defer self.call_mutex.unlock();
-        if (self.call_state != .idle) return false;
-        self.call_state = .compacting;
-        return true;
+    fn tryBeginCompact(self: *AbiSession, operation: session_hold.Operation) ?session_hold.Refused {
+        if (self.tryEnter(operation, .compacting)) |refused| return refused;
+        self.beginActivity(.compact);
+        return null;
     }
 
     fn finishCompact(self: *AbiSession) void {
+        self.endActivity();
         self.call_mutex.lock();
         defer self.call_mutex.unlock();
         std.debug.assert(self.call_state == .compacting);
         self.call_state = .idle;
     }
 
-    fn tryBeginMutation(self: *AbiSession) bool {
-        self.call_mutex.lock();
-        defer self.call_mutex.unlock();
-        if (self.call_state != .idle) return false;
-        self.call_state = .mutating;
-        return true;
+    fn tryBeginMutation(self: *AbiSession, operation: session_hold.Operation) ?session_hold.Refused {
+        return self.tryEnter(operation, .mutating);
     }
 
     fn finishMutation(self: *AbiSession) void {
@@ -3057,12 +3267,8 @@ const AbiSession = struct {
         self.call_state = .idle;
     }
 
-    fn tryBeginCheckpoint(self: *AbiSession) bool {
-        self.call_mutex.lock();
-        defer self.call_mutex.unlock();
-        if (self.call_state != .idle) return false;
-        self.call_state = .checkpointing;
-        return true;
+    fn tryBeginCheckpoint(self: *AbiSession, operation: session_hold.Operation) ?session_hold.Refused {
+        return self.tryEnter(operation, .checkpointing);
     }
 
     fn finishCheckpoint(self: *AbiSession) void {
@@ -3070,6 +3276,12 @@ const AbiSession = struct {
         defer self.call_mutex.unlock();
         std.debug.assert(self.call_state == .checkpointing);
         self.call_state = .idle;
+    }
+
+    fn setHold(self: *AbiSession, hold: session_hold.Hold) void {
+        self.call_mutex.lock();
+        defer self.call_mutex.unlock();
+        self.hold = hold;
     }
 
     fn commitCheckpointGeneration(self: *AbiSession, generation: u64) void {
@@ -3177,6 +3389,7 @@ const AbiSession = struct {
             },
             .prompt_profile = self.prompt_checkpoint_section,
             .goal = goal_section,
+            .content_id = self.durableContentId(),
         }, self.budget_state.profile.checkpointLimits());
         const pending_delivery_bytes = try session_checkpoint.pendingImageDeliveryBytes(lease.conversation);
         return .{
@@ -3245,6 +3458,7 @@ const AbiSession = struct {
             },
             .prompt_profile = self.prompt_checkpoint_section,
             .goal = goal_section,
+            .content_id = self.durableContentId(),
         }, self.budget_state.profile.checkpointLimits());
     }
 
@@ -3519,6 +3733,7 @@ const AbiSession = struct {
             mcp_state: []const u8,
             prompt_profile: []const u8,
             goal: []const u8,
+            content_id: ?core.content_id.ContentId,
 
             fn allows(
                 raw: *anyopaque,
@@ -3544,6 +3759,7 @@ const AbiSession = struct {
                     },
                     .prompt_profile = guard.prompt_profile,
                     .goal = guard.goal,
+                    .content_id = guard.content_id,
                 }, guard.profile.checkpointLimits()) catch {
                     guard.controller.failReplacementBudget(
                         guard.profile.hard_bytes +| 1,
@@ -3572,23 +3788,31 @@ const AbiSession = struct {
             .mcp_state = mcp_state,
             .prompt_profile = self.prompt_checkpoint_section,
             .goal = goal_section,
+            .content_id = self.durableContentId(),
         };
         // A concurrent abortCompact may still be inside `cancel` on
         // `budget_provider` when Core returns. Wait for it on every exit:
         // the provider lives in this frame, and until it drains Core answers
         // BUSY to the measurement below, which would poison the facade.
-        const report = self.core_session.compactUsingBorrowedProvider(
+        var report = self.core_session.compactUsingBorrowedProvider(
             operation_id,
-            .{ .commit_guard = .{
-                .ctx = &compact_guard,
-                .allowFn = CompactGuard.allows,
-            } },
+            .{
+                .commit_guard = .{
+                    .ctx = &compact_guard,
+                    .allowFn = CompactGuard.allows,
+                },
+                .on_summary_failure = .keep_history,
+            },
             budget_provider.provider(),
         ) catch |err| {
             self.core_session.awaitProviderCancelsDrained();
             return err;
         };
         self.core_session.awaitProviderCancelsDrained();
+        if (report.outcome == .summary_failed and controller.outcome() != .none) {
+            report.outcome = .refused;
+            report.summary_failure = .budget;
+        }
         self.recordTerminal(.compact, operation_id);
         const usage = self.measureDurableUsage() catch |err| {
             self.facade_poisoned.store(true, .release);
@@ -3659,12 +3883,16 @@ const AbiSession = struct {
         conversation_mode: session_checkpoint.ConversationMode,
         increment: ?IncrementRequest,
     ) !session_checkpoint.ExportReport {
+        const operation: session_hold.Operation = switch (conversation_mode) {
+            .projected => .session_control_export_checkpoint,
+            .full => if (increment == null) .session_control_export_state else .session_control_export_increment,
+        };
         if (self.facade_poisoned.load(.acquire))
             return error.InvalidSessionState;
         const runtime = self.runtime orelse return error.InvalidSessionState;
         var runtime_call = try runtime.catalogs.enterCall();
         defer runtime_call.deinit();
-        if (!self.tryBeginCheckpoint()) return error.SessionBusy;
+        if (self.tryBeginCheckpoint(operation)) |refused| return refused.err();
         defer self.finishCheckpoint();
         const bounded_limits = try self.budget_state.profile.boundCheckpointLimits(
             limits,
@@ -3724,6 +3952,7 @@ const AbiSession = struct {
             },
             .prompt_profile = self.prompt_checkpoint_section,
             .goal = goal_section,
+            .content_id = if (conversation_mode == .full) self.durableContentId() else null,
             .conversation_mode = conversation_mode,
         };
         if (increment) |request| {
@@ -3777,7 +4006,7 @@ const AbiSession = struct {
         const runtime = self.runtime orelse return error.InvalidSessionState;
         var runtime_call = try runtime.catalogs.enterCall();
         defer runtime_call.deinit();
-        if (!self.tryBeginCheckpoint()) return error.SessionBusy;
+        if (self.tryBeginCheckpoint(.session_control_describe)) |refused| return refused.err();
         defer self.finishCheckpoint();
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
@@ -3867,6 +4096,7 @@ const AbiSession = struct {
             .transcript = .{
                 .persisting = self.transcript_writer != null,
                 .last_outcome = self.last_transcript_outcome,
+                .content_id = self.durableContentId(),
             },
             .web_search = if (self.core_session.webSearchBackend()) |backend| .{
                 .base_url = try a.dupe(u8, backend.base_url),
@@ -3879,12 +4109,8 @@ const AbiSession = struct {
         };
     }
 
-    fn tryBeginDestroy(self: *AbiSession) bool {
-        self.call_mutex.lock();
-        defer self.call_mutex.unlock();
-        if (self.call_state != .idle) return false;
-        self.call_state = .destroying;
-        return true;
+    fn tryBeginDestroy(self: *AbiSession) ?session_hold.Refused {
+        return self.tryEnter(.session_destroy, .destroying);
     }
 
     fn cancelDestroy(self: *AbiSession) void {
@@ -3904,7 +4130,7 @@ const AbiSession = struct {
         const runtime = self.runtime orelse return error.InvalidSessionState;
         var runtime_call = try runtime.catalogs.enterCall();
         defer runtime_call.deinit();
-        if (!self.tryBeginMutation()) return error.SessionBusy;
+        if (self.tryBeginMutation(.skill_bind_policy)) |refused| return refused.err();
         defer self.finishMutation();
         try self.updateSkillsAdmitted(runtime, optional_host, spec);
     }
@@ -3996,7 +4222,7 @@ const AbiSession = struct {
     fn setModel(self: *AbiSession, model: []const u8) !void {
         if (self.facade_poisoned.load(.acquire))
             return error.InvalidSessionState;
-        if (!self.tryBeginMutation()) return error.SessionBusy;
+        if (self.tryBeginMutation(.session_control_set_model)) |refused| return refused.err();
         defer self.finishMutation();
         try self.setModelAdmitted(model);
     }
@@ -4095,7 +4321,7 @@ const AbiSession = struct {
     /// `{"goal":null}` or `{"goal":{…}}`, read under a checkpoint lease so
     /// no Run, compact or mutation changes it meanwhile.
     fn readGoal(self: *AbiSession) ![]u8 {
-        if (!self.tryBeginCheckpoint()) return error.SessionBusy;
+        if (self.tryBeginCheckpoint(.goal_get)) |refused| return refused.err();
         defer self.finishCheckpoint();
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
@@ -4113,7 +4339,7 @@ const AbiSession = struct {
     /// Revision 24 (issue #277): the Session's team as `team->describe` JSON,
     /// read under a checkpoint lease so no Run or mutation changes it.
     fn readTeam(self: *AbiSession) ![]u8 {
-        if (!self.tryBeginCheckpoint()) return error.SessionBusy;
+        if (self.tryBeginCheckpoint(.team_describe)) |refused| return refused.err();
         defer self.finishCheckpoint();
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
@@ -4127,7 +4353,7 @@ const AbiSession = struct {
     /// member's. A team-less Session yields none. Marking read mutates the
     /// inbox, so it takes the mutation gate.
     fn pollTeam(self: *AbiSession) !?[]u8 {
-        if (!self.tryBeginMutation()) return error.SessionBusy;
+        if (self.tryBeginMutation(.team_poll)) |refused| return refused.err();
         defer self.finishMutation();
         if (self.facade_poisoned.load(.acquire)) return error.InvalidSessionState;
         const sw = if (self.core_session.swarm) |*s| s else return null;
@@ -4144,7 +4370,7 @@ const AbiSession = struct {
     ) !void {
         if (self.facade_poisoned.load(.acquire))
             return error.InvalidSessionState;
-        if (!self.tryBeginMutation()) return error.SessionBusy;
+        if (self.tryBeginMutation(.session_control_update_permission_rules)) |refused| return refused.err();
         defer self.finishMutation();
         try self.updatePermissionRulesAdmitted(input);
     }
@@ -4212,7 +4438,7 @@ const AbiSession = struct {
     ) !void {
         if (self.facade_poisoned.load(.acquire))
             return error.InvalidSessionState;
-        if (!self.tryBeginMutation()) return error.SessionBusy;
+        if (self.tryBeginMutation(.session_control_update_permission_mode)) |refused| return refused.err();
         defer self.finishMutation();
         try self.updatePermissionModeAdmitted(mode);
     }
@@ -4333,7 +4559,7 @@ const AbiSession = struct {
         mode: mcp_session.BuildMode,
     ) !void {
         if (self.facade_poisoned.load(.acquire)) return error.InvalidSessionState;
-        if (!self.tryBeginMutation()) return error.SessionBusy;
+        if (self.tryBeginMutation(.mcp_update_selection)) |refused| return refused.err();
         defer self.finishMutation();
         if (selectors.len != 0 and self.core_session.runPolicy().configured_mcp) return error.InvalidSelection;
         if (selectors.len == 0 and self.mcp_selection == null) return;
@@ -5876,6 +6102,9 @@ pub fn setTestEpilogueHook(hook: ?TestEpilogueHook) void {
     test_epilogue_hook = hook;
 }
 
+pub const TestCopyHook = session_copies.TestCopyHook;
+pub const setTestCopyHook = session_copies.setTestCopyHook;
+
 fn invokeTestEpilogueHook(run_id: u64) void {
     if (comptime builtin.is_test) {
         if (test_epilogue_hook) |hook| hook.runFn(hook.ctx, run_id);
@@ -6378,6 +6607,15 @@ fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     return fail(status, message, out_error);
 }
 
+fn failSandboxAdmission(err: sandbox_admission.AdmissionError, out_error: ?*wire.OwnedBytesV1) u32 {
+    if (err == error.OutOfMemory) return failError(wire.STATUS_OUT_OF_MEMORY, err, out_error);
+    if (core.sandbox_exec.hostSupported()) return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    var buf: [1024]u8 = undefined;
+    const message = std.fmt.bufPrint(&buf, "{s}: {s}: {s}", .{ statusText(wire.STATUS_INVALID_ARGUMENT), @errorName(err), core.sandbox_exec.sessionRefusal() }) catch
+        return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    return fail(wire.STATUS_INVALID_ARGUMENT, message, out_error);
+}
+
 fn failInputError(err: anyerror, detail: ?[]const u8, out_error: ?*wire.OwnedBytesV1) u32 {
     const status = inputErrorStatus(err);
     if (detail) |message| return fail(status, message, out_error);
@@ -6477,7 +6715,8 @@ fn catalogLifecycleStatus(err: anyerror) u32 {
     return switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         error.ResourceLimit => wire.STATUS_RESOURCE_LIMIT,
-        error.RuntimeBusy, error.SessionBusy => wire.STATUS_BUSY,
+        error.RuntimeBusy, error.SessionBusy, error.SessionSyncing => wire.STATUS_BUSY,
+        error.SessionYielding => wire.STATUS_SESSION_HANDOFF_IN_PROGRESS,
         error.RuntimeUnavailable, error.InvalidSessionState => wire.STATUS_INVALID_STATE,
         error.UnsupportedFilesystem => wire.STATUS_SKILL_UNAVAILABLE,
         error.WrongRuntime, error.WrongWorkspace, error.InvalidWorkspace, error.InvalidSource => wire.STATUS_INVALID_ARGUMENT,
@@ -6503,7 +6742,8 @@ fn sessionMutationStatus(err: anyerror) u32 {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         error.ResourceLimit => wire.STATUS_RESOURCE_LIMIT,
         error.CheckpointBudgetRequired => wire.STATUS_CHECKPOINT_BUDGET_REQUIRED,
-        error.SessionBusy, error.RuntimeBusy => wire.STATUS_BUSY,
+        error.SessionBusy, error.SessionSyncing, error.RuntimeBusy => wire.STATUS_BUSY,
+        error.SessionYielding => wire.STATUS_SESSION_HANDOFF_IN_PROGRESS,
         error.InvalidSessionState, error.SkillCatalogNotBound, error.RuntimeUnavailable => wire.STATUS_INVALID_STATE,
         error.InvalidModel,
         error.InvalidRule,
@@ -7324,6 +7564,8 @@ const preview_bits = [_]struct { bit: u64, feature: @import("metacodes-ai").prev
     .{ .bit = wire.PREVIEW_COMMENT_GUARD, .feature = .comment_guard },
     .{ .bit = wire.PREVIEW_BACKGROUND_WATCHDOG, .feature = .background_watchdog },
     .{ .bit = wire.PREVIEW_MONITOR_EVENTS, .feature = .monitor_events },
+    .{ .bit = wire.PREVIEW_TASK_EVIDENCE, .feature = .task_evidence },
+    .{ .bit = wire.PREVIEW_TASK_VERIFICATION, .feature = .task_verification },
 };
 
 comptime {
@@ -7363,6 +7605,7 @@ fn runtimeCreateImpl(
         error.OutOfMemory => return fail(wire.STATUS_OUT_OF_MEMORY, runtime_settings.message(err), out_error),
         else => return fail(wire.STATUS_INVALID_ARGUMENT, runtime_settings.message(err), out_error),
     };
+    maybeRunStartupSessionMigration();
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -7432,6 +7675,8 @@ fn runtimeCreateImpl(
     const self = allocator.create(AbiRuntime) catch return fail(wire.STATUS_OUT_OF_MEMORY, "allocating Runtime failed", out_error);
     self.mcp_manager = null;
     self.configured_mcp = .{};
+    self.handoffs = .{};
+    self.copies = .{};
     var keep_self = false;
     defer if (!keep_self) allocator.destroy(self);
     self.catalogs = skill_catalog_handles.RuntimeCatalogs.init(allocator) catch |err|
@@ -8042,44 +8287,57 @@ const SessionBuildConfig = struct {
     new_session_id: ?core.session_id.SessionId = null,
     initial_goal: ?*const core.goal.Goal = null,
     lock_holder_out: ?*core.session_lock.LockHolder = null,
+    sync_gate: bool = false,
+    auto_title_enabled: bool = false,
 };
 
 const RestoredTranscript = struct {
     session_lock: *?core.session_lock.SessionLock,
     claim: *core.transcript.Claim,
-    state: State,
-
-    const State = union(enum) {
-        absent,
-        same: ?core.transcript.MetaFields,
-        behind: usize,
-    };
+    plan: core.transcript.CatchUp,
+    on_disk: core.transcript.SavedVersion,
+    on_disk_messages: usize,
 };
 
 const Supersession = struct {
     checkpoint_messages: usize,
-    transcript_messages: ?usize,
+    transcript: union(enum) {
+        messages: usize,
+        unreadable,
+        missing,
+    },
 };
 
-fn restoredTranscriptState(
-    checkpoint: *const core.conversation.Conversation,
+fn catchUpPlan(
+    decoded: *const session_checkpoint.Decoded,
     inspected: *const core.transcript.Inspected,
-) ?RestoredTranscript.State {
+) ?core.transcript.CatchUp {
     const present = switch (inspected.*) {
-        .absent => return .absent,
+        .absent => return if (decoded.content_id == null or decoded.content_id.? == .none) .{ .write = .initial } else null,
         .present => |*present| present,
     };
-    if (!present.complete) return null;
-    if (present.meta) |meta| {
-        if (meta.compact_boundary != checkpoint.compact_boundary) return null;
-        if ((meta.compact_summary == null) != (checkpoint.compact_summary == null)) return null;
-        if (meta.compact_summary) |summary| if (!std.mem.eql(u8, summary, checkpoint.compact_summary.?)) return null;
-    }
+    const known = decoded.content_id orelse return null;
     const on_disk = present.conversation.messages.items;
-    const saved = checkpoint.messages.items;
-    if (on_disk.len > saved.len or !session_checkpoint.representableEqual(on_disk, saved[0..on_disk.len])) return null;
-    if (on_disk.len < saved.len) return .{ .behind = on_disk.len };
-    return .{ .same = present.meta };
+    const saved = decoded.conversation.messages.items;
+    if (known == .none and !present.never_saved) return null;
+    if (!known.eql(present.saved.content)) {
+        const own_records = if (known == .none) on_disk.len else present.records_since orelse return null;
+        const own_start = on_disk.len - own_records;
+        if (on_disk.len > saved.len or !session_checkpoint.representableEqual(on_disk[own_start..], saved[own_start..on_disk.len])) return null;
+    }
+    const is_prefix = on_disk.len <= saved.len and session_checkpoint.representableEqual(on_disk, saved[0..on_disk.len]);
+    return .{
+        .drops_torn_record = !present.complete,
+        .on_disk = present.saved.digest,
+        .write = if (!is_prefix)
+            .rewrite
+        else if (on_disk.len < saved.len)
+            .{ .append = on_disk.len }
+        else if (present.meta != null and present.meta.?.eql(core.transcript.metaFields(decoded.model, &decoded.conversation)))
+            .nothing
+        else
+            .meta,
+    };
 }
 
 fn transcriptWriteError(err: anyerror) error{ OutOfMemory, TranscriptBindingFailed } {
@@ -8091,10 +8349,21 @@ const TranscriptPersistence = struct {
     saved_id: ?core.session_id.SessionId = null,
 };
 
+fn lockOptions(sync_gate: bool, own_requests: []const core.session_handoff.RequestId, holder_out: ?*core.session_lock.LockHolder) core.session_lock.AcquireOptions {
+    return .{
+        .presence = .{ .product = .init(runtime_settings.writerProduct()), .phase = if (sync_gate) .syncing else .idle },
+        .holder_out = holder_out,
+        .own_requests = own_requests,
+    };
+}
+
 const SavedTranscriptRead = struct {
     dir: []const u8,
+    lock_options: core.session_lock.AcquireOptions,
+    repairs: core.transcript.Repairs,
+    left_in_place: ?core.session_migrate.LeftInPlace,
     session_lock: ?core.session_lock.SessionLock = null,
-    lock_holder_out: ?*core.session_lock.LockHolder = null,
+    opened: ?core.transcript.Opened = null,
 
     fn read(ctx: *anyopaque, conversation: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
         const self: *SavedTranscriptRead = @ptrCast(@alignCast(ctx));
@@ -8102,8 +8371,9 @@ const SavedTranscriptRead = struct {
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         try core.transcript.checkWritableFormat(self.dir, allocator);
-        self.session_lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
-        try core.transcript.loadTranscriptForResume(conversation, self.dir, allocator, &self.session_lock.?);
+        self.session_lock = try core.session_lock.SessionLock.acquireWith(self.dir, self.lock_options);
+        if (self.left_in_place) |left| try left.confirm();
+        self.opened = try core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs);
     }
 };
 
@@ -8114,12 +8384,7 @@ const AbsentTranscript = struct {
     fn read(ctx: *anyopaque, _: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
         const self: *const AbsentTranscript = @ptrCast(@alignCast(ctx));
         try core.transcript.checkWritableFormat(self.dir, allocator);
-        var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const lock_path = std.fmt.bufPrintZ(&lock_buf, "{s}/{s}", .{ self.dir, core.session_lock.FILE_NAME }) catch return error.PathTooLong;
-        if (pfs.exists(lock_path.ptr)) {
-            var lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
-            lock.release();
-        }
+        try core.session_lock.awaitFree(self.dir, self.lock_holder_out);
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.PathTooLong;
         if (pfs.exists(file.ptr)) return error.TranscriptExists;
@@ -8150,6 +8415,7 @@ const RestoreHostConfig = struct {
     transcript: ?TranscriptPersistence = null,
     initial_goal: ?*const core.goal.Goal = null,
     lock_holder_out: ?*core.session_lock.LockHolder = null,
+    sync_gate: bool = false,
 };
 
 const InternalRestoreResult = struct {
@@ -8342,6 +8608,72 @@ fn routeDialect(
     return metask;
 }
 
+fn maybeRunStartupSessionMigration() void {
+    const legacy_root = core.state_root.legacySessionsRoot() orelse return;
+    const resolved_sessions = core.state_root.resolveSessionsRoot() catch return;
+    if (std.mem.eql(u8, legacy_root, resolved_sessions.path)) return;
+    var outcome = core.session_migrate.runStartupMigrationWith(allocator, legacy_root, resolved_sessions.path, .{ .once_per_process = true }) catch return;
+    defer outcome.deinit(allocator);
+    if (outcome.used_fallback) {
+        if (outcome.warning) |w| core.util_log.warn("session_migrate", "{s}", .{w});
+        _ = core.state_root.fallbackSessionsRootToStateRoot() catch {};
+    }
+    if (outcome.notice) |notice| core.util_log.warn("session_migrate", "{s}", .{notice});
+}
+
+fn canonicalSessionCwdOwned(a: std.mem.Allocator, raw_root: []const u8) error{OutOfMemory}![]u8 {
+    return core.transcript.canonicalSessionCwd(a, raw_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => return a.dupe(u8, raw_root),
+    };
+}
+
+fn legacySessionsRootOpt() ?core.transcript.StateRoot {
+    const legacy = core.state_root.legacySessionsRoot() orelse return null;
+    return .{ .path = legacy };
+}
+
+fn prepareSavedSessionDirForResume(
+    a: std.mem.Allocator,
+    sessions_root: core.transcript.StateRoot,
+    raw_root: []const u8,
+    canonical_root: []const u8,
+    id: core.session_id.SessionId,
+    lock_holder_out: ?*core.session_lock.LockHolder,
+) ![]u8 {
+    const found = (try core.transcript.resolveExistingSessionDirWithLegacyRoot(a, sessions_root, legacySessionsRootOpt(), raw_root, id)) orelse
+        return core.transcript.sessionDir(a, sessions_root, canonical_root, id);
+    if (!found.is_legacy_root and !found.is_legacy_hash) {
+        return found.path;
+    }
+    var free_found = true;
+    defer if (free_found) found.deinit(a);
+    core.transcript.checkWritableFormat(found.path, a) catch |err| switch (err) {
+        error.UnsupportedTranscriptFormat => return error.UnsupportedTranscriptFormat,
+        else => {},
+    };
+    const canonical_hash = try core.transcript.sessionCwdHash(a, canonical_root);
+    const place = core.session_migrate.moveForResume(a, found.path, sessions_root.path, canonical_hash[0..], id, .{ .limit_ms = core.session_migrate.ResumeWait.HOST_LIMIT_MS }) catch |err| switch (err) {
+        error.SessionLocked => {
+            if (lock_holder_out) |out| switch (core.session_lock.probe(found.path) catch .free) {
+                .free => {},
+                .held => |holder| out.* = holder,
+            };
+            return error.SessionAlreadyOpen;
+        },
+        error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
+        error.MigrationLockBusy, error.OutOfMemory => |e| return e,
+    };
+    switch (place) {
+        .shared => return core.transcript.sessionDir(a, sessions_root, canonical_root, id),
+        .stays => |why| {
+            core.util_log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), found.path, @errorName(why) });
+            free_found = false;
+            return found.path;
+        },
+    }
+}
+
 fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
     if (state_dir.len != 0) return state_dir;
     if (@import("platform").paths.metacodesHomeEnv() == null) return "";
@@ -8488,6 +8820,7 @@ fn buildAbiSession(
         else
             0,
         .prompt_checkpoint_section = prompt_section,
+        .auto_title_enabled = config.auto_title_enabled and config.transcript != null and config.restored == null,
     };
     keep_permission_state = true;
     keep_permission_audit = true;
@@ -8508,6 +8841,20 @@ fn buildAbiSession(
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
     if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
+    const rules_state_root: []const u8 = if (workspace.state_root.len > 0)
+        workspace.state_root
+    else if (core.state_root.resolve()) |resolved|
+        resolved.path
+    else |_|
+        "";
+    const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
+    defer allocator.free(session_cwd);
+    const saved_id = if (config.transcript) |persistence| persistence.saved_id else null;
+    var saved_dir: ?[]u8 = if (saved_id) |id|
+        try prepareSavedSessionDirForResume(allocator, config.transcript.?.state_root, config.workspace.root, session_cwd, id, config.lock_holder_out)
+    else
+        null;
+    defer if (saved_dir) |dir| allocator.free(dir);
     const oauth_gateway = usesMetaskGateway(workspace.state_root, config.base_url);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
@@ -8528,13 +8875,15 @@ fn buildAbiSession(
             resolved.path
         else |_|
             "",
+        .rules_state_root = rules_state_root,
+        .require_rules_state_root = true,
         .metask_ledger = oauth_gateway,
         .artifact_store = if (config.transcript) |persistence|
-            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } }
+            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } }
         else
             .session_under_workspace_home,
         .run_journal = if (config.transcript) |persistence| switch (config.run_journal) {
-            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } },
+            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } },
             else => config.run_journal,
         } else config.run_journal,
         .run_control = config.run_control,
@@ -8549,21 +8898,24 @@ fn buildAbiSession(
         .model_capabilities = config.model_capabilities,
         .team = config.team,
     };
-    const saved_id = if (config.transcript) |persistence| persistence.saved_id else null;
-    var saved_dir: ?[]u8 = if (saved_id) |id|
-        try core.transcript.sessionDir(allocator, config.transcript.?.state_root, config.workspace.root, id)
-    else
-        null;
-    defer if (saved_dir) |dir| allocator.free(dir);
     var saved_conversation = core.conversation.Conversation.init(allocator);
     defer saved_conversation.deinit();
+    const own_requests = runtime.handoffs.snapshot();
+    const lock_options = lockOptions(config.sync_gate, own_requests.slice(), config.lock_holder_out);
+    const shared_dir: ?[]u8 = if (saved_id) |id| try core.transcript.sessionDir(allocator, config.transcript.?.state_root, session_cwd, id) else null;
+    defer if (shared_dir) |dir| allocator.free(dir);
     var saved_read: SavedTranscriptRead = .{
         .dir = saved_dir orelse "",
-        .lock_holder_out = config.lock_holder_out,
+        .lock_options = lock_options,
+        .repairs = if (config.sync_gate) .deferred else .now,
+        .left_in_place = if (shared_dir) |dir| if (std.mem.eql(u8, dir, saved_dir.?)) null else .{
+            .sessions_root = config.transcript.?.state_root.path,
+            .shared_dir = dir,
+        } else null,
     };
     defer if (saved_read.session_lock) |*lock| lock.release();
     var new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
-        try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, id)
+        try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, id)
     else
         null else null;
     defer if (new_dir) |dir| allocator.free(dir);
@@ -8646,37 +8998,55 @@ fn buildAbiSession(
         allocator.free(self.transcript_model);
         self.transcript_model = &.{};
     }
+    var deletion: ?core.transcript.ForgottenDeletion = if (config.transcript) |persistence|
+        .{ .sessions_root = persistence.state_root.path, .id = self.core_session.session_id }
+    else
+        null;
+    errdefer if (deletion) |*forgotten| forgotten.remember(allocator);
     if (config.transcript) |persistence| {
         self.transcript_model = try allocator.dupe(u8, config.model);
         self.transcript_writer = if (saved_dir) |dir| blk: {
             if (saved_read.session_lock) |held_lock| {
                 saved_read.session_lock = null;
                 saved_dir = null;
-                break :blk core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, saved_conversation.len(), held_lock);
+                var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, saved_conversation.len(), held_lock);
+                const opened = saved_read.opened.?;
+                writer.follow(opened.saved);
+                if (config.sync_gate) self.hold = .{ .syncing = .{
+                    .opened = opened.as_found.content,
+                    .overdue = if (opened.needs_repair) .repair else .nothing,
+                } };
+                break :blk writer;
             }
-            const writer = try core.transcript.Writer.openExistingWithHolder(allocator, dir, self.transcript_model, saved_conversation.len(), config.lock_holder_out);
-            saved_dir = null;
-            break :blk writer;
+            return error.TranscriptBindingFailed;
         } else if (config.restored != null)
-            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, runtime_settings.writerProduct())
+            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, runtime_settings.writerProduct(), config.sync_gate)
         else if (new_dir) |dir| blk: {
             try core.transcript.checkWritableFormat(dir, allocator);
+            try deletion.?.forget();
             try core.util_fs.mkdirParents(dir);
-            var held_lock = try core.session_lock.SessionLock.acquireWithHolder(dir, config.lock_holder_out);
+            var held_lock = try core.session_lock.SessionLock.acquireWith(dir, lock_options);
             errdefer held_lock.release();
             var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
             const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.PathTooLong;
             if (pfs.exists(file.ptr)) return error.TranscriptExists;
+            try deletion.?.forget();
             new_dir = null;
-            break :blk core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, 0, held_lock);
-        } else core.transcript.Writer.initWithHolder(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id, config.lock_holder_out) catch |err| {
+            var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, 0, held_lock);
+            writer.follow(.absent);
+            break :blk writer;
+        } else core.transcript.Writer.initWithLock(allocator, session_cwd, persistence.state_root, self.transcript_model, self.core_session.session_id, lock_options) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.SessionAlreadyOpen) return error.SessionAlreadyOpen;
             if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
             return err;
         };
-        if (self.transcript_writer) |*writer| writer.setWriterProduct(runtime_settings.writerProduct());
+        if (self.transcript_writer) |*writer| {
+            writer.setWriterProduct(runtime_settings.writerProduct());
+            self.presence.adopt(lock_options.presence, writer.session_lock.acquired_wall_ns);
+        }
     }
+    if (config.sync_gate and self.hold == .none) self.hold = .{ .syncing = .{ .opened = .none } };
     self.core_session.recordSpansIn(if (self.transcript_writer) |*writer| writer.dir else null);
     // Session materialization proves that the restored state is encodable.
     // Capacity for a future Run is a separate admission question; requiring a
@@ -8727,8 +9097,15 @@ fn restoreCheckpointReporting(
     var inspected: core.transcript.Inspected = .absent;
     defer inspected.deinit(allocator);
     var restored_transcript: ?RestoredTranscript = null;
+    var deletion: ?core.transcript.ForgottenDeletion = if (config.transcript) |persistence|
+        .{ .sessions_root = persistence.state_root.path, .id = decoded.descriptor.session_id }
+    else
+        null;
+    errdefer if (deletion) |*forgotten| forgotten.remember(allocator);
     if (config.transcript) |persistence| {
-        const dir = try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, decoded.descriptor.session_id);
+        const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
+        defer allocator.free(session_cwd);
+        const dir = try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, decoded.descriptor.session_id);
         defer allocator.free(dir);
         const session_id = decoded.descriptor.session_id;
         if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
@@ -8738,9 +9115,18 @@ fn restoreCheckpointReporting(
             error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
             else => error.TranscriptBindingFailed,
         };
+        const checkpoint_messages = decoded.conversation.len();
+        if (decoded.content_id != null and decoded.content_id.? != .none and core.transcript.isDeleted(dir)) {
+            supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+            return error.CheckpointSuperseded;
+        }
+        const starts_over = (decoded.content_id == null or decoded.content_id.? == .none) and !core.transcript.hasTranscriptFile(dir);
+        if (starts_over) try deletion.?.forget();
         core.util_fs.mkdirParents(dir) catch return error.TranscriptBindingFailed;
-        session_lock = core.session_lock.SessionLock.acquireWithHolder(dir, config.lock_holder_out) catch |err| return switch (err) {
+        const own_requests = runtime.handoffs.snapshot();
+        session_lock = core.session_lock.SessionLock.acquireWith(dir, lockOptions(config.sync_gate, own_requests.slice(), config.lock_holder_out)) catch |err| return switch (err) {
             error.SessionAlreadyOpen => error.SessionAlreadyOpen,
+            error.HandoffInProgress => error.HandoffInProgress,
             else => error.TranscriptBindingFailed,
         };
         claim = core.transcript.Claim.acquire(allocator, dir) catch |err| return switch (err) {
@@ -8749,27 +9135,33 @@ fn restoreCheckpointReporting(
             error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
             else => error.TranscriptBindingFailed,
         };
-        const checkpoint_messages = decoded.conversation.len();
-        inspected = claim.?.inspect(allocator) catch |err| switch (err) {
+        inspected = claim.?.inspectSince(allocator, decoded.content_id orelse .none) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnsupportedTranscriptFormat => return error.UnsupportedTranscriptFormat,
             error.UnparsableRecord, error.TranscriptTooLarge, error.TranscriptLineTooLarge => {
-                supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript_messages = null };
+                supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .unreadable };
                 return error.CheckpointSuperseded;
             },
             else => return error.TranscriptBindingFailed,
         };
-        const state = restoredTranscriptState(&decoded.conversation, &inspected) orelse {
+        const plan = catchUpPlan(&decoded, &inspected) orelse {
             supersession.* = .{
                 .checkpoint_messages = checkpoint_messages,
-                .transcript_messages = switch (inspected) {
-                    .absent => null,
-                    .present => |*present| present.conversation.len(),
+                .transcript = switch (inspected) {
+                    .absent => .missing,
+                    .present => |*present| .{ .messages = present.conversation.len() },
                 },
             };
             return error.CheckpointSuperseded;
         };
-        restored_transcript = .{ .session_lock = &session_lock, .claim = &claim.?, .state = state };
+        if (inspected == .absent) try deletion.?.forget();
+        restored_transcript = .{
+            .session_lock = &session_lock,
+            .claim = &claim.?,
+            .plan = plan,
+            .on_disk = if (inspected == .present) inspected.present.saved else .absent,
+            .on_disk_messages = if (inspected == .present) inspected.present.conversation.len() else 0,
+        };
     }
     // The checkpoint's profile, not the Host's: a restored Session renders the
     // system prompt it rendered before.
@@ -9041,6 +9433,7 @@ fn restoreCheckpointReporting(
         .restored_transcript = if (restored_transcript) |*restored| restored else null,
         .initial_goal = config.initial_goal,
         .lock_holder_out = config.lock_holder_out,
+        .sync_gate = config.sync_gate,
     });
     if (decoded.saved) |saved| self.incremental_checkpoint = .{
         .digest = saved.digest,
@@ -9179,6 +9572,7 @@ const SessionDescriptionJson = struct {
         persisting: bool,
         last_outcome: []const u8,
         last_error: ?[]const u8,
+        content_id: ?[]const u8,
     },
     web_search: ?struct {
         base_url: []const u8,
@@ -9274,6 +9668,7 @@ fn encodeSessionDescription(
         .text = section.text,
         .interpolate = section.interpolate,
     };
+    var content_id_buf: [core.content_id.MAX_TEXT_BYTES]u8 = undefined;
     const dto = SessionDescriptionJson{
         .run_control = .{
             .project_rules = @tagName(description.run_control.project_rules),
@@ -9345,13 +9740,11 @@ fn encodeSessionDescription(
             .persisting = description.transcript.persisting,
             .last_outcome = switch (description.transcript.last_outcome) {
                 .none => "none",
-                .written => "written",
+                .written, .meta_failed => "written",
                 .failed => "failed",
             },
-            .last_error = switch (description.transcript.last_outcome) {
-                .none, .written => null,
-                .failed => |err| @tagName(err),
-            },
+            .last_error = if (description.transcript.last_outcome.reason()) |err| @tagName(err) else null,
+            .content_id = if (description.transcript.content_id) |content| content.write(&content_id_buf) else null,
         },
         .web_search = if (description.web_search) |search| .{
             .base_url = search.base_url,
@@ -9447,6 +9840,14 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or callbacks.on_event == null or
         (callbacks.on_ui_request != null and callbacks.release_response == null))
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
+    const auto_title_enabled: bool = switch (config.auto_title_code) {
+        wire.AUTO_TITLE_DEFAULT => false,
+        wire.AUTO_TITLE_ON => true,
+        wire.AUTO_TITLE_OFF => false,
+        else => return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error),
+    };
+    const sync_gate = syncGate(config.sync_gate_code) orelse
+        return fail(wire.STATUS_INVALID_ARGUMENT, "unknown sync gate code", out_error);
     const run_control = runControl(config.run_control_flags) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
     const kind = provider(host.provider_kind_code) orelse
@@ -9560,11 +9961,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const team_config = parseTeamConfig(host.team) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     if (shell == .sandboxed) {
-        sandbox_admission.validate(allocator) catch |err| return failError(
-            if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_INVALID_ARGUMENT,
-            err,
-            out_error,
-        );
+        sandbox_admission.validate(allocator) catch |err| return failSandboxAdmission(err, out_error);
     }
 
     var lock_holder: core.session_lock.LockHolder = .none;
@@ -9593,9 +9990,13 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .new_session_id = new_session_id,
         .initial_goal = initial_goal,
         .lock_holder_out = &lock_holder,
+        .sync_gate = sync_gate,
+        .auto_title_enabled = auto_title_enabled,
     }) catch |err| {
+        if (err == error.HandoffInProgress) return fail(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, handoff_refusal, out_error);
+        if (err == error.MigrationLockBusy) return fail(wire.STATUS_BUSY, core.session_migrate.moving_elsewhere, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
-            var msg_buf: [256]u8 = undefined;
+            var msg_buf: [core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
         }
         if (err == error.UnsupportedTranscriptFormat) {
@@ -9603,7 +10004,8 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
             defer diag_arena.deinit();
             const info: core.transcript.FormatInfo = if (transcript_persistence) |p| blk: {
                 const sid = p.saved_id orelse new_session_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
-                const dir = core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), workspace.root, sid) catch null;
+                const dir = if (found) |f| f.path else core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
                 break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             const msg = core.transcript.formatUnsupportedDiagnostic(diag_arena.allocator(), info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
@@ -9624,6 +10026,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
             out_error,
         );
     };
+    self.acknowledgeHandoff(runtime);
     out.* = self.handle();
     keep_binding = true;
     return wire.STATUS_OK;
@@ -9637,7 +10040,7 @@ fn sessionRestore(
     out_report: ?*wire.OwnedBytesV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
-    return sessionRestoreWithState(runtime_handle, config_ptr, callbacks_ptr, out_session, out_report, out_error, null, null);
+    return sessionRestoreWithState(runtime_handle, config_ptr, callbacks_ptr, out_session, out_report, out_error, null, null, false);
 }
 
 fn sessionRestoreWithState(
@@ -9649,6 +10052,7 @@ fn sessionRestoreWithState(
     out_error: ?*wire.OwnedBytesV1,
     initial_goal: ?*const core.goal.Goal,
     transcript: ?TranscriptPersistence,
+    sync_gate: bool,
 ) u32 {
     if (out_session) |out| out.* = null;
     if (out_report) |out| out.* = .{ .ptr = null, .len = 0 };
@@ -9771,11 +10175,7 @@ fn sessionRestoreWithState(
     const limits = parseCheckpointLimits(limits_raw) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     if (shell == .sandboxed) sandbox_admission.validate(allocator) catch |err|
-        return failError(
-            if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_INVALID_ARGUMENT,
-            err,
-            out_error,
-        );
+        return failSandboxAdmission(err, out_error);
     const workspace_scope_id = runtime.catalogs.scopeId(&workspace) catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     const repository_scope_id = runtime.catalogs.repositoryScopeId(&workspace) catch |err|
@@ -9823,6 +10223,7 @@ fn sessionRestoreWithState(
             .initial_goal = initial_goal,
             .transcript = transcript,
             .lock_holder_out = &lock_holder,
+            .sync_gate = sync_gate,
         },
         &current_skill_binding,
         source.interface(),
@@ -9831,8 +10232,9 @@ fn sessionRestoreWithState(
         &restored_session_id,
     ) catch |err| {
         if (supersession) |refused| return failSuperseded(refused, out_error);
+        if (err == error.HandoffInProgress) return fail(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, handoff_refusal, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
-            var msg_buf: [256]u8 = undefined;
+            var msg_buf: [core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
         }
         if (err == error.UnsupportedTranscriptFormat) {
@@ -9840,7 +10242,8 @@ fn sessionRestoreWithState(
             defer diag_arena.deinit();
             const info: core.transcript.FormatInfo = if (transcript) |p| blk: {
                 const sid = restored_session_id orelse p.saved_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
-                const dir = core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), workspace.root, sid) catch null;
+                const dir = if (found) |f| f.path else core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
                 break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             const msg = core.transcript.formatUnsupportedDiagnostic(diag_arena.allocator(), info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
@@ -9859,18 +10262,19 @@ fn sessionRestoreWithState(
             => wire.STATUS_CHECKPOINT_UNSUPPORTED,
             error.IncompatibleAbi => wire.STATUS_CHECKPOINT_INCOMPATIBLE,
             error.SourceFailed => wire.STATUS_CHECKPOINT_IO,
-            error.TranscriptBindingFailed => wire.STATUS_CHECKPOINT_IO,
+            error.TranscriptBindingFailed, error.StillMarkedDeleted => wire.STATUS_CHECKPOINT_IO,
             error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
             error.RuntimeUnavailable => wire.STATUS_INVALID_STATE,
             else => wire.STATUS_CORE_ERROR,
         }, err, out_error);
     };
     const encoded_report = encodeRestoreReport(allocator, &restored.report) catch |err| {
-        std.debug.assert(restored.session.tryBeginDestroy());
+        std.debug.assert(restored.session.tryBeginDestroy() == null);
         restored.session.core_session.destroy() catch unreachable;
         deinitAbiSession(restored.session, runtime);
         return failError(inputErrorStatus(err), err, out_error);
     };
+    restored.session.acknowledgeHandoff(runtime);
     report_out.* = .{ .ptr = encoded_report.ptr, .len = encoded_report.len };
     session_out.* = restored.session.handle();
     return wire.STATUS_OK;
@@ -9878,12 +10282,23 @@ fn sessionRestoreWithState(
 
 fn failSuperseded(refused: Supersession, out_error: ?*wire.OwnedBytesV1) u32 {
     var buf: [192]u8 = undefined;
-    const message = if (refused.transcript_messages) |count|
-        std.fmt.bufPrint(&buf, "checkpoint superseded: the checkpoint has {d} messages and the saved transcript, which differs from it, has {d}; nothing was written", .{ refused.checkpoint_messages, count })
-    else
-        std.fmt.bufPrint(&buf, "checkpoint superseded: the checkpoint has {d} messages and the saved transcript has a record that cannot be read; nothing was written", .{refused.checkpoint_messages});
+    const message = switch (refused.transcript) {
+        .messages => |count| std.fmt.bufPrint(&buf, "checkpoint superseded: the checkpoint has {d} messages and the saved transcript, which was changed elsewhere, has {d}; nothing was written", .{ refused.checkpoint_messages, count }),
+        .unreadable => std.fmt.bufPrint(&buf, "checkpoint superseded: the checkpoint has {d} messages and the saved transcript has a record that cannot be read; nothing was written", .{refused.checkpoint_messages}),
+        .missing => std.fmt.bufPrint(&buf, "checkpoint superseded: the checkpoint has {d} messages and the saved transcript is gone; nothing was written", .{refused.checkpoint_messages}),
+    };
     return fail(wire.STATUS_CHECKPOINT_SUPERSEDED, message catch "checkpoint superseded", out_error);
 }
+
+fn syncGate(code: u32) ?bool {
+    return switch (code) {
+        wire.SYNC_GATE_OFF => false,
+        wire.SYNC_GATE_ON => true,
+        else => null,
+    };
+}
+
+const handoff_refusal = "this session is being handed over to another application";
 
 fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.SessionInitializeConfigV1, callbacks: ?*const wire.SessionCallbacksV1, out_session: ?*?*wire.SessionHandle, out_report: ?*wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     if (out_session) |out| out.* = null;
@@ -9894,10 +10309,12 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
     defer runtime_call.deinit();
     const config = config_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "initialization config is required", out_error);
     const session_out = out_session orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
-    if (config.struct_size != @sizeOf(wire.SessionInitializeConfigV1) or config.reserved0 != 0 or config.reserved1 != 0 or
+    if (config.struct_size != @sizeOf(wire.SessionInitializeConfigV1) or config.reserved0 != 0 or
         (config.create_config == null) == (config.restore_config == null) or config.restore_transcript > 1 or
-        (config.create_config != null and config.restore_transcript != 0))
+        (config.create_config != null and (config.restore_transcript != 0 or config.sync_gate_code != wire.SYNC_GATE_OFF)))
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session initialization config", out_error);
+    const sync_gate = syncGate(config.sync_gate_code) orelse
+        return fail(wire.STATUS_INVALID_ARGUMENT, "unknown sync gate code", out_error);
     if (config.initial_goal_json.len > wire.MAX_METADATA_STRING_BYTES_V1)
         return fail(wire.STATUS_RESOURCE_LIMIT, "initial Goal exceeds the ABI metadata limit", out_error);
     const json = text(config.initial_goal_json) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
@@ -9917,10 +10334,10 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
             );
             break :persistence .{ .state_root = .{ .path = root.path } };
         } else null;
-        break :blk sessionRestoreWithState(runtime_handle, config.restore_config, callbacks, &session, out_report, out_error, goal, transcript);
+        break :blk sessionRestoreWithState(runtime_handle, config.restore_config, callbacks, &session, out_report, out_error, goal, transcript, sync_gate);
     };
     if (status != wire.STATUS_OK) return status;
-    if (config.create_config != null) _ = sessionFrom(session.?).persistTranscript();
+    if (config.create_config != null) sessionFrom(session.?).persistFirst();
     session_out.* = session;
     return wire.STATUS_OK;
 }
@@ -9934,8 +10351,9 @@ fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) 
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    if (!self.tryBeginDestroy()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginDestroy()) |refused| return failRefused(refused, out_error);
     self.auto_title.stopAndJoin();
+    self.saveUnsavedTurn();
     self.teamwork.deinit();
     self.core_session.destroy() catch |err| {
         self.cancelDestroy();
@@ -9952,9 +10370,9 @@ fn sessionAppendInput(handle: ?*wire.SessionHandle, input_ptr: ?*const wire.RunI
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.session_control_append_input)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
-    if (self.facade_poisoned.load(.acquire)) return fail(wire.STATUS_INVALID_STATE, "Session is poisoned", out_error);
+    if (self.facade_poisoned.load(.acquire)) return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "RunInputV1 is required", out_error);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -9980,9 +10398,9 @@ fn sessionPollEvents(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.session_control_poll_events)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
-    if (self.facade_poisoned.load(.acquire)) return fail(wire.STATUS_INVALID_STATE, "Session is poisoned", out_error);
+    if (self.facade_poisoned.load(.acquire)) return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) return wire.STATUS_OK;
     self.pollEvents() catch |err| {
         if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
@@ -10001,7 +10419,7 @@ fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBy
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.jobs_stop_all)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     const callback_status_before = self.callback_status.load(.acquire);
     self.auto_title.cancel();
@@ -10074,11 +10492,10 @@ fn sessionSetModel(
     emptyError(out_error);
     const self = sessionFrom(handle orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.session_control_set_model)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     if (model_view.len == 0)
         return fail(wire.STATUS_INVALID_ARGUMENT, "model is required", out_error);
     if (model_view.len > wire.MAX_METADATA_STRING_BYTES_V1)
@@ -10099,11 +10516,10 @@ fn sessionSetPromptProfile(
     emptyError(out_error);
     const self = sessionFrom(handle orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.session_control_set_prompt_profile)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const profile = parsePromptProfile(scratch.allocator(), profile_ptr) catch |err|
@@ -10171,11 +10587,10 @@ fn goalSet(
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid GoalSetV1", out_error);
     const objective = goalObjective(request.objective) catch |err|
         return failError(goalStatus(err), err, out_error);
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.goal_set)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     self.setGoalAdmitted(objective, if (request.token_budget == 0) null else request.token_budget) catch |err|
         return failError(goalStatus(err), err, out_error);
     return wire.STATUS_OK;
@@ -10213,11 +10628,10 @@ fn goalUpdate(
     } else if (update.action_code != 0) {
         return fail(wire.STATUS_INVALID_ARGUMENT, "action_code without GOAL_FIELD_ACTION must be zero", out_error);
     }
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.goal_update)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     self.updateGoalAdmitted(changes) catch |err|
         return failError(goalStatus(err), err, out_error);
     return wire.STATUS_OK;
@@ -10230,11 +10644,10 @@ fn goalClear(
     emptyError(out_error);
     const self = sessionFrom(handle orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.goal_clear)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     self.clearGoalAdmitted() catch |err|
         return failError(goalStatus(err), err, out_error);
     return wire.STATUS_OK;
@@ -10259,11 +10672,10 @@ fn sessionUpdateSkills(
     // consumer while its abort call drains. The Host contract still forbids
     // this overlap; the Core cancel counter is a provider-lifetime backstop,
     // not a general-purpose concurrency oracle for unrelated facade state.
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.skill_bind_policy)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     const policy = policy_ptr orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "Skill policy is required", out_error);
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -10296,11 +10708,10 @@ fn sessionUpdatePermissionRules(
     emptyError(out_error);
     const self = sessionFrom(handle orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.session_control_update_permission_rules)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     const rules = rules_ptr orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "permission rules are required", out_error);
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -10325,15 +10736,15 @@ fn sessionUpdatePermissionMode(
     const mode = permissionMode(permission_mode_code) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown permission mode", out_error);
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
+    if (self.refusedByHold(.session_control_update_permission_mode)) |refused| return failRefused(refused, out_error);
     if (self.updatePermissionModeDuringRun(mode)) |_| {
         return wire.STATUS_OK;
     } else |err| switch (err) {
         error.PermissionModeDisabled => return failError(sessionMutationStatus(err), err, out_error),
         error.NotRunning => {},
     }
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.session_control_update_permission_mode)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     self.updatePermissionModeAdmitted(mode) catch |err|
         return failError(sessionMutationStatus(err), err, out_error);
@@ -10365,11 +10776,10 @@ fn sessionRewindToUserMessage(
     emptyError(out_error);
     const self = sessionFrom(handle orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
-    if (!self.tryBeginMutation())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginMutation(.session_control_rewind_to_user_message)) |refused| return failRefused(refused, out_error);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     if (position == 0)
         return fail(wire.STATUS_INVALID_ARGUMENT, "message position counts from 1", out_error);
     // u64 and usize are the same width on the required 64-bit ABI.
@@ -10411,7 +10821,8 @@ fn sessionUpdateMcp(
             error.CheckpointBudgetRequired => wire.STATUS_CHECKPOINT_BUDGET_REQUIRED,
             error.NotRefreshed => wire.STATUS_MCP_NOT_REFRESHED,
             error.InvalidSelection, error.InvalidMcpBinding => wire.STATUS_INVALID_MCP_SELECTION,
-            error.SessionBusy => wire.STATUS_BUSY,
+            error.SessionBusy, error.SessionSyncing => wire.STATUS_BUSY,
+            error.SessionYielding => wire.STATUS_SESSION_HANDOFF_IN_PROGRESS,
             error.InvalidSessionState => wire.STATUS_INVALID_STATE,
             else => wire.STATUS_CORE_ERROR,
         }, err, out_error);
@@ -10457,14 +10868,15 @@ fn sessionRunInput(
     out_result: ?*wire.RunResultV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
-    return sessionRunInputImpl(handle, run_id, input_ptr, options_ptr, null, out_result, out_error);
+    return sessionRunInputImpl(.session_run_input, handle, run_id, input_ptr, options_ptr, null, out_result, out_error);
 }
 
 fn sessionRunInputConstrained(handle: ?*wire.SessionHandle, run_id: u64, input_ptr: ?*const wire.RunInputV1, options_ptr: ?*const wire.RunOptionsV1, constraints_ptr: ?*const wire.RunConstraintsV1, out_result: ?*wire.RunResultV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
-    return sessionRunInputImpl(handle, run_id, input_ptr, options_ptr, constraints_ptr, out_result, out_error);
+    return sessionRunInputImpl(.session_run_input_constrained, handle, run_id, input_ptr, options_ptr, constraints_ptr, out_result, out_error);
 }
 
 fn sessionRunInputImpl(
+    operation: session_hold.Operation,
     handle: ?*wire.SessionHandle,
     run_id: u64,
     input_ptr: ?*const wire.RunInputV1,
@@ -10482,7 +10894,7 @@ fn sessionRunInputImpl(
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    if (!self.tryBeginRun()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginRun(operation)) |refused| return failRefused(refused, out_error);
     self.core_session.last_model_error = null;
     self.pending_permission = null;
     self.clearStagedPermission();
@@ -10503,10 +10915,10 @@ fn sessionRunInputImpl(
     // other call can admit a Run in between.
     const admitted_before = self.core_session.lastAdmittedRunId();
     var autotitle_stop_reason: ?core.agent_loop.StopReason = null;
-    var autotitle_gate_allowed = true;
+    var autotitle_cleared = false;
     defer {
         const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
-        if (admitted_here) {
+        if (admitted_here and !self.core_session.lastRunLeftInputOut()) {
             const persist_outcome = self.persistTranscript();
             if (out_result) |out| {
                 out.transcript_outcome_code = transcriptOutcomeCode(persist_outcome);
@@ -10514,12 +10926,12 @@ fn sessionRunInputImpl(
             }
             if (self.auto_title_enabled) {
                 if (autotitle_stop_reason) |sr| {
-                    if (sr == .end_turn and autotitle_gate_allowed and !self.facade_poisoned.load(.acquire)) {
+                    if (sr == .end_turn and autotitle_cleared and !self.facade_poisoned.load(.acquire)) {
                         _ = self.auto_title.maybeStartAfterRun(
                             self.core_session,
                             if (self.transcript_writer) |*w| w else null,
                             sr,
-                            .{},
+                            .{ .resolved_enabled = true },
                         );
                     }
                 }
@@ -10528,7 +10940,15 @@ fn sessionRunInputImpl(
         if (out_result) |out| writeInputReconciliation(self, run_id, admitted_here, out);
     }
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
+    if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+        self.deliverPendingTitleUpdate() catch |err| {
+            if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            if (err == error.CallbackFailed) self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+            self.facade_poisoned.store(true, .release);
+            return self.failOnRecordedCallbackFailure(out_error);
+        };
+    }
     self.syncMetaskCatalog(false);
     const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "RunInputV1 is required", out_error);
     const options = options_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "run options are required", out_error);
@@ -10801,16 +11221,42 @@ fn sessionRunInputImpl(
     if (self.auto_title_enabled and
         result.stop_reason == .end_turn and
         !self.facade_poisoned.load(.acquire) and
-        self.transcript_writer != null and
         !self.auto_title.isAttempted())
     {
-        if (constraints) |owned| {
-            if (owned.native().request_gate) |gate| {
-                if (!gate.allowsRequest(.{
-                    .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
-                    .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
-                })) {
-                    autotitle_gate_allowed = false;
+        var config_auto_title: ?bool = null;
+        if (self.core_session.workspace.state_root.len > 0) {
+            const cfg = core.file_config.loadFromHome(allocator, self.core_session.workspace.state_root) catch core.file_config.FileConfig{};
+            defer cfg.deinit(allocator);
+            config_auto_title = cfg.auto_title;
+        }
+        const auto_title_will_run = core.session_autotitle.resolveEnabled(.{
+            .persist_transcript = self.transcript_writer != null,
+            .is_headless = false,
+            .agent_depth = self.core_session.agent_depth,
+            .is_teammate = self.core_session.isTeammateSession(),
+            .tty_skip_model = core.file_config.isTtySkipModelEnv(),
+            .explicit_override = self.core_session.auto_title_override,
+            .env_override = core.file_config.autoTitleEnvOverride(),
+            .config_auto_title = config_auto_title,
+        });
+        if (auto_title_will_run) {
+            autotitle_cleared = true;
+            if (self.transcript_writer) |*w| {
+                if (!w.hasExistingTitle()) {
+                    const profile_opt = self.core_session.selectAutoTitleProfileOwned(allocator) catch null;
+                    if (profile_opt) |profile| {
+                        profile.deinit(allocator);
+                        if (constraints) |owned| {
+                            if (owned.native().request_gate) |gate| {
+                                if (!gate.allowsRequest(.{
+                                    .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
+                                    .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
+                                })) {
+                                    autotitle_cleared = false;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -10824,6 +11270,14 @@ fn sessionRunInputImpl(
         run_id,
         terminalPhaseForStopReason(result.stop_reason),
     )) return self.failOnRecordedCallbackFailure(out_error);
+    if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+        self.deliverPendingTitleUpdate() catch |err| {
+            if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            if (err == error.CallbackFailed) self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+            self.facade_poisoned.store(true, .release);
+            return self.failOnRecordedCallbackFailure(out_error);
+        };
+    }
     const stop_code = switch (self.budget_state.last_outcome) {
         .budget_exhausted => wire.STOP_CHECKPOINT_BUDGET_EXHAUSTED,
         .resource_limit => wire.STOP_CHECKPOINT_RESOURCE_LIMIT,
@@ -10852,24 +11306,21 @@ fn sessionRunInputImpl(
 fn transcriptOutcomeCode(outcome: session_authority.TranscriptPersistOutcome) u32 {
     return switch (outcome) {
         .none => wire.TRANSCRIPT_OUTCOME_NONE,
-        .written => wire.TRANSCRIPT_OUTCOME_WRITTEN,
+        .written, .meta_failed => wire.TRANSCRIPT_OUTCOME_WRITTEN,
         .failed => wire.TRANSCRIPT_OUTCOME_FAILED,
     };
 }
 
 fn transcriptErrorCode(outcome: session_authority.TranscriptPersistOutcome) u32 {
-    return switch (outcome) {
-        .none, .written => wire.TRANSCRIPT_ERROR_NONE,
-        .failed => |err| switch (err) {
-            .permission_denied => wire.TRANSCRIPT_ERROR_PERMISSION_DENIED,
-            .no_space => wire.TRANSCRIPT_ERROR_NO_SPACE,
-            .path_not_found => wire.TRANSCRIPT_ERROR_PATH_NOT_FOUND,
-            .path_too_long => wire.TRANSCRIPT_ERROR_PATH_TOO_LONG,
-            .lock_busy => wire.TRANSCRIPT_ERROR_LOCK_BUSY,
-            .out_of_memory => wire.TRANSCRIPT_ERROR_OUT_OF_MEMORY,
-            .io_error => wire.TRANSCRIPT_ERROR_IO,
-            .unsupported_format => wire.TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT,
-        },
+    return switch (outcome.reason() orelse return wire.TRANSCRIPT_ERROR_NONE) {
+        .permission_denied => wire.TRANSCRIPT_ERROR_PERMISSION_DENIED,
+        .no_space => wire.TRANSCRIPT_ERROR_NO_SPACE,
+        .path_not_found => wire.TRANSCRIPT_ERROR_PATH_NOT_FOUND,
+        .path_too_long => wire.TRANSCRIPT_ERROR_PATH_TOO_LONG,
+        .lock_busy => wire.TRANSCRIPT_ERROR_LOCK_BUSY,
+        .out_of_memory => wire.TRANSCRIPT_ERROR_OUT_OF_MEMORY,
+        .io_error => wire.TRANSCRIPT_ERROR_IO,
+        .unsupported_format => wire.TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT,
     };
 }
 
@@ -10915,8 +11366,9 @@ fn sessionAbort(handle: ?*wire.SessionHandle, run_id: u64, reason_code: u32, out
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
+    if (self.refusedByHold(.session_abort)) |refused| return failRefused(refused, out_error);
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     const reason: core.agent_session.AbortReason = switch (reason_code) {
         wire.ABORT_USER_REQUEST => .user_interrupt,
         wire.ABORT_TIMEOUT => .timeout,
@@ -10952,8 +11404,9 @@ fn sessionSubmitInput(
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
+    if (self.refusedByHold(.session_submit_input)) |refused| return failRefused(refused, out_error);
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "SubmittedInputV1 is required", out_error);
     const out = out_receipt orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_receipt is required", out_error);
     if (run_id == 0 or input.struct_size != @sizeOf(wire.SubmittedInputV1) or input.reserved0 != 0 or
@@ -10962,12 +11415,15 @@ fn sessionSubmitInput(
     if (input.text.len > wire.MAX_SUBMITTED_INPUT_BYTES_V1)
         return fail(wire.STATUS_RESOURCE_LIMIT, "input exceeds AgentCore ABI v1 limit", out_error);
     const body = text(input.text) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    const sequence = self.core_session.submitInput(run_id, input.input_id, body) catch |err| return failError(switch (err) {
+    const sequence = self.core_session.submitInput(run_id, input.input_id, body) catch |err| return if (err == error.InputExceedsContextWindow) refused: {
+        var refusal: [512]u8 = undefined;
+        break :refused fail(wire.STATUS_RESOURCE_LIMIT, self.core_session.describeRefusedInput(&refusal, body), out_error);
+    } else failError(switch (err) {
         error.StaleRun => wire.STATUS_STALE_RUN,
         error.InputTooLate => wire.STATUS_TOO_LATE,
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
         error.InvalidInput, error.DuplicateInputId => wire.STATUS_INVALID_ARGUMENT,
-        error.InputLimitExceeded => wire.STATUS_RESOURCE_LIMIT,
+        error.InputLimitExceeded, error.InputExceedsContextWindow => wire.STATUS_RESOURCE_LIMIT,
         error.BudgetRequired => wire.STATUS_CHECKPOINT_BUDGET_REQUIRED,
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         // The Session maps these to the outcomes above; reaching here is a Core bug.
@@ -11000,8 +11456,9 @@ fn sessionUpdateCredential(
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
+    if (self.refusedByHold(.session_update_credential)) |refused| return failRefused(refused, out_error);
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     // The Core poisons a failed Run before the Run's thread sets the facade
     // flag; in that window the state must still outrank the candidate.
     self.core_session.checkCredentialUpdateState() catch
@@ -11017,7 +11474,7 @@ fn sessionUpdateCredential(
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
     }, err, out_error);
     self.metask_catalog_dirty.store(true, .release);
-    if (self.tryBeginMutation()) {
+    if (self.tryBeginMutation(.session_update_credential) == null) {
         defer self.finishMutation();
         self.syncMetaskCatalog(true);
     }
@@ -11072,8 +11529,7 @@ fn sessionCompact(
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    if (!self.tryBeginCompact())
-        return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    if (self.tryBeginCompact(.session_control_compact)) |refused| return failRefused(refused, out_error);
     defer self.finishCompact();
     var compact_persisted = false;
     const prev_terminal_kind = self.last_terminal_kind;
@@ -11089,12 +11545,17 @@ fn sessionCompact(
         }
     };
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     const out = out_result orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_result is required", out_error);
     self.syncMetaskCatalog(false);
-    const report = self.compactBudgeted(operation_id) catch |err|
-        return failError(compactStatus(err), err, out_error);
+    var model_failure = core.api_model_error.Capture{};
+    const report = report: {
+        const scope = core.api_model_error.Scope.enter(&model_failure);
+        defer scope.exit();
+        break :report self.compactBudgeted(operation_id) catch |err|
+            return failError(compactStatus(err), err, out_error);
+    };
     const persist_outcome = self.persistTranscript();
     compact_persisted = true;
     const window_tokens = self.core_session.provider.provider().maxInputTokens();
@@ -11106,7 +11567,7 @@ fn sessionCompact(
             .degraded => wire.COMPACT_DEGRADED,
             // A budget refusal of the replacement reports as the frozen v1
             // ABORTED code; the budget outcome carries the reason.
-            .aborted, .budget, .refused => wire.COMPACT_ABORTED,
+            .aborted, .budget, .refused, .summary_failed => wire.COMPACT_ABORTED,
         },
         .before_context_tokens = @intCast(report.before_tokens),
         .after_context_tokens = @intCast(report.after_tokens),
@@ -11120,7 +11581,32 @@ fn sessionCompact(
         .transcript_error_code = transcriptErrorCode(persist_outcome),
         .reserved = [_]u64{0} ** 1,
     };
+    var diagnostic: [1536]u8 = undefined;
+    const failure: ?core.compact_kernel.SummaryFailure = switch (report.outcome) {
+        .compacted, .no_change, .degraded, .aborted => null,
+        .summary_failed => report.summary_failure orelse .{ .request_failed = .empty },
+        .budget, .refused => .budget,
+    };
+    if (failure) |cause| writeDiagnostic(allocator, compactFailureText(&diagnostic, cause, &model_failure), out_error);
     return wire.STATUS_OK;
+}
+
+fn compactFailureText(
+    buf: []u8,
+    failure: core.compact_kernel.SummaryFailure,
+    model_failure: *const core.api_model_error.Capture,
+) []const u8 {
+    const unchanged = "the Conversation is unchanged";
+    if (failure == .request_failed and failure.request_failed == .err and model_failure.has_failure) {
+        const detail = model_failure.failure.view();
+        if (detail.http_status) |http_status|
+            return std.fmt.bufPrint(buf, "compact: the summary request failed with HTTP {d}: {s}; " ++ unchanged, .{ http_status, detail.message }) catch
+                "compact: the summary request failed; " ++ unchanged;
+        return std.fmt.bufPrint(buf, "compact: the summary request failed: {s}; " ++ unchanged, .{detail.message}) catch
+            "compact: the summary request failed; " ++ unchanged;
+    }
+    return std.fmt.bufPrint(buf, "compact: {f}; " ++ unchanged, .{failure}) catch
+        "compact: the summary could not be made; " ++ unchanged;
 }
 
 fn sessionAbortCompact(
@@ -11138,8 +11624,9 @@ fn sessionAbortCompact(
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
+    if (self.refusedByHold(.session_control_abort_compact)) |refused| return failRefused(refused, out_error);
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     self.core_session.abortCompact(operation_id) catch |err|
         return failError(compactStatus(err), err, out_error);
     return wire.STATUS_OK;
@@ -11160,8 +11647,9 @@ fn sessionAbortShell(
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
+    if (self.refusedByHold(.session_abort_shell)) |refused| return failRefused(refused, out_error);
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     self.core_session.abortShell(operation_id) catch |err| return switch (err) {
         error.InvalidOperationId => fail(wire.STATUS_INVALID_ARGUMENT, "operation_id must be nonzero", out_error),
         error.AbortTooLate => fail(wire.STATUS_TOO_LATE, "the shell command with this operation_id has already returned", out_error),
@@ -11259,6 +11747,21 @@ fn bufferRelease(buffer: ?*wire.OwnedBytesV1) callconv(.c) void {
     out.* = .{ .ptr = null, .len = 0 };
 }
 
+fn describeDirectories(
+    _: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = @import("directories.zig").describe(request, &failure) catch return jsonFailed(failure, out, out_error);
+    return ownedJson(out, encoded);
+}
+
 const runtime_api_v1 = wire.RuntimeApiV1{
     .struct_size = @sizeOf(wire.RuntimeApiV1),
     .reserved0 = 0,
@@ -11266,6 +11769,7 @@ const runtime_api_v1 = wire.RuntimeApiV1{
     .destroy = runtimeDestroy,
     .lock_process_spawn = process.localSpawnSerialLock,
     .unlock_process_spawn = process.localSpawnSerialUnlock,
+    .describe_directories = describeDirectories,
 };
 
 const session_api_v1 = wire.SessionApiV1{
@@ -11315,6 +11819,8 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .export_state = sessionExportState,
     .export_increment = sessionExportIncrement,
     .rollback_for_retry = SessionJsonCall(sessionRollbackForRetry).run,
+    .rename_session = SessionJsonCall(sessionRename).run,
+    .handoff = SessionJsonCall(sessionHandoff).run,
 };
 
 const legacy_session_control_api_v1 = blk: {
@@ -11324,6 +11830,8 @@ const legacy_session_control_api_v1 = blk: {
     value.export_state = null;
     value.rollback_for_retry = null;
     value.export_increment = null;
+    value.rename_session = null;
+    value.handoff = null;
     break :blk value;
 };
 
@@ -11418,6 +11926,17 @@ const team_api_v1 = wire.TeamApiV1{
     .take_spawn = SessionJsonCall(teamTakeSpawn).run,
 };
 
+fn failRefused(refused: session_hold.Refused, out_error: ?*wire.OwnedBytesV1) u32 {
+    return fail(refused.status(), refused.message(), out_error);
+}
+
+fn sessionRefused(refused: session_hold.Refused, failure: *auth_login.Failure) auth_login.Error {
+    return switch (refused) {
+        .busy => sessionBusy(failure),
+        .syncing, .yielding => auth_login.refuse(failure, refused.status(), refused.message()),
+    };
+}
+
 fn sessionBusy(failure: *auth_login.Failure) auth_login.Error {
     return auth_login.refuse(failure, wire.STATUS_BUSY, "the session is running, compacting or being changed");
 }
@@ -11427,7 +11946,7 @@ fn sessionUnusable(failure: *auth_login.Failure) auth_login.Error {
 }
 
 fn teamDeliverMessage(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.team_deliver_message)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return team_mail.deliver(if (self.core_session.swarm) |*sw| sw else null, request, failure);
@@ -11435,21 +11954,21 @@ fn teamDeliverMessage(self: *AbiSession, request: []const u8, failure: *auth_log
 
 fn teamReadInbox(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     _ = request;
-    if (!self.tryBeginCheckpoint()) return sessionBusy(failure);
+    if (self.tryBeginCheckpoint(.team_read_inbox)) |refused| return sessionRefused(refused, failure);
     defer self.finishCheckpoint();
     return team_mail.readInbox(if (self.core_session.swarm) |*sw| sw else null, failure);
 }
 
 fn teamTakeSpawn(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     _ = request;
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.team_take_spawn)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return team_mail.takeSpawn(if (self.core_session.swarm) |*sw| sw else null, failure);
 }
 
 fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.session_control_set_run_policy)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     const servers = if (self.runtime) |runtime_owner| runtime_owner.configured_mcp.latest() else null;
@@ -11469,21 +11988,21 @@ fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_lo
 }
 
 fn sessionSetReasoningEffort(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.session_control_set_reasoning_effort)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return session_route.setReasoningEffort(self.core_session, request, failure);
 }
 
 fn sessionSetAdditionalDirectories(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.session_control_set_additional_directories)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return session_route.setAdditionalDirectories(self.core_session, request, failure);
 }
 
 fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.session_control_set_route)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     var wiping: session_route.WipingAllocator = undefined;
@@ -11528,17 +12047,35 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
 
 fn sessionReloadHooks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     _ = request;
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.session_control_reload_hooks)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     if (self.teamwork.holdsSession()) return auth_login.refuse(failure, wire.STATUS_BUSY, "a teamwork proposal or run still uses the Session's hooks");
     return run_controls.reloadHooks(self.core_session, failure);
 }
 
+fn refuseTeamworkUnderProjectRules(self: *AbiSession, failure: *auth_login.Failure) auth_login.Error!void {
+    if (self.core_session.run_control.project_rules != .enforced) return;
+    var found = self.core_session.activeProjectRules(allocator) catch |err| switch (err) {
+        error.OutOfMemory => return auth_login.outOfMemory(failure),
+        else => return auth_login.refuse(failure, wire.STATUS_INVALID_STATE, @errorName(err)),
+    };
+    defer found.deinit(allocator);
+    const message = switch (found) {
+        .none => return,
+        .found => |rules| std.fmt.allocPrint(allocator, core.project_rule_activation.teamwork_refused_format, .{rules.directory}),
+        .unavailable => |path| std.fmt.allocPrint(allocator, core.project_rule_activation.lookup_unavailable_format, .{path}),
+    } catch return auth_login.outOfMemory(failure);
+    const refused = auth_login.refuse(failure, wire.STATUS_INVALID_STATE, message);
+    failure.owned_message = message;
+    return refused;
+}
+
 fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.teamwork_prepare)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     if (self.teamwork.observers == null and self.core_session.runtime.preview.teamwork and
         self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS != 0)
@@ -11552,9 +12089,10 @@ fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.
 }
 
 fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.teamwork_interview)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     return teamwork_session.interviewProposal(&self.teamwork, request, failure);
 }
@@ -11562,21 +12100,25 @@ fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_logi
 fn teamworkAbortInterview(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     self.call_mutex.lock();
     defer self.call_mutex.unlock();
+    if (session_hold.refusal(self.hold, .teamwork_abort_interview)) |refused| return sessionRefused(refused, failure);
     if (self.call_state == .destroying or self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return teamwork_session.abortInterview(&self.teamwork, request, failure);
 }
 
 fn teamworkStart(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.teamwork_start)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     return teamwork_session.start(&self.teamwork, request, failure);
 }
 
 fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.session_run_shell)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
+    self.beginActivity(.run);
+    defer self.endActivity();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     var record = try run_controls.runShell(self.core_session, request, failure);
     defer record.deinit();
@@ -11597,8 +12139,269 @@ fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.
     return record.takeResult();
 }
 
+fn sessionRename(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    const runtime = self.runtime orelse return sessionUnusable(failure);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return auth_login.refuse(failure, catalogLifecycleStatus(err), @errorName(err));
+    defer runtime_call.deinit();
+    if (self.tryBeginMutation(.session_control_rename_session)) |refused| return sessionRefused(refused, failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+
+    const RenameReq = struct {
+        custom_title: []const u8,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try provider_config.parse(RenameReq, arena, request, failure);
+
+    const writer = if (self.transcript_writer) |*w|
+        w
+    else
+        return provider_config.reject(
+            failure,
+            wire.STATUS_INVALID_STATE,
+            "the session has no persistent transcript",
+            "session_not_persisted",
+            &.{},
+        );
+
+    var outcome = self.auto_title.renameActive(writer, self.core_session.session_id, parsed.custom_title) catch |err| return switch (err) {
+        error.InvalidCustomTitle, error.TitleTooLong => provider_config.reject(
+            failure,
+            wire.STATUS_INVALID_ARGUMENT,
+            "custom_title must be valid UTF-8 within 256 bytes without control characters",
+            "invalid_custom_title",
+            &.{},
+        ),
+        error.UnsupportedTranscriptFormat => blk: {
+            const info = core.transcript.readFormatInfo(writer.dir, arena) catch core.transcript.FormatInfo{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            const owned_msg = core.transcript.formatUnsupportedDiagnostic(allocator, info) catch null;
+            const msg = owned_msg orelse "saved session uses a newer format version than this build supports; upgrade before continuing";
+            const fmt_ver = std.fmt.allocPrint(arena, "{d}", .{info.format_version}) catch "2";
+            const max_ver = std.fmt.allocPrint(arena, "{d}", .{core.transcript.FORMAT_VERSION}) catch "1";
+            const refused = provider_config.reject(
+                failure,
+                wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
+                msg,
+                "unsupported_transcript_format",
+                &.{
+                    .{ .key = "session_id", .value = self.core_session.session_id.asSlice() },
+                    .{ .key = "format_version", .value = fmt_ver },
+                    .{ .key = "max_supported_format_version", .value = max_ver },
+                    .{ .key = "writer_product", .value = info.writer_product },
+                    .{ .key = "kernel_version", .value = info.kernel_version },
+                },
+            );
+            failure.owned_message = owned_msg;
+            break :blk refused;
+        },
+        error.OutOfMemory => auth_login.outOfMemory(failure),
+        else => provider_config.reject(
+            failure,
+            wire.STATUS_CORE_ERROR,
+            "the active session cannot be renamed",
+            "transcript_rename_failed",
+            &.{.{ .key = "cause", .value = @errorName(err) }},
+        ),
+    };
+    defer outcome.deinit(allocator);
+
+    const display_label = self.computeLiveDisplayLabel(arena, outcome.display_label);
+    var out = auth_login.Writer.init();
+    defer out.deinit();
+    out.raw("{\"session_id\":") catch return auth_login.outOfMemory(failure);
+    out.string(self.core_session.session_id.asSlice()) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"title\":") catch return auth_login.outOfMemory(failure);
+    out.string(outcome.title) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"custom_title\":") catch return auth_login.outOfMemory(failure);
+    out.string(outcome.custom_title) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"auto_title\":") catch return auth_login.outOfMemory(failure);
+    out.string(outcome.auto_title) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"title_source\":") catch return auth_login.outOfMemory(failure);
+    out.string(@tagName(outcome.title_source)) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"display_label\":") catch return auth_login.outOfMemory(failure);
+    out.string(display_label) catch return auth_login.outOfMemory(failure);
+    out.raw("}") catch return auth_login.outOfMemory(failure);
+    return out.finish() catch auth_login.outOfMemory(failure);
+}
+
+const HandoffCall = struct {
+    action: enum { poll, decline, prepare_yield, abort_yield, confirm_synced },
+    host_wakeups: ?u32 = null,
+    request_id: ?[]const u8 = null,
+    reason: ?enum { host_queue, host_busy } = null,
+    content_id: ?[]const u8 = null,
+};
+
+fn sessionHandoff(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const call = try provider_config.parse(HandoffCall, scratch.allocator(), request, failure);
+    const request_id = if (call.request_id) |id_text| core.session_handoff.RequestId.fromSlice(id_text) orelse
+        return provider_config.invalid(failure, "invalid_request_id", &.{.{ .key = "request_id", .value = id_text }}) else null;
+    const reason: core.session_handoff.RefusalReason = if (call.reason) |given| switch (given) {
+        .host_queue => .host_queue,
+        .host_busy => .host_busy,
+    } else .host_busy;
+    if (call.action == .confirm_synced) {
+        const id_text = call.content_id orelse return provider_config.invalid(failure, "missing_content_id", &.{});
+        const shown = core.content_id.ContentId.parse(id_text) orelse
+            return provider_config.invalid(failure, "invalid_content_id", &.{.{ .key = "content_id", .value = id_text }});
+        return confirmSynced(self, shown, failure);
+    }
+    const dir = if (self.transcript_writer) |*writer| writer.dir else return provider_config.reject(failure, wire.STATUS_INVALID_STATE, "the session has no persistent transcript", "session_not_persisted", &.{});
+    return switch (call.action) {
+        .poll => pollHandoff(self, dir, call.host_wakeups orelse 0, failure),
+        .decline => blk: {
+            if (self.refusedByHold(.session_control_handoff_decline)) |refused| break :blk sessionRefused(refused, failure);
+            const declined = request_id orelse break :blk provider_config.invalid(failure, "missing_request_id", &.{});
+            if (core.session_handoff.readRequest(dir)) |pending| if (pending.id.eql(declined)) core.session_handoff.refuse(dir, declined, reason);
+            break :blk emptyResult(failure);
+        },
+        .prepare_yield => prepareYield(self, dir, request_id, failure),
+        .abort_yield => abortYield(self, dir, reason, failure),
+        .confirm_synced => unreachable,
+    };
+}
+
+fn emptyResult(failure: *auth_login.Failure) auth_login.Error![]u8 {
+    return allocator.dupe(u8, "{}") catch auth_login.outOfMemory(failure);
+}
+
+fn pollHandoff(self: *AbiSession, dir: []const u8, host_wakeups: u32, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    {
+        self.call_mutex.lock();
+        defer self.call_mutex.unlock();
+        if (self.call_state == .destroying) return sessionUnusable(failure);
+        if (session_hold.refusal(self.hold, .session_control_handoff_poll)) |refused| return sessionRefused(refused, failure);
+    }
+    _ = self.publishPresence(.{ .session = self, .host_wakeups = host_wakeups, .answers_requests = true });
+    const pending = core.session_handoff.readRequest(dir) orelse
+        return allocator.dupe(u8, "{\"request\":null}") catch auth_login.outOfMemory(failure);
+    var out = auth_login.Writer.init();
+    defer out.deinit();
+    writePendingRequest(&out, &pending) catch return auth_login.outOfMemory(failure);
+    return out.finish() catch auth_login.outOfMemory(failure);
+}
+
+fn writePendingRequest(out: *auth_login.Writer, pending: *const core.session_handoff.Request) !void {
+    try out.raw("{\"request\":{\"request_id\":");
+    try out.string(pending.id.slice());
+    try out.raw(",\"requester_product\":");
+    try out.string(pending.product.slice());
+    try out.raw(",\"requested_at_ms\":");
+    try out.number(@as(i64, @intCast(@divFloor(pending.requested_wall_ns, std.time.ns_per_ms))));
+    try out.raw("}}");
+}
+
+const NotReady = enum { run, compact, awaiting_user, background_job, share_copy_unsaved, retry_later, request_cancelled };
+
+fn notReady(reason: NotReady, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{{\"ready\":false,\"reason\":\"{s}\"}}", .{@tagName(reason)}) catch auth_login.outOfMemory(failure);
+}
+
+fn prepareYield(self: *AbiSession, dir: []const u8, request_id: ?core.session_handoff.RequestId, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (request_id) |asked| {
+        const pending = core.session_handoff.readRequest(dir) orelse return notReady(.request_cancelled, failure);
+        if (!pending.id.eql(asked)) return notReady(.request_cancelled, failure);
+    }
+    switch (self.publishPresence(.{ .session = self })) {
+        .idle => {},
+        .syncing => return notReady(.retry_later, failure),
+        .yielding => return sessionRefused(.yielding, failure),
+        .busy => |busy| switch (busy) {
+            inline .run, .compact, .awaiting_user, .background_job => |reason| {
+                if (request_id) |asked| core.session_handoff.refuse(dir, asked, @field(core.session_handoff.RefusalReason, @tagName(reason)));
+                return notReady(@field(NotReady, @tagName(reason)), failure);
+            },
+            .migrating => return notReady(.retry_later, failure),
+        },
+    }
+    {
+        self.call_mutex.lock();
+        defer self.call_mutex.unlock();
+        switch (self.hold) {
+            .none => {},
+            .syncing => return notReady(.retry_later, failure),
+            .yielding => return sessionRefused(.yielding, failure),
+        }
+        switch (self.call_state) {
+            .idle => {},
+            .running => return notReady(.run, failure),
+            .compacting => return notReady(.compact, failure),
+            .mutating, .checkpointing => return notReady(.retry_later, failure),
+            .destroying => return sessionUnusable(failure),
+        }
+        self.hold = .{ .yielding = request_id };
+        self.call_state = .mutating;
+    }
+    defer self.finishMutation();
+    self.auto_title.stopAndJoin();
+    const obstacle: ?core.session_handoff.RefusalReason = if (self.hasBackgroundWork())
+        .background_job
+    else if (self.last_transcript_outcome.owesSave() and self.persistTranscript().owesSave())
+        .share_copy_unsaved
+    else
+        null;
+    if (obstacle) |reason| {
+        self.setHold(.none);
+        _ = self.publishPresence(.{ .session = self });
+        if (request_id) |asked| core.session_handoff.refuse(dir, asked, reason);
+        return notReady(if (reason == .background_job) .background_job else .share_copy_unsaved, failure);
+    }
+    _ = self.publishPresence(.{ .session = self });
+    var id_buf: [core.content_id.MAX_TEXT_BYTES]u8 = undefined;
+    const content = self.durableContentId() orelse .none;
+    return std.fmt.allocPrint(allocator, "{{\"ready\":true,\"wakeups\":{d},\"content_id\":\"{s}\"}}", .{ self.presence.wakeupCount(), content.write(&id_buf) }) catch auth_login.outOfMemory(failure);
+}
+
+fn abortYield(self: *AbiSession, dir: []const u8, reason: core.session_handoff.RefusalReason, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    const given_up: ?core.session_handoff.RequestId = blk: {
+        self.call_mutex.lock();
+        defer self.call_mutex.unlock();
+        if (session_hold.refusal(self.hold, .session_control_handoff_abort_yield)) |refused| return sessionRefused(refused, failure);
+        const yielding = if (self.hold == .yielding) self.hold.yielding else return emptyResult(failure);
+        if (self.call_state != .idle) return sessionBusy(failure);
+        self.hold = .none;
+        break :blk yielding;
+    };
+    if (given_up) |id| core.session_handoff.refuse(dir, id, reason);
+    _ = self.publishPresence(.{ .session = self });
+    return emptyResult(failure);
+}
+
+fn confirmSynced(self: *AbiSession, shown: core.content_id.ContentId, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.tryBeginMutation(.session_control_handoff_confirm_synced)) |refused| return sessionRefused(refused, failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    const unconfirmed = switch (self.hold) {
+        .syncing => |unconfirmed| unconfirmed,
+        .none, .yielding => return provider_config.reject(failure, wire.STATUS_INVALID_STATE, "the session is not syncing", "not_syncing", &.{}),
+    };
+    var id_buf: [core.content_id.MAX_TEXT_BYTES]u8 = undefined;
+    if (!shown.eql(unconfirmed.opened)) return std.fmt.allocPrint(
+        allocator,
+        "{{\"synced\":false,\"reason\":\"changed_elsewhere\",\"content_id\":\"{s}\"}}",
+        .{unconfirmed.opened.write(&id_buf)},
+    ) catch auth_login.outOfMemory(failure);
+    self.writeOverdue(unconfirmed.overdue) catch |err| {
+        self.setHold(.{ .syncing = .{ .opened = unconfirmed.opened, .overdue = .failed } });
+        return provider_config.reject(failure, wire.STATUS_CHECKPOINT_IO, "the saved conversation could not be brought up to date; destroy the session and open it again", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }});
+    };
+    self.setHold(.none);
+    _ = self.publishPresence(.{ .session = self });
+    const content = self.durableContentId() orelse .none;
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"synced\":true,\"wrote\":\"{s}\",\"content_id\":\"{s}\"}}",
+        .{ @tagName(unconfirmed.overdue.wrote()), content.write(&id_buf) },
+    ) catch auth_login.outOfMemory(failure);
+}
+
 fn sessionRollbackForRetry(self: *AbiSession, _: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
-    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    if (self.tryBeginMutation(.session_control_rollback_for_retry)) |refused| return sessionRefused(refused, failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     self.core_session.rollbackForRetry() catch |err| return switch (err) {
@@ -11625,8 +12428,9 @@ fn shellOverBudget(failure: *auth_login.Failure) auth_login.Error {
 fn sessionRequestBackground(handle: ?*wire.SessionHandle, run_id: u64, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     emptyError(out_error);
     const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    if (self.refusedByHold(.session_request_background)) |refused| return failRefused(refused, out_error);
     if (self.facade_poisoned.load(.acquire))
-        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+        return fail(wire.STATUS_INVALID_STATE, self.poisonedBy(), out_error);
     if (run_id == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "run_id must be nonzero", out_error);
     self.core_session.requestBackground(run_id) catch |err| return failError(switch (err) {
         error.StaleRun => wire.STATUS_STALE_RUN,
@@ -11637,26 +12441,31 @@ fn sessionRequestBackground(handle: ?*wire.SessionHandle, run_id: u64, out_error
 }
 
 fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.refusedByHold(.jobs_list)) |refused| return sessionRefused(refused, failure);
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.list(self.core_session, &self.teamwork, request, failure);
 }
 
 fn jobsListTasks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.refusedByHold(.jobs_list_tasks)) |refused| return sessionRefused(refused, failure);
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return @import("task_ledger.zig").list(self.core_session, request, failure);
 }
 
 fn jobsDescribe(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.refusedByHold(.jobs_describe)) |refused| return sessionRefused(refused, failure);
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.describe(self.core_session, request, failure);
 }
 
 fn jobsCancel(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.refusedByHold(.jobs_cancel)) |refused| return sessionRefused(refused, failure);
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.cancel(self.core_session, request, failure);
 }
 
 fn jobsTakeDue(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.refusedByHold(.jobs_take_due)) |refused| return sessionRefused(refused, failure);
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.takeDue(self.core_session, request, failure);
 }
@@ -11676,6 +12485,54 @@ fn SessionJsonCall(comptime call: fn (*AbiSession, []const u8, *auth_login.Failu
             const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
             var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
             const encoded = call(self, request, &failure) catch return jsonFailed(failure, out, out_error);
+            return ownedJson(out, encoded);
+        }
+    };
+}
+
+fn SharingCall(comptime call: fn (*core.agent_session.AgentRuntime, *session_sharing.Outbox, []const u8, *auth_login.Failure) auth_login.Error![]u8) type {
+    return struct {
+        fn run(
+            runtime_handle: ?*wire.RuntimeHandle,
+            request_json: wire.BytesViewV1,
+            out_result_json: ?*wire.OwnedBytesV1,
+            out_error: ?*wire.OwnedBytesV1,
+        ) callconv(.c) u32 {
+            if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+            emptyError(out_error);
+            const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+            const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+            var runtime_call = runtime.catalogs.enterCall() catch |err|
+                return failError(catalogLifecycleStatus(err), err, out_error);
+            defer runtime_call.deinit();
+            const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+            var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+            const encoded = call(runtime.core_runtime, &runtime.handoffs, request, &failure) catch
+                return jsonFailed(failure, out, out_error);
+            return ownedJson(out, encoded);
+        }
+    };
+}
+
+fn CopyCall(comptime call: fn (*session_copies.ActiveCopies, []const u8, *auth_login.Failure) auth_login.Error![]u8) type {
+    return struct {
+        fn run(
+            runtime_handle: ?*wire.RuntimeHandle,
+            request_json: wire.BytesViewV1,
+            out_result_json: ?*wire.OwnedBytesV1,
+            out_error: ?*wire.OwnedBytesV1,
+        ) callconv(.c) u32 {
+            if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+            emptyError(out_error);
+            const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+            const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+            var runtime_call = runtime.catalogs.enterCall() catch |err|
+                return failError(catalogLifecycleStatus(err), err, out_error);
+            defer runtime_call.deinit();
+            const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+            var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+            const encoded = call(&runtime.copies, request, &failure) catch
+                return jsonFailed(failure, out, out_error);
             return ownedJson(out, encoded);
         }
     };
@@ -11701,15 +12558,61 @@ fn transcriptDeleteSession(
     return ownedJson(out, encoded);
 }
 
+fn transcriptRenameSession(
+    runtime_handle: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = transcript_admin.renameSession(runtime.core_runtime, request, &failure) catch
+        return jsonFailed(failure, out, out_error);
+    return ownedJson(out, encoded);
+}
+
+fn transcriptSetArchived(
+    runtime_handle: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = transcript_admin.setArchived(runtime.core_runtime, request, &failure) catch
+        return jsonFailed(failure, out, out_error);
+    return ownedJson(out, encoded);
+}
+
 const transcript_api_v1 = wire.TranscriptApiV1{
     .struct_size = @sizeOf(wire.TranscriptApiV1),
     .reserved0 = 0,
     .list_sessions = JsonCall(transcript_admin.listSessions).run,
     .read_messages = JsonCall(transcript_admin.readMessages).run,
     .resolve_session_id = JsonCall(transcript_admin.resolveSessionId).run,
-    .import_session = JsonCall(transcript_admin.importSession).run,
+    .import_session = CopyCall(transcript_admin.importSession).run,
     .delete_session = transcriptDeleteSession,
     .export_session = JsonCall(transcript_admin.exportSession).run,
+    .rename_session = transcriptRenameSession,
+    .set_archived = transcriptSetArchived,
+    .migrate_sessions = JsonCall(transcript_admin.migrateSessions).run,
+    .session_occupancy = SharingCall(session_sharing.occupancy).run,
+    .request_handoff = SharingCall(session_sharing.requestHandoff).run,
+    .import_progress = CopyCall(session_copies.importProgress).run,
 };
 
 const jobs_api_v1 = wire.JobsApiV1{
@@ -11905,6 +12808,7 @@ const auth_api_v1 = wire.AuthApiV1{
 };
 
 fn jsonFailed(failure: auth_login.Failure, out: *wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) u32 {
+    defer if (failure.owned_message) |msg| allocator.free(msg);
     if (failure.result) |result| out.* = .{ .ptr = result.ptr, .len = result.len };
     return fail(failure.status, failure.message, out_error);
 }
@@ -12302,15 +13206,18 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 36), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 39), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
     try std.testing.expect(api.team.?.take_spawn != null);
-    try std.testing.expectEqual(@as(u32, 56), api.transcript.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 104), api.transcript.?.struct_size);
     try std.testing.expect(api.transcript.?.delete_session != null);
     try std.testing.expect(api.transcript.?.export_session != null);
+    try std.testing.expect(api.transcript.?.rename_session != null);
+    try std.testing.expect(api.transcript.?.set_archived != null);
+    try std.testing.expect(api.transcript.?.migrate_sessions != null);
     try std.testing.expectEqual(@as(u32, 56), api.jobs.?.struct_size);
     try std.testing.expect(api.jobs.?.stop_all != null);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
@@ -12330,8 +13237,10 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
     try std.testing.expect(api.session_control.?.set_additional_directories != null);
     try std.testing.expect(api.session_control.?.rollback_for_retry == null);
-    try std.testing.expectEqual(@as(u32, 176), extended.session_control.?.struct_size);
+    try std.testing.expect(api.session_control.?.rename_session == null);
+    try std.testing.expectEqual(@as(u32, 192), extended.session_control.?.struct_size);
     try std.testing.expect(extended.session_control.?.rollback_for_retry != null);
+    try std.testing.expect(extended.session_control.?.rename_session != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);
     try std.testing.expect(api.goal != null);
@@ -15910,6 +16819,85 @@ test "reconcileRunFailure: cleanup failure after an idle Core still closes as po
     const detail = diagnostic.ptr.?[0..@intCast(diagnostic.len)];
     try std.testing.expect(std.mem.indexOf(u8, detail, "ResourceLimit") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "CallbackFailed") == null);
+}
+
+test "a Session stopped after a turn did not fit on the disk says so, then and on every later call" {
+    for ([_]session_authority.TranscriptPersistOutcome{ .written, .{ .failed = .permission_denied }, .{ .failed = .no_space } }) |last_turn| {
+        var fake = AbiSession{
+            .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+            .callback_status = .init(wire.STATUS_OK),
+            .facade_poisoned = .init(false),
+            .core_session = undefined,
+            .run_state_projector = run_state.Projector.init(std.testing.allocator),
+            .last_transcript_outcome = last_turn,
+        };
+        defer fake.run_state_projector.deinit();
+        fake.run_state_projector.begin(40);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer bufferRelease(&diagnostic);
+        try std.testing.expectEqual(
+            wire.STATUS_CORE_ERROR,
+            fake.reconcileRunFailure(.single, 40, wire.STATUS_CORE_ERROR, error.LeaseOpenFailed, true, &diagnostic),
+        );
+        const did_not_fit = last_turn == .failed and last_turn.failed == .no_space;
+        const detail = diagnostic.ptr.?[0..@intCast(diagnostic.len)];
+        try std.testing.expectEqual(did_not_fit, std.mem.startsWith(u8, detail, STOPPED_BY_FULL_DISK));
+        try std.testing.expect(std.mem.indexOf(u8, detail, "LeaseOpenFailed") != null);
+        try std.testing.expectEqual(did_not_fit, std.mem.eql(u8, fake.poisonedBy(), STOPPED_BY_FULL_DISK));
+        try std.testing.expect(fake.facade_poisoned.load(.acquire));
+    }
+}
+
+test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const cwd = root_buffer[0..root_len];
+    const native_runtime = try core.agent_session.AgentRuntime.create(
+        std.testing.allocator,
+        .{ .builtin_tools = &.{} },
+    );
+    defer native_runtime.destroy() catch unreachable;
+    const native_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{},
+    });
+    defer native_session.destroy() catch unreachable;
+    const notice_text = "Lean component is not installed and auto_download is disabled; run metacodes lean install --from <path>";
+    native_session.run_refusal_notice = try std.testing.allocator.dupe(u8, notice_text);
+
+    var fake = AbiSession{
+        .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = native_session,
+        .run_state_projector = run_state.Projector.init(std.testing.allocator),
+    };
+    defer fake.run_state_projector.deinit();
+    fake.run_state_projector.begin(30);
+    var lean_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&lean_diag);
+    try std.testing.expectEqual(
+        wire.STATUS_CORE_ERROR,
+        fake.reconcileRunFailure(native_session.session_id, 30, wire.STATUS_CORE_ERROR, error.AutoDownloadDisabled, false, &lean_diag),
+    );
+    const lean_detail = lean_diag.ptr.?[0..@intCast(lean_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, lean_detail, "metacodes lean install") != null);
+
+    fake.run_state_projector.begin(31);
+    var oom_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&oom_diag);
+    try std.testing.expectEqual(
+        wire.STATUS_OUT_OF_MEMORY,
+        fake.reconcileRunFailure(native_session.session_id, 31, wire.STATUS_OUT_OF_MEMORY, error.OutOfMemory, false, &oom_diag),
+    );
+    const oom_detail = oom_diag.ptr.?[0..@intCast(oom_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, oom_detail, "metacodes lean install") == null);
+    try std.testing.expect(std.mem.indexOf(u8, oom_detail, "OutOfMemory") != null);
 }
 
 test "reconcileRunFailure: a Host rejecting the poisoned terminal fails the Run with CALLBACK_FAILED (real Core session)" {
@@ -19797,6 +20785,179 @@ test "issue #430: context-window recovery is bounded and never trims durable his
         const recorded = fixture.session.core_session.last_model_error orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(core.api_model_error.Category.context_window, recorded.category);
     }
+}
+
+fn expectLeftOut(fixture: *AutoCompactFixture, code: []const u8, phrase: []const u8) !void {
+    try std.testing.expect(fixture.session.core_session.lastRunLeftInputOut());
+    const recorded = fixture.session.core_session.last_model_error orelse return error.TestUnexpectedResult;
+    const seen = recorded.view();
+    try std.testing.expectEqual(core.api_model_error.Category.context_window, seen.category);
+    try std.testing.expectEqual(core.api_model_error.Retry.not_retryable, seen.retry);
+    try std.testing.expectEqual(@as(?u16, null), seen.http_status);
+    try std.testing.expectEqual(@as(u32, 0), seen.attempts);
+    try std.testing.expectEqualStrings(code, seen.code orelse return error.TestUnexpectedResult);
+    try std.testing.expect(std.mem.indexOf(u8, seen.message, phrase) != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.message, "K tokens") != null);
+}
+
+test "a message that alone does not fit the model's window is left out of the Conversation before any request" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(0, 0, 2);
+    try fixture.setProfile(.{});
+    const huge = try std.testing.allocator.alloc(u8, 200 * 1024);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'h');
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-message",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "answer to the small message" }},
+    };
+    const before = fixture.session.core_session.conversation.len();
+    const usage_before = fixture.session.budget_state.durable_usage_bytes;
+    const execution = try fixture.run(1, huge, &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try completedStop(execution));
+    try std.testing.expectEqual(@as(u32, 0), script.sampling_calls);
+    try std.testing.expectEqual(@as(u32, 0), script.summary_calls);
+    try std.testing.expectEqual(before, fixture.session.core_session.conversation.len());
+    try std.testing.expectEqual(usage_before, fixture.session.budget_state.durable_usage_bytes);
+    try expectLeftOut(&fixture, "message_exceeds_context_window", "It was not sent and is not part of the conversation.");
+
+    const next = try fixture.run(2, "a small message", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(next));
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expect(!fixture.session.core_session.lastRunLeftInputOut());
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(&fixture.session.core_session.conversation, "a small message"));
+    try std.testing.expectEqual(before + 2, fixture.session.core_session.conversation.len());
+}
+
+test "an unanswered earlier message that alone does not fit leaves every new message out until it is rewound" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(0, 0, 2);
+    const huge = try std.testing.allocator.alloc(u8, 200 * 1024);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'h');
+    try fixture.session.core_session.conversation.appendText(.user, huge);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-pending",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "answer after the rewind" }},
+    };
+    const before = fixture.session.core_session.conversation.len();
+    const execution = try fixture.run(1, "a small follow-up", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try completedStop(execution));
+    try std.testing.expectEqual(@as(u32, 0), script.sampling_calls);
+    try std.testing.expectEqual(@as(u32, 0), script.summary_calls);
+    try std.testing.expectEqual(before, fixture.session.core_session.conversation.len());
+    try std.testing.expectEqual(@as(usize, 0), conversationHasText(&fixture.session.core_session.conversation, "a small follow-up"));
+    try expectLeftOut(&fixture, "pending_message_exceeds_context_window", "(position 3)");
+
+    try fixture.session.core_session.rewindToUserMessage(try core.conversation.MessagePosition.fromOrdinal(3));
+    const next = try fixture.run(2, "a small follow-up", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(next));
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(&fixture.session.core_session.conversation, "a small follow-up"));
+}
+
+test "a large history with a small message still compacts before the first request and keeps the message" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(4, 40 * 1024, 10);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-history",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "done" }},
+    };
+    const execution = try fixture.run(1, "next step", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(execution));
+    try std.testing.expect(!fixture.session.core_session.lastRunLeftInputOut());
+    try std.testing.expectEqual(@as(u32, 1), script.summary_calls);
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expectEqualStrings("pre_sampling_pending_turn_threshold;", fixture.events.causeList());
+    const conversation = &fixture.session.core_session.conversation;
+    try std.testing.expect(conversation.compact_summary != null);
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(conversation, "next step"));
+}
+
+fn submitOversizedInputs(script: *AutoCompactScriptProvider) void {
+    if (script.sampling_calls != 1) return;
+    const facade = script.facade orelse {
+        script.hook_failed = true;
+        return;
+    };
+    const session = facade.core_session;
+    const huge = std.heap.page_allocator.alloc(u8, 200 * 1024) catch {
+        script.hook_failed = true;
+        return;
+    };
+    defer std.heap.page_allocator.free(huge);
+    @memset(huge, 'h');
+    const medium = std.heap.page_allocator.alloc(u8, 72 * 1024) catch {
+        script.hook_failed = true;
+        return;
+    };
+    defer std.heap.page_allocator.free(medium);
+    @memset(medium, 'm');
+    if (session.submitInput(script.run_id, 1, huge)) |_| {
+        script.hook_failed = true;
+    } else |err| if (err != error.InputExceedsContextWindow) {
+        script.hook_failed = true;
+    }
+    const first = session.submitInput(script.run_id, 2, medium) catch 0;
+    if (first != 1) script.hook_failed = true;
+    medium[0] = 'n';
+    if (session.submitInput(script.run_id, 3, medium)) |_| {
+        script.hook_failed = true;
+    } else |err| if (err != error.InputExceedsContextWindow) {
+        script.hook_failed = true;
+    }
+    var refusal: [512]u8 = undefined;
+    if (std.mem.indexOf(u8, session.describeRefusedInput(&refusal, medium), "It was not accepted.") == null)
+        script.hook_failed = true;
+    const small = session.submitInput(script.run_id, 4, "a small interjection") catch 0;
+    if (small != 2) script.hook_failed = true;
+}
+
+test "submit_input refuses an input that does not fit, alone or with the inputs waiting before it, and the Run goes on" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{ .tools = &.{"Read"}, .permission_mode = .bypass_permissions });
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "note" });
+    try fixture.seed(0, 0, 2);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-interjection",
+        .window_tokens = 60_000,
+        .sampling = &.{
+            .{ .tool = .{ .text = "reading", .name = "Read", .input = "{\"file_path\":\"note.txt\"}" } },
+            .{ .text = "done" },
+        },
+        .on_sampling = submitOversizedInputs,
+    };
+    const execution = try fixture.run(1, "start", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(execution));
+    try std.testing.expect(!script.hook_failed);
+    try std.testing.expectEqual(@as(u32, 2), script.sampling_calls);
+    const counts = fixture.session.core_session.runInputReconciliation(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), counts.accepted);
+    try std.testing.expectEqual(@as(u32, 2), counts.adopted);
+    const conversation = &fixture.session.core_session.conversation;
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(conversation, "a small interjection"));
+    for (conversation.messages.items) |message| for (message.blocks) |block| switch (block) {
+        .text => |body| {
+            try std.testing.expect(!std.mem.startsWith(u8, body, "hhhh"));
+            try std.testing.expect(!std.mem.startsWith(u8, body, "nmmm"));
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(session_budget.Outcome.none, fixture.session.budget_state.last_outcome);
+    try std.testing.expectEqual(try fixture.exportedBytes(), fixture.session.budget_state.durable_usage_bytes);
 }
 
 test "issue #430: checkpoint soft pressure compacts; usage is re-measured and pending input survives" {

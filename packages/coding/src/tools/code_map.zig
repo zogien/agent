@@ -8,6 +8,7 @@
 //!     fn extractSymbols    (60-95)  pub fn extractSymbols(...) !Symbols
 const std = @import("std");
 const pfs = @import("platform").fs;
+const filesystem = @import("../sandbox/filesystem.zig");
 const common = @import("metacodes-guard").tools.common;
 const path_mod = @import("metacodes-base").util.path;
 const toolchain = @import("metacodes-base").util.toolchain;
@@ -97,6 +98,7 @@ pub fn executeBody(ctx: *const ToolContext, args: []const u8) anyerror!ToolResul
 
 fn executeToWriter(ctx: *const ToolContext, args: []const u8, w: *std.Io.Writer) anyerror!void {
     const allocator = ctx.allocator;
+    if (filesystem.enabled(ctx)) return symbol_provider.refuseInSandbox(ctx, "CodeMap");
     const path_raw = common.extractJsonArg(args, "path") orelse return error.MissingPath;
     if (path_raw.len == 0) return error.EmptyPath;
     // 归一化(展开 ~、折叠、查 traversal)。path 可能含 glob 通配(src/**/*.zig),
@@ -152,7 +154,7 @@ fn mapOneFile(
         .unavailable => |u| return printNoOutline(w, file, u),
     }
 
-    const source = readFile(allocator, file) catch |e| {
+    const source = readFile(ctx, allocator, file) catch |e| {
         if (e == error.FileTooLarge) {
             try w.print("{s}\n  (file too large to parse; limit {d} bytes)\n", .{ file, MAX_SOURCE_BYTES });
             return;
@@ -239,8 +241,13 @@ fn renderRow(w: *std.Io.Writer, s: symbols.Symbol, depth: usize) !void {
 // helpers
 // ---------------------------------------------------------------------------
 
-fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const fd = pfs.openZ(path, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const absolute = try filesystem.absolutePath(ctx, allocator, path);
+    defer allocator.free(absolute);
+    const fd = switch (pfs.openForReading(absolute) catch return error.FileNotFound) {
+        .file => |file| file,
+        .special => return error.NotRegularFile,
+    };
     defer pfs.close(fd);
     return try common.readAllFromFdCapped(fd, allocator, MAX_SOURCE_BYTES);
 }
@@ -266,7 +273,9 @@ fn listFiles(allocator: std.mem.Allocator, glob: []const u8, ctx: *const ToolCon
         glob_z.ptr,
         null,
     };
-    const raw = try common.spawnCaptureStdoutCapped(argv[0..argv.len], allocator, ctx.abort, 0, LIST_BYTE_CAP);
+    const spawned = try common.spawnCaptureWithStderrTimed(argv[0..argv.len], allocator, ctx.abort, 0, null, LIST_BYTE_CAP, filesystem.spawnCwd(ctx));
+    allocator.free(spawned.stderr);
+    const raw = spawned.stdout;
     defer allocator.free(raw);
 
     var files: std.ArrayList([]const u8) = .empty;

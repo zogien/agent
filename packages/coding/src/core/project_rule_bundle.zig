@@ -16,6 +16,7 @@ const evaluation = @import("rule_evaluation.zig");
 const build_bundle = @import("rule_build_bundle.zig");
 const spec_mod = @import("metacodes-guard").core.project_rule_spec;
 const kernel = @import("metacodes-guard").formal.project_harness_runtime;
+const lean_trigger = @import("../formal/lean_trigger.zig");
 
 pub const BUNDLE_SCHEMA = "metacodes-project-rule-bundle-v2";
 pub const ACTIVE_SCHEMA = "metacodes-project-rule-active-v2";
@@ -125,13 +126,76 @@ pub fn hasActive(directory: []const u8) bool {
     // access(F_OK) follows symlinks, so a dangling active.json symlink would
     // otherwise look exactly like "never configured" and disable governance.
     if (pfs.isSymlink(@ptrCast(path.ptr))) return true;
-    return pfs.exists(@ptrCast(path.ptr));
+    return pfs.presence(@ptrCast(path.ptr)) != .absent;
+}
+
+pub fn activeProjectSha256(allocator: std.mem.Allocator, directory: []const u8) ?[64]u8 {
+    const raw = readActivePointerBytes(allocator, directory) orelse return null;
+    defer allocator.free(raw);
+    const Probe = struct { body: struct { project_sha256: []const u8 } };
+    const parsed = std.json.parseFromSlice(Probe, allocator, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    return parseHex(parsed.value.body.project_sha256);
+}
+
+pub fn sameActivePointer(allocator: std.mem.Allocator, first: []const u8, second: []const u8) bool {
+    const first_bytes = readActivePointerBytes(allocator, first) orelse return false;
+    defer allocator.free(first_bytes);
+    const second_bytes = readActivePointerBytes(allocator, second) orelse return false;
+    defer allocator.free(second_bytes);
+    return std.mem.eql(u8, first_bytes, second_bytes);
+}
+
+fn readActivePointerBytes(allocator: std.mem.Allocator, directory: []const u8) ?[]u8 {
+    const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ directory, ACTIVE_FILE }) catch return null;
+    defer allocator.free(path);
+    return readPath(allocator, path, MAX_BUNDLE_BYTES) catch null;
 }
 
 const OptionalActive = union(enum) {
     missing,
     loaded: LoadedActive,
 };
+
+pub const PromoteEnsuringKernelInput = struct {
+    evidence_dir: []const u8,
+    evaluation_dir: ?[]const u8 = null,
+    project_rules_dir: []const u8,
+    candidate_id: [64]u8,
+    project_sha256: [64]u8,
+    shadow_receipt_id: [64]u8,
+    promoter_sha256: [64]u8,
+    trusted_build_files: build_bundle.TrustedFiles,
+    abort: ?*const @import("metacodes-base").util.abort.AbortSignal = null,
+};
+
+pub fn promoteEnsuringKernel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    input: PromoteEnsuringKernelInput,
+    lean_opts: lean_trigger.EnsureOptions,
+) !PromoteResult {
+    var opts = lean_opts;
+    if (opts.abort == null) opts.abort = input.abort;
+    _ = try lean_trigger.ensureProjectKernel(allocator, io, opts);
+    const config = switch (kernel.loadConfig()) {
+        .configured => |value| value,
+        .missing => return error.ProjectKernelConfigurationMissing,
+        .invalid => return error.ProjectKernelConfigurationInvalid,
+    };
+    return promote(allocator, .{
+        .evidence_dir = input.evidence_dir,
+        .evaluation_dir = input.evaluation_dir,
+        .project_rules_dir = input.project_rules_dir,
+        .candidate_id = input.candidate_id,
+        .project_sha256 = input.project_sha256,
+        .shadow_receipt_id = input.shadow_receipt_id,
+        .promoter_sha256 = input.promoter_sha256,
+        .trusted_build_files = input.trusted_build_files,
+        .config = config,
+        .abort = input.abort,
+    });
+}
 
 pub fn promote(allocator: std.mem.Allocator, input: PromoteInput) !PromoteResult {
     try validatePromoteInput(input);
@@ -833,8 +897,12 @@ fn readPath(allocator: std.mem.Allocator, path: []const u8, maximum: usize) ![]u
     return readPathZ(allocator, path_z.ptr, maximum);
 }
 
+fn openArtifact(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadSharedNoFollow(path);
+}
+
 fn readPathZ(allocator: std.mem.Allocator, path: [*:0]const u8, maximum: usize) ![]u8 {
-    const fd = pfs.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const fd = openArtifact(path);
     if (fd < 0) return error.ArtifactOpenFailed;
     defer _ = pfs.close(fd);
     const before = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
@@ -962,4 +1030,94 @@ test "active promotion lease serializes the whole state-dependent transition" {
     first.deinit();
     var after_release = try ActiveLease.acquire(root);
     after_release.deinit();
+}
+
+test "promoteEnsuringKernel fails closed when auto_download is disabled" {
+    const ppaths = @import("platform").paths;
+    const lean_config = @import("../formal/lean_config.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    defer {
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    }
+
+    const res = promoteEnsuringKernel(std.testing.allocator, std.testing.io, .{
+        .evidence_dir = root,
+        .project_rules_dir = root,
+        .candidate_id = ZERO_SHA,
+        .project_sha256 = ZERO_SHA,
+        .shadow_receipt_id = ZERO_SHA,
+        .promoter_sha256 = ZERO_SHA,
+        .trusted_build_files = .{
+            .toolchain_path = root,
+            .sdk_source_path = root,
+            .sdk_olean_path = root,
+        },
+    }, .{
+        .prefix_dir = root,
+        .state_root = root,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    try std.testing.expectError(error.AutoDownloadDisabled, res);
+}
+
+test "a new active pointer replaces active.json while a reader still holds it open, and that reader keeps the bytes it opened" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const allocator = std.testing.allocator;
+    const project = [_]u8{'a'} ** 64;
+    const kernel_sha = [_]u8{'b'} ** 64;
+    const first_bundle = [_]u8{'c'} ** 64;
+    const second_bundle = [_]u8{'9'} ** 64;
+    var records: [2][]u8 = undefined;
+    for ([_]u64{ 1, 2 }, [_][64]u8{ first_bundle, second_bundle }, 0..) |revision, bundle_sha, index| {
+        const body = ActiveBody{
+            .project_sha256 = project[0..],
+            .bundle_sha256 = bundle_sha[0..],
+            .revision = revision,
+            .kernel_sha256 = kernel_sha[0..],
+            .promotion_receipt_id = ([_]u8{'d'} ** 64)[0..],
+            .promotion_request_sha256 = ([_]u8{'e'} ** 64)[0..],
+            .promotion_verdict_sha256 = ([_]u8{'f'} ** 64)[0..],
+        };
+        const body_json = try std.json.Stringify.valueAlloc(allocator, body, .{});
+        defer allocator.free(body_json);
+        const pointer_sha = observation.sha256Hex(body_json);
+        records[index] = try std.json.Stringify.valueAlloc(allocator, ActiveRecord{ .pointer_sha256 = pointer_sha[0..], .body = body }, .{});
+    }
+    defer for (records) |record| allocator.free(record);
+    try publishActiveCas(allocator, root, 0, ZERO_SHA, project, kernel_sha, records[0]);
+
+    const active_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, ACTIVE_FILE }, 0);
+    defer allocator.free(active_path);
+    const reader = openArtifact(active_path.ptr);
+    try std.testing.expect(reader >= 0);
+    defer _ = pfs.close(reader);
+    try publishActiveCas(allocator, root, 1, first_bundle, project, kernel_sha, records[1]);
+
+    const held = try allocator.alloc(u8, records[0].len + 1);
+    defer allocator.free(held);
+    var offset: usize = 0;
+    while (offset < held.len) {
+        const count = pfs.read(reader, held[offset..]);
+        if (count <= 0) break;
+        offset += @intCast(count);
+    }
+    try std.testing.expectEqualStrings(records[0], held[0..offset]);
+    const current = try loadActiveIdentity(allocator, root, project, kernel_sha);
+    try std.testing.expectEqual(@as(u64, 2), current.revision);
+    try std.testing.expectEqualSlices(u8, &second_bundle, &current.bundle_sha256);
 }

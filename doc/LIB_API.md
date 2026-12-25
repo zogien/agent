@@ -129,7 +129,7 @@ dylib 加载，也不把活跃 Session 的 catalog 改写为新代。
 `Registrar.provide(T, local_name, pointer, cleanup)`，consumer 只有在 descriptor 的
 `requires` 明确包含 provider 时，才能用相同 `T` 与 key 调用 `require`。解析发生在
 依赖拓扑序 activation 中；consumer 把返回指针注入自己的 Host tool/context，commit
-之后没有可变 service lookup。该能力不进入 AgentCore v1 revision 36 C ABI，也不暴露任何内核
+之后没有可变 service lookup。该能力不进入 AgentCore v1 revision 39 C ABI，也不暴露任何内核
 service。
 
 `advisory_hook` capability 接受一个 `StaticPlugin.advisory_policy`。它是同步、借用、
@@ -294,10 +294,17 @@ prompt 或工具 schema，因此启用 durability 不改变 prompt-cache key。
 报告 Run 失败后接着处理下一条消息一致）：本次输入不进入 Conversation，Session 回到 idle。被拒的
 suspended Run 续跑（`resumeWithResults`）同样不 poison，答案不进入 Conversation，SessionHost 保留
 挂起：`run_done` 给出错误名，同一 id 的 `ui_request` 再次写入 journal，请求按未回答记录，之后的
-`respond`（重启后也可以）照常续跑。journal 打不开仍会 poison。默认 `.ignored` 不读 bundle。ephemeral Session 上设置
+`respond`（重启后也可以）照常续跑。journal 打不开仍会 poison。gate 生效时，这个 Run 起的子循环
+（Task、TaskBatch 的子任务、模型调用的 `context: fork` Skill）都在同一个 gate 下判定工具调用，写进
+同一个 journal；会在 Run 之后继续跑的工作照旧被拒：`Task(run_in_background)`、带名字的 teammate 和
+`TeamCreate` 返回 `ProjectRulesRequireSynchronousAgent`，后台 `Bash` 和 `Monitor` 返回
+`ProjectRulesRequireSynchronousExecution`。默认 `.ignored` 不读 bundle。ephemeral Session 上设置
 非默认值在 create 时被拒（`error.RunControlRequiresRunJournal`）；启用 project rules 的
-Session 拒绝 `runIsolated`（`error.ProjectRulesUnsupportedForIsolatedRun`），因为 executor
-自己的 loop 不在 gate 之内。C ABI 的 `SessionConfigV1` 没有这个字段。
+Session 在 `runIsolated` 前先查一次激活规则（`AgentSession.activeProjectRules`）：没有激活规则就照常
+运行；有激活规则就拒绝（`error.ProjectRulesUnsupportedForIsolatedRun`，`run_refusal_notice` 写明规则
+目录），因为 executor 自己的 loop 不在 gate 之内；查不了的位置按
+`error.ProjectRulesLookupUnavailable` 拒绝并给出路径，取不到 state root 时按
+`error.ProjectRulesStateRootUnavailable` 拒绝。C ABI 的 `SessionConfigV1` 没有这个字段。
 
 新 lease 先以 `<lock>.<run_id>.<attempt>` 写好记录再用不覆盖的 link（Windows：move）发布，所以
 锁文件名下永远不会出现空文件；不支持硬链接的文件系统退回原地创建。产品宿主在 Run
@@ -393,7 +400,9 @@ driver 就这样做：队列空闲时至多每 `cron_poll_ms` 取一次，只取
 出现两次时创建以 `error.DuplicateModel` 失败，一项什么都没声明时以 `error.EmptyDeclaration` 失败。
 声明的窗口压过 `models.toml`、provider 目录（只有 Anthropic Messages 路由读）和默认值。
 声明的输出上限在 Messages 和 Bedrock 路由上让位于 run policy 的 `request_overrides.max_tokens`；
-OpenAI 兼容和 Gemini 路由不发输出上限，也不接这个覆盖值，声明只进本地预算。
+OpenAI 兼容和 Gemini 路由上声明只进本地预算，从不外发；`request_overrides.max_tokens` 只在
+`SessionConfig.dialect` 声明的厂商有对应字段时按原值外发并计入请求预算；窗口不是 Host 声明时，窗口水位的输出预留不超过窗口一半（字段见
+[API.md](API.md)），其余路由不接这个覆盖值。
 声明压过 provider 目录与内置家族表，对 Session 当前模型、每个 `setModel` 目标和工具用的
 provider 都生效。`Provider.imageInput(model_override)` 返回 `{supported, source}`，`source`
 是 `host` / `catalog` / `model_family` / `unknown`——`unknown` 表示没有任何来源说过，
@@ -503,10 +512,10 @@ admission。
 AgentCore 面向不把 metacodes 源码加入构建图的原生 Host(C11 / C++17 / Zig /
 Rust:同一 C Header + 静态库 + bindings)。消费入口只有
 `metask_agentcore_get_api(uint32_t requested_abi)`。
-当前是实验性的 ABI v1 revision 36。Host 必须同时校验 abi version、精确
+当前是实验性的 ABI v1 revision 39。Host 必须同时校验 abi version、精确
 revision、144 字节根表、十五张必选 typed 子表、reserved fields 和 manifest hash;
 不存在静默降级或旧 revision shim。
-revision 36 只有一个 `runtime->create`;它的 nullable `plugins` 参数、Host 流式
+revision 39 只有一个 `runtime->create`;它的 nullable `plugins` 参数、Host 流式
 工具、MCP 流式响应、journal profile,以及全部 ownership、回调重入、Session
 poison、并发与持久化语义,只以同 revision 的 Header 与
 [`AGENTCORE_BINARY_ABI.md`](AGENTCORE_BINARY_ABI.md)(Contract 一节及其子节)
@@ -530,7 +539,7 @@ agentcore:gate`)的命令、库文件名与按 target 的发布状态矩阵,见
 | 浏览器/桌面壳 | Web HTTP + SSE + typed request 回填；跨进程的行格式用 `protocol.wire` |
 | 按 id 动态开关多个 Session 的网络宿主(云端、多标签 GUI) | `session_host.SessionHost`(见 API.md "SessionHost") + 宿主自己的传输与认证 |
 | 不带源码的 C/C++/Zig/Rust 原生产品 | 精确 pinned AgentCore bundle |
-| 显式信任的可执行工具插件 | `--process-plugin-dir`、Zig `RuntimeConfig.process_plugins`，或 AgentCore v1 revision 36 `runtime->create(..., plugins, ...)`；见 `PLUGIN_PROCESS_PROTOCOL.md` |
+| 显式信任的可执行工具插件 | `--process-plugin-dir`、Zig `RuntimeConfig.process_plugins`，或 AgentCore v1 revision 39 `runtime->create(..., plugins, ...)`；见 `PLUGIN_PROCESS_PROTOCOL.md` |
 | 不可信/多租户可执行插件 | 暂不支持；process v1 是故障/资源边界，不是 OS sandbox |
 
 这些入口改变的是 Host 表达和扩展组合，不是 agent loop 的因果所有权。

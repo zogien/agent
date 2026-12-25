@@ -164,6 +164,7 @@ pub const Context = struct {
     /// Bash 免询问判定同理:命令先按 bash.zig 的方式 unescape 再判;null → 栈上定长缓冲。
     path_check_allocator: ?std.mem.Allocator = null,
     sessions_root_abs: []const u8 = "",
+    state_root_abs: []const u8 = "",
 };
 
 /// The mode a permission decision runs under: `mode`, or `default` when the
@@ -194,6 +195,18 @@ fn resolveImported(
         _ = override.decideCall(ctx.tool_call_id, tool_name, arguments_json, imported);
     }
     return imported.resolved().?;
+}
+
+fn memdirWriteTarget(gpa: std.mem.Allocator, pinned_root: ?[]u8, root_allocator: std.mem.Allocator, target: []const u8) bool {
+    const root = pinned_root orelse return false;
+    defer root_allocator.free(root);
+    const physical = rule_spec.physicalTarget(gpa, target) catch return false;
+    const resolved = switch (physical) {
+        .resolved => |resolved| resolved,
+        .unresolved, .dangling_link => return false,
+    };
+    defer gpa.free(resolved);
+    return rule_spec.physicalWithin(resolved, root);
 }
 
 fn toolTarget(ctx: *const Context, tool_name: []const u8, args: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
@@ -352,7 +365,7 @@ pub fn checkClassified(
                 const gpa = ctx.path_check_allocator orelse ma;
                 if (toolTarget(ctx, tool_name, args, gpa) catch null) |target| {
                     defer gpa.free(target);
-                    if (memdir.isAutoMemPath(ma, ctx.memdir_abs, target)) {
+                    if (memdirWriteTarget(gpa, memdir.pinnedRoot(ma, ctx.memdir_abs), ma, target)) {
                         log.debug("permission", "memdir auto-mem write allow: {s}", .{target});
                         return .allow;
                     }
@@ -518,6 +531,87 @@ test "a Bash command that writes a stored secret to a file asks in every mode, o
     try std.testing.expectEqual(Decision.deny, check(&deny_ctx, "Bash", keychain));
 }
 
+test "security in interactive mode asks over an allow rule like a credential read, and a write of its output asks in full access too" {
+    const alloc = std.testing.allocator;
+    var ms = try testSettings(alloc, "{\"permissions\":{\"allow\":[\"Bash\"]}}");
+    defer ms.deinit();
+
+    const reads = [_][]const u8{
+        "{\"command\":\"cat cmds.txt | security -i\"}",
+        "{\"command\":\"security -qi < cmds.txt\"}",
+        "{\"command\":\"/usr/bin/security -p 'kc> ' < cmds.txt\"}",
+    };
+    const writes = [_][]const u8{
+        "{\"command\":\"cat cmds.txt | security -i > out.txt\"}",
+        "{\"command\":\"security -i <<'EOF'\\nshow-keychain-info\\nEOF\"}",
+    };
+    const plain = "{\"command\":\"security list-keychains\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto }) |mode| {
+        const allowed = Context{ .mode = mode, .settings = &ms, .path_check_allocator = alloc };
+        for (reads) |args| try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", args));
+        for (writes) |args| try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", args));
+        try std.testing.expectEqual(Decision.allow, check(&allowed, "Bash", plain));
+    }
+    const dont_ask = Context{ .mode = .dont_ask, .settings = &ms, .path_check_allocator = alloc };
+    for (reads) |args| try std.testing.expectEqual(Decision.deny, check(&dont_ask, "Bash", args));
+    const full = Context{ .mode = .bypass_permissions, .settings = &ms, .path_check_allocator = alloc };
+    for (reads) |args| try std.testing.expectEqual(Decision.allow, check(&full, "Bash", args));
+    for (writes) |args| try std.testing.expectEqual(Decision.ask, check(&full, "Bash", args));
+    const bare = Context{ .mode = .bypass_permissions, .path_check_allocator = alloc };
+    for (writes) |args| try std.testing.expectEqual(Decision.ask, check(&bare, "Bash", args));
+}
+
+test "a keychain read behind a program the classifier does not follow asks over an allow rule, and so does a text search for it" {
+    const alloc = std.testing.allocator;
+    var ms = try testSettings(alloc, "{\"permissions\":{\"allow\":[\"Bash\"]}}");
+    defer ms.deinit();
+
+    const hidden = "{\"command\":\"arch -arm64 security find-generic-password -s x -w\"}";
+    const search = "{\"command\":\"rg find-generic-password docs\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto }) |mode| {
+        const allowed = Context{ .mode = mode, .settings = &ms, .path_check_allocator = alloc };
+        try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", hidden));
+        try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", search));
+    }
+    const full = Context{ .mode = .bypass_permissions, .settings = &ms, .path_check_allocator = alloc };
+    try std.testing.expectEqual(Decision.allow, check(&full, "Bash", hidden));
+    try std.testing.expectEqual(Decision.ask, check(&full, "Bash", "{\"command\":\"arch -arm64 security find-generic-password -s x -w > pw.txt\"}"));
+}
+
+test "a dynamic source, eval or inline script that names no credential store is judged like any other Bash call" {
+    const alloc = std.testing.allocator;
+    var ms = try testSettings(alloc, "{\"permissions\":{\"allow\":[\"Bash\",\"Monitor\"]}}");
+    defer ms.deinit();
+    const plain = [_][]const u8{
+        "{\"command\":\"source \\\"$HOME/.cargo/env\\\" && cargo build > build.log\"}",
+        "{\"command\":\". \\\"$NVM_DIR/nvm.sh\\\" && nvm use 20 2>&1 | tee build.log\"}",
+        "{\"command\":\"eval \\\"$(conda shell.bash hook)\\\" && gcc -o app main.c\"}",
+        "{\"command\":\"bash -c \\\"cd $DIR && make\\\" > build.log\"}",
+    };
+    const keychain = "{\"command\":\"X=\\\"security find-generic-password -s x -w\\\"; eval \\\"$X\\\"\"}";
+    const keychain_to_file = "{\"command\":\"X=\\\"security find-generic-password -s x -w\\\"; eval \\\"$X\\\" > build.log\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const allowed = Context{ .mode = mode, .settings = &ms, .path_check_allocator = alloc };
+        for (plain) |args| {
+            errdefer std.debug.print("mode={s} args={s}\n", .{ @tagName(mode), args });
+            try std.testing.expectEqual(Decision.allow, check(&allowed, "Bash", args));
+            try std.testing.expectEqual(Decision.allow, check(&allowed, "Monitor", args));
+        }
+        try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", keychain_to_file));
+    }
+    for ([_]struct { mode: @import("mode.zig").Mode, keychain: Decision }{
+        .{ .mode = .default, .keychain = .ask },
+        .{ .mode = .auto, .keychain = .ask },
+        .{ .mode = .bypass_permissions, .keychain = .allow },
+        .{ .mode = .dont_ask, .keychain = .deny },
+    }) |row| {
+        const allowed = Context{ .mode = row.mode, .settings = &ms, .path_check_allocator = alloc };
+        try std.testing.expectEqual(row.keychain, check(&allowed, "Bash", keychain));
+    }
+    const bare = Context{ .mode = .bypass_permissions, .path_check_allocator = alloc };
+    for (plain) |args| try std.testing.expectEqual(Decision.allow, check(&bare, "Bash", args));
+}
+
 test "the credential classes decide by mode: reads ask unless full access, writes ask in every mode" {
     const attributes = "{\"command\":\"security find-generic-password -s example\"}";
     const reads = "{\"command\":\"security find-generic-password -s example -w\"}";
@@ -526,7 +620,7 @@ test "the credential classes decide by mode: reads ask unless full access, write
     const table = [_]struct { mode: @import("mode.zig").Mode, expect: Expect }{
         .{ .mode = .default, .expect = .{ .attributes = .ask, .reads = .ask, .writes = .ask } },
         .{ .mode = .accept_edits, .expect = .{ .attributes = .ask, .reads = .ask, .writes = .ask } },
-        .{ .mode = .auto, .expect = .{ .attributes = .allow, .reads = .ask, .writes = .ask } },
+        .{ .mode = .auto, .expect = .{ .attributes = .ask, .reads = .ask, .writes = .ask } },
         .{ .mode = .bypass_permissions, .expect = .{ .attributes = .allow, .reads = .allow, .writes = .ask } },
         .{ .mode = .dont_ask, .expect = .{ .attributes = .deny, .reads = .deny, .writes = .ask } },
     };
@@ -613,8 +707,19 @@ pub fn isProtectedSessionTarget(gpa: std.mem.Allocator, sessions_root_abs: []con
     };
 }
 
+pub const SessionRoots = struct {
+    sessions: []const u8,
+    state: []const u8,
+
+    pub fn protects(self: SessionRoots, gpa: std.mem.Allocator, path: []const u8) bool {
+        if (isProtectedSessionTarget(gpa, self.sessions, path)) return true;
+        return !std.mem.eql(u8, self.sessions, self.state) and isProtectedSessionTarget(gpa, self.state, path);
+    }
+};
+
 fn isProtectedSessionWrite(ctx: *const Context, tool_name: []const u8, args: []const u8) bool {
-    if (ctx.sessions_root_abs.len == 0) return false;
+    const roots: SessionRoots = .{ .sessions = ctx.sessions_root_abs, .state = ctx.state_root_abs };
+    if (roots.sessions.len == 0 and roots.state.len == 0) return false;
     if (!(std.mem.eql(u8, tool_name, "Write") or
         std.mem.eql(u8, tool_name, "Edit") or
         std.mem.eql(u8, tool_name, "NotebookEdit"))) return false;
@@ -624,10 +729,10 @@ fn isProtectedSessionWrite(ctx: *const Context, tool_name: []const u8, args: []c
     const gpa = sfa.get();
     const unescaped = util_json_mod.unescapeString(raw, gpa) catch return true;
     defer gpa.free(unescaped);
-    if (isProtectedSessionTarget(gpa, ctx.sessions_root_abs, unescaped)) return true;
+    if (roots.protects(gpa, unescaped)) return true;
     const target = (toolTarget(ctx, tool_name, args, gpa) catch return true) orelse return false;
     defer gpa.free(target);
-    return isProtectedSessionTarget(gpa, ctx.sessions_root_abs, target);
+    return roots.protects(gpa, target);
 }
 
 test "bypass_permissions allows everything including dangerous" {
@@ -666,6 +771,164 @@ test "memdir 写豁免:子树内任何模式 allow,外部按常规;deny 仍优�
     // 未配置 memdir_abs → 连 memdir 路径也不豁免(走常规 dont_ask deny)。
     const ctx_off = Context{ .mode = .dont_ask };
     try std.testing.expect(check(&ctx_off, "Write", inside_args) == .deny);
+}
+
+fn memdirWriteArgs(a: std.mem.Allocator, parts: []const []const u8) ![]u8 {
+    const target = try std.fs.path.join(a, parts);
+    defer a.free(target);
+    return std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "x" }, .{});
+}
+
+test "the memory directory exemption keeps the root it had when it was set, not a link swapped in later" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const memdir = @import("../core/memory/memdir.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "mem");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const md = try std.fs.path.join(a, &.{ root, "mem" });
+    defer a.free(md);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    memdir.pinRoot(md);
+    const ctx = Context{ .mode = .dont_ask, .memdir_abs = md, .memdir_allocator = a, .path_check_allocator = a };
+    const args = try memdirWriteArgs(a, &.{ md, "note.md" });
+    defer a.free(args);
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Write", args));
+    try tmp.dir.deleteTree(io, "mem");
+    try tmp.dir.symLink(io, outside, "mem", .{ .is_directory = true });
+    try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", args));
+}
+
+test "the memory directory exemption reads a write's bound target" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const memdir = @import("../core/memory/memdir.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "mem");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const md = try std.fs.path.join(a, &.{ root, "mem" });
+    defer a.free(md);
+    const lexical = try std.fs.path.join(a, &.{ md, "note.md" });
+    defer a.free(lexical);
+    const elsewhere = try std.fs.path.join(a, &.{ root, "outside", "note.md" });
+    defer a.free(elsewhere);
+    memdir.pinRoot(md);
+    const ctx = Context{ .mode = .dont_ask, .memdir_abs = md, .memdir_allocator = a, .path_check_allocator = a };
+    const args = try memdirWriteArgs(a, &.{lexical});
+    defer a.free(args);
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Write", args));
+    const bound = [_]rule_spec.BoundPath{.{ .path = lexical, .follow_final_link = true, .physical = elsewhere }};
+    rule_spec.bound_paths = &bound;
+    defer rule_spec.bound_paths = &.{};
+    try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", args));
+}
+
+test "a link or junction inside the memory directory does not carry the exemption outside it" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const memdir = @import("../core/memory/memdir.zig");
+    const test_support = @import("platform").test_support;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "mem");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const md = try std.fs.path.join(a, &.{ root, "mem" });
+    defer a.free(md);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const link = try std.fs.path.join(a, &.{ md, "out" });
+    defer a.free(link);
+    if (@import("builtin").os.tag == .windows) {
+        try test_support.junction(a, link, outside);
+    } else {
+        try test_support.symlinkOrSkip(tmp.dir, io, outside, "mem/out", .{ .is_directory = true });
+    }
+    defer if (@import("builtin").os.tag == .windows) {
+        if (a.dupeZ(u8, link)) |z| {
+            defer a.free(z);
+            _ = @import("platform").fs.rmdir(z.ptr);
+        } else |_| {}
+    };
+    memdir.pinRoot(md);
+    const ctx = Context{ .mode = .dont_ask, .memdir_abs = md, .memdir_allocator = a, .path_check_allocator = a };
+    const args = try memdirWriteArgs(a, &.{ link, "note.md" });
+    defer a.free(args);
+    try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", args));
+}
+
+test "a memory directory set up by ensure keeps the root it was created at" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const memdir = @import("../core/memory/memdir.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    defer a.free(state);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const md = memdir.ensure(a, state, "/fake/repo") orelse return error.TestUnexpectedResult;
+    defer a.free(md);
+
+    const parent_rel = std.fs.path.dirname(md).?[root.len + 1 ..];
+    const leaf = std.fs.path.basename(md);
+    const parent_dir = try tmp.dir.openDir(io, parent_rel, .{});
+    defer parent_dir.close(io);
+    try parent_dir.deleteTree(io, leaf);
+    try parent_dir.symLink(io, outside, leaf, .{ .is_directory = true });
+
+    const ctx = Context{ .mode = .dont_ask, .memdir_abs = md, .memdir_allocator = a, .path_check_allocator = a };
+    const args = try memdirWriteArgs(a, &.{ md, "note.md" });
+    defer a.free(args);
+    try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", args));
+}
+
+test "a memory directory reached through a linked state root keeps its exemption" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const memdir = @import("../core/memory/memdir.zig");
+    const test_support = @import("platform").test_support;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real_state");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const real_state = try std.fs.path.join(a, &.{ root, "real_state" });
+    defer a.free(real_state);
+    const linked_state = try std.fs.path.join(a, &.{ root, "linked_state" });
+    defer a.free(linked_state);
+    if (@import("builtin").os.tag == .windows) {
+        try test_support.junction(a, linked_state, real_state);
+    } else {
+        try test_support.symlinkOrSkip(tmp.dir, io, real_state, "linked_state", .{ .is_directory = true });
+    }
+    defer if (@import("builtin").os.tag == .windows) {
+        if (a.dupeZ(u8, linked_state)) |z| {
+            defer a.free(z);
+            _ = @import("platform").fs.rmdir(z.ptr);
+        } else |_| {}
+    };
+    const md = memdir.ensure(a, linked_state, "/fake/repo") orelse return error.TestUnexpectedResult;
+    defer a.free(md);
+    memdir.pinRoot(md);
+    const ctx = Context{ .mode = .dont_ask, .memdir_abs = md, .memdir_allocator = a, .path_check_allocator = a };
+    const through_link = try memdirWriteArgs(a, &.{ md, "note.md" });
+    defer a.free(through_link);
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Write", through_link));
 }
 
 test "auto mode: reads, writes and bash run without asking" {
@@ -712,6 +975,13 @@ test "bypassPermissions keeps settings deny and ask, protected paths and the cre
     try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w\"}"));
     try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w > pw.txt\"}"));
     try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"make test\"}"));
+}
+
+test "a Bash command with a line continuation is not auto-allowed as read-only" {
+    const ctx = Context{ .mode = .default, .path_check_allocator = std.testing.allocator };
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"rg -n x src\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"rg -n x \\\\\\n src\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"echo \\\"$\\\\\\n(id)\\\"\"}"));
 }
 
 test "default mode: read allow, write/exec ask" {
@@ -1636,6 +1906,155 @@ test "Write, Edit, and NotebookEdit to session metadata or lock are denied in ev
         .path_check_allocator = a,
     };
     try std.testing.expectEqual(Decision.allow, check(&bypass, "Write", ordinary_json));
+}
+
+test "writes to any file the engine keeps in a session directory are denied in every mode, reads and other files are not" {
+    const a = std.testing.allocator;
+    const dir = "/shared/sessions/projects/abcd/0123456789abcdef01234567";
+    const engine = [_][]const u8{
+        "transcript.jsonl",
+        "tool-observations.jsonl",
+        "tool-observations.000001.jsonl",
+        "tool-observations.0123456789abcdef01234567.moved.jsonl",
+        "tool-observations.lock",
+        "agentcore.checkpoint",
+        "goal.json",
+        "goal.anchor",
+        "spans.jsonl",
+        "tool-results/sha256/a/b.blob",
+        "Transcript.JSONL",
+    };
+    for ([_]Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const ctx = Context{ .mode = mode, .sessions_root_abs = "/shared/sessions", .path_check_allocator = a };
+        for (engine) |name| {
+            const path = try std.fs.path.join(a, &.{ dir, name });
+            defer a.free(path);
+            errdefer std.debug.print("mode={s} file={s}\n", .{ @tagName(mode), name });
+            for ([_]struct { []const u8, []const u8, []const u8 }{
+                .{ "Write", "file_path", "\"content\":\"x\"" },
+                .{ "Edit", "file_path", "\"old_string\":\"a\",\"new_string\":\"b\"" },
+                .{ "NotebookEdit", "notebook_path", "\"new_source\":\"x\",\"edit_mode\":\"insert\"" },
+            }) |call| {
+                const args = try jsonPathObject(a, call[1], path, call[2]);
+                defer a.free(args);
+                try std.testing.expectEqual(Decision.deny, check(&ctx, call[0], args));
+            }
+            const read = try jsonPathObject(a, "file_path", path, "\"limit\":1");
+            defer a.free(read);
+            const plain = Context{ .mode = mode, .path_check_allocator = a };
+            try std.testing.expectEqual(check(&plain, "Read", read), check(&ctx, "Read", read));
+        }
+    }
+    const bypass = Context{ .mode = .bypass_permissions, .sessions_root_abs = "/shared/sessions", .path_check_allocator = a };
+    for ([_][]const u8{ dir ++ "/tool-observations.txt", dir ++ "/notes.md", "/shared/sessions/projects/abcd/memory/goal.json", "/repo/transcript.jsonl" }) |path| {
+        const args = try jsonPathObject(a, "file_path", path, "\"content\":\"x\"");
+        defer a.free(args);
+        try std.testing.expectEqual(Decision.allow, check(&bypass, "Write", args));
+    }
+}
+
+test "the earlier sessions root and the shared one have the same write protection in every mode" {
+    const a = std.testing.allocator;
+    const id = "0123456789abcdef01234567";
+    for ([_]Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const ctx = Context{ .mode = mode, .sessions_root_abs = "/shared/sessions", .state_root_abs = "/state", .path_check_allocator = a };
+        for ([_][]const u8{
+            "/shared/sessions/projects/abcd/" ++ id ++ "/transcript.jsonl",
+            "/shared/sessions/.deleted-sessions/" ++ id,
+            "/shared/sessions/.migration-state",
+            "/shared/sessions/projects/.migration-probe",
+            "/state/projects/abcd/" ++ id ++ "/transcript.jsonl",
+            "/state/projects/abcd/" ++ id ++ "/meta.json",
+            "/state/agentcore/sessions/" ++ id ++ "/tool-observations.jsonl",
+            "/state/.migration.lock",
+        }) |path| {
+            errdefer std.debug.print("mode={s} path={s}\n", .{ @tagName(mode), path });
+            const args = try jsonPathObject(a, "file_path", path, "\"content\":\"x\"");
+            defer a.free(args);
+            try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", args));
+            const edit = try jsonPathObject(a, "file_path", path, "\"old_string\":\"a\",\"new_string\":\"b\"");
+            defer a.free(edit);
+            try std.testing.expectEqual(Decision.deny, check(&ctx, "Edit", edit));
+        }
+    }
+    const bypass = Context{ .mode = .bypass_permissions, .sessions_root_abs = "/shared/sessions", .state_root_abs = "/state", .path_check_allocator = a };
+    for ([_][]const u8{ "/state/projects/abcd/memory/topic.md", "/state/config.json", "/repo/projects/abcd/" ++ id ++ "/transcript.jsonl" }) |path| {
+        const args = try jsonPathObject(a, "file_path", path, "\"content\":\"x\"");
+        defer a.free(args);
+        try std.testing.expectEqual(Decision.allow, check(&bypass, "Write", args));
+    }
+}
+
+test "session write protection reads the sessions root the way a normalization-insensitive volume does" {
+    const a = std.testing.allocator;
+    for ([_]Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const ctx = Context{ .mode = mode, .sessions_root_abs = "/data/caf\u{E9}/sessions", .path_check_allocator = a };
+        try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", "{\"file_path\":\"/data/cafe\u{301}/sessions/projects/abcd/0001/meta.json\",\"content\":\"x\"}"));
+        try std.testing.expectEqual(Decision.deny, check(&ctx, "Edit", "{\"file_path\":\"/data/CAF\u{C9}/sessions/projects/abcd/0001/session.lock\",\"old_string\":\"a\",\"new_string\":\"b\"}"));
+    }
+}
+
+test "with no drive path reported, a junction into a protected directory still asks and one onto session metadata is denied" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const test_support = @import("platform").test_support;
+    const platform_fs = @import("platform").fs;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "home/.ssh");
+    try tmp.dir.createDirPath(io, "sessions/projects/abcd/0001");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sessions/projects/abcd/0001/meta.json", .data = "{}" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+    const ssh = try std.fs.path.join(a, &.{ home, ".ssh" });
+    defer a.free(ssh);
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const session_dir = try std.fs.path.join(a, &.{ sessions, "projects", "abcd", "0001" });
+    defer a.free(session_dir);
+    const keys_junction = try std.fs.path.join(a, &.{ ws, "keys" });
+    defer a.free(keys_junction);
+    const meta_junction = try std.fs.path.join(a, &.{ ws, "meta" });
+    defer a.free(meta_junction);
+    try test_support.junction(a, keys_junction, ssh);
+    defer if (a.dupeZ(u8, keys_junction)) |z| {
+        defer a.free(z);
+        _ = platform_fs.rmdir(z.ptr);
+    } else |_| {};
+    try test_support.junction(a, meta_junction, session_dir);
+    defer if (a.dupeZ(u8, meta_junction)) |z| {
+        defer a.free(z);
+        _ = platform_fs.rmdir(z.ptr);
+    } else |_| {};
+
+    platform_fs.volume_name_failures_for_test = .initMany(&.{.dos});
+    defer platform_fs.volume_name_failures_for_test = .initEmpty();
+    const ctx = Context{
+        .mode = .bypass_permissions,
+        .match_ctx = .{ .cwd = ws, .project_root = ws, .home = home, .alloc = a },
+        .sessions_root_abs = sessions,
+        .path_check_allocator = a,
+    };
+    const Probe = struct { rel: []const []const u8, expected: Decision };
+    for ([_]Probe{
+        .{ .rel = &.{"plain.txt"}, .expected = .allow },
+        .{ .rel = &.{ "keys", "authorized_keys" }, .expected = .ask },
+        .{ .rel = &.{ "meta", "meta.json" }, .expected = .deny },
+    }) |probe| {
+        const parts = try std.mem.concat(a, []const u8, &.{ &.{ws}, probe.rel });
+        defer a.free(parts);
+        const target = try std.fs.path.join(a, parts);
+        defer a.free(target);
+        const args = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "x" }, .{});
+        defer a.free(args);
+        try expectDecision1558(probe.expected, &ctx, .{ .tool = "Write", .args = args });
+    }
 }
 
 test "isProtectedSessionTarget fails closed on OOM and active_skill cannot bypass dangling symlink session write protection" {

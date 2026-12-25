@@ -6,6 +6,7 @@ const log = @import("metacodes-base").util.log;
 const http = std.http;
 const types = @import("types.zig");
 const json_mod = @import("json.zig");
+const api_reasoning_item = @import("api/request.zig").reasoning_item;
 const api_stream = @import("api/stream.zig");
 const ResponseStatus = @import("api/http_status.zig").ResponseStatus;
 const no_redirects = @import("api/http_status.zig").no_redirects;
@@ -165,6 +166,7 @@ fn backOffBeforeRetry(
     failure: []const u8,
 ) error{Aborted}!void {
     if (reporter) |rep| {
+        rep.noteFailure(failure);
         if (!rep.failed(attempt, max_attempts, delay_ms))
             return error.Aborted;
     }
@@ -1224,6 +1226,7 @@ pub const Client = struct {
                 .reasoning_effort = client.reasoning_effort,
                 .cache_control = client.cacheControl(),
             }, client.allocator, dialect, &report);
+            model_error.noteReplayed(report.replayed());
             // doRequest 内部 sendBodyComplete 是同步全发,返回后 body 即可释放(stream/error 都)。
             defer client.allocator.free(req_body);
             break client.doRequestWithAuthReplay(req_body, true, abort, retry_hint, max_tokens) catch |err| {
@@ -1241,6 +1244,8 @@ pub const Client = struct {
                 // below must release it instead of leaking the connection.
                 errdefer sr.deinit();
                 sr.image_placeholder_ids = try report.placeholder_ids.toOwnedSlice(client.allocator);
+                sr.request_prefix = report.request_prefix;
+                sr.signed_thinking_sent = report.signed_thinking_sent;
                 return sr;
             },
             .full_body => unreachable,
@@ -1957,6 +1962,8 @@ pub const StreamResponse = struct {
     user_query: []const u8 = "",
     /// 序列化时走占位的图像 tool_result id(owned 切片,元素借用),随 StreamHandle 回传给 agent_loop。
     image_placeholder_ids: ?[]const []const u8 = null,
+    request_prefix: ?api_reasoning_item.Digest = null,
+    signed_thinking_sent: bool = false,
     /// 本次流式请求的 request_id，所有下游（stream event、agent loop、工具调用）
     /// 用它把日志串起来。
     id: log.RequestId,
@@ -2001,6 +2008,7 @@ pub const StreamResponse = struct {
         return .{
             .ctx = @ptrCast(self),
             .image_placeholder_ids = self.image_placeholder_ids,
+            .signed_thinking_sent = self.signed_thinking_sent,
             .nextFn = &hNext,
             .deinitFn = &hDeinit,
             .stopReasonFn = &hStopReason,
@@ -2103,6 +2111,7 @@ pub const StreamResponse = struct {
             if (self.stream_result.abort_registry != null)
                 self.event_iter.setProgressHook(.{ .ctx = @ptrCast(self), .call = progressThunk, .keepalive = keepaliveThunk });
             if (self.user_query.len > 0) self.event_iter.setUserQuery(self.user_query);
+            if (self.request_prefix) |prefix| self.event_iter.captureSignedThinking(prefix);
             self.iter_initialized = true;
         }
 
@@ -2180,6 +2189,7 @@ pub const StreamResponse = struct {
             .tool_use_start => |tu| StreamEvent{ .tool_use_start = tu },
             .web_search_result => |w| StreamEvent{ .web_search_result = w },
             .web_search_query => |q| StreamEvent{ .web_search_query = q },
+            .reasoning_item => |json| StreamEvent{ .reasoning_item = json },
             .usage => |u| StreamEvent{ .usage = u },
             .done => blk: {
                 self.done = true;
@@ -2213,26 +2223,60 @@ fn parseApiResponse(data: []const u8, allocator: std.mem.Allocator) !ApiResponse
 
     if (std.mem.indexOf(u8, data, "\"stop_reason\":")) |idx| {
         const start = idx + 14;
-        const end = std.mem.indexOfScalar(u8, data[start..], ',') orelse (std.mem.indexOfScalar(u8, data[start..], '}') orelse data.len);
-        response.stop_reason = data[start .. start + end];
+        const end = std.mem.indexOfScalar(u8, data[start..], ',') orelse (std.mem.indexOfScalar(u8, data[start..], '}') orelse data.len - start);
+        response.stop_reason = internStopReason(data[start .. start + @min(end, data.len - start)]);
     }
 
     if (std.mem.indexOf(u8, data, "\"tool_calls\":[")) |tc_idx| {
         const arr_start = tc_idx + 13;
         const arr_end = findJsonArrayEnd(data, arr_start) orelse data.len;
-        response.tool_calls = try parseToolCalls(data[arr_start..arr_end], allocator);
+        response.tool_calls = parseToolCalls(data[arr_start..arr_end], allocator) catch |err| {
+            if (response.content.len > 0) allocator.free(response.content);
+            return err;
+        };
     }
 
     return response;
 }
 
+/// 将非流式响应里的 stop_reason 归一到静态字面量:sendMessageWithModel 会在返回前释放
+/// fb.body,直接切片借用会产生悬垂指针(UAF),而静态切片既无 UAF 也不改变调用方仅释放
+/// content/tool_calls 的既有内存契约。
+fn internStopReason(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n\"");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "null")) return null;
+    inline for (.{
+        "end_turn",
+        "tool_use",
+        "max_tokens",
+        "stop_sequence",
+        "pause_turn",
+        "refusal",
+        "model_context_window_exceeded",
+        "stop",
+        "length",
+        "tool_calls",
+        "content_filter",
+    }) |known| {
+        if (std.mem.eql(u8, trimmed, known)) return known;
+    }
+    return "unknown";
+}
+
 fn parseToolCalls(arr_data: []const u8, allocator: std.mem.Allocator) ![]ToolCallResult {
     var results = try std.ArrayList(ToolCallResult).initCapacity(allocator, 4);
-    defer results.deinit(allocator);
+    errdefer {
+        for (results.items) |tc| {
+            if (tc.id.len > 0) allocator.free(tc.id);
+            if (tc.name.len > 0) allocator.free(tc.name);
+            if (tc.input.len > 0) allocator.free(tc.input);
+        }
+        results.deinit(allocator);
+    }
 
     var i: usize = 0;
     while (i < arr_data.len) {
-        while (i < arr_data.len and std.ascii.isWhitespace(arr_data[i])) i += 1;
+        while (i < arr_data.len and (std.ascii.isWhitespace(arr_data[i]) or arr_data[i] == '[' or arr_data[i] == ',')) i += 1;
         if (i >= arr_data.len or arr_data[i] != '{') break;
 
         const obj_end = findJsonObjectEnd(arr_data, i) orelse break;
@@ -2241,7 +2285,17 @@ fn parseToolCalls(arr_data: []const u8, allocator: std.mem.Allocator) ![]ToolCal
         if (extractJsonString(obj, "id")) |id| {
             if (extractJsonString(obj, "name")) |name| {
                 if (extractJsonString(obj, "input")) |input| {
-                    try results.append(allocator, .{ .id = id, .name = name, .input = input });
+                    const owned_id = try allocator.dupe(u8, id);
+                    errdefer allocator.free(owned_id);
+                    const owned_name = try allocator.dupe(u8, name);
+                    errdefer allocator.free(owned_name);
+                    const owned_input = try allocator.dupe(u8, input);
+                    errdefer allocator.free(owned_input);
+                    try results.append(allocator, .{
+                        .id = owned_id,
+                        .name = owned_name,
+                        .input = owned_input,
+                    });
                 }
             }
         }
@@ -2443,6 +2497,31 @@ test "parseApiResponse: 无 content 字段 → 空" {
     const resp = try parseApiResponse("{\"stop_reason\":\"end_turn\"}", a);
     defer if (resp.content.len > 0) a.free(resp.content);
     try std.testing.expect(resp.content.len == 0);
+}
+
+test "parseApiResponse: stop_reason and tool_calls outlive freed response body buffer (no UAF)" {
+    const a = std.testing.allocator;
+    const body = try a.dupe(
+        u8,
+        "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"refusal\",\"tool_calls\":[{\"id\":\"tc_1\",\"name\":\"Read\",\"input\":\"{}\"}]}",
+    );
+    const resp = try parseApiResponse(body, a);
+    @memset(body, 0xAA);
+    a.free(body);
+    defer {
+        if (resp.content.len > 0) a.free(resp.content);
+        for (resp.tool_calls) |tc| {
+            if (tc.id.len > 0) a.free(tc.id);
+            if (tc.name.len > 0) a.free(tc.name);
+            if (tc.input.len > 0) a.free(tc.input);
+        }
+        if (resp.tool_calls.len > 0) a.free(resp.tool_calls);
+    }
+    try std.testing.expectEqualStrings("refusal", resp.stop_reason.?);
+    try std.testing.expectEqual(@as(usize, 1), resp.tool_calls.len);
+    try std.testing.expectEqualStrings("tc_1", resp.tool_calls[0].id);
+    try std.testing.expectEqualStrings("Read", resp.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{}", resp.tool_calls[0].input);
 }
 
 test "extractJsonString" {

@@ -61,7 +61,9 @@ async function savedSessions() {
     assert.equal(path.resolve(list.project_dir, '..'), path.join(stateDir, 'projects'));
     const meta = fs.readFileSync(path.join(list.project_dir, id, 'meta.json'), 'utf8');
     assert.equal(entry.last_modified_ns, BigInt(meta.match(/"last_modified_ns"\s*:\s*(\d+)/)[1]));
-    assert.deepEqual(await runtime.resolveSessionId({ cwd, query: id.slice(0, 6) }), entry);
+    for (const request of [{ query: id }, { query: entry.title }, { latest: true }])
+      assert.deepEqual(await runtime.resolveSessionId({ cwd, ...request }), entry);
+    await assert.rejects(runtime.resolveSessionId({ cwd, query: id.slice(0, 6) }), failure('no_matching_session'));
     await assert.rejects(runtime.resolveSessionId({ cwd, query: 'absent' }), failure('no_matching_session'));
     const read = (options = {}) => runtime.readMessages({ cwd, sessionId: id, ...options });
     const page = await read();

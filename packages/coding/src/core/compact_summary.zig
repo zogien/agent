@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const types = @import("metacodes-ai").types;
 const msg = @import("metacodes-kernel").message;
 const log = @import("metacodes-base").util.log;
@@ -15,6 +16,7 @@ const json_mod = @import("metacodes-ai").json;
 const provider_mod = @import("metacodes-ai").api.provider;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const UsageDelta = @import("metacodes-ai").api.stream.UsageDelta;
+const StopReason = @import("metacodes-ai").api.stream.StopReason;
 const utf8 = @import("metacodes-base").util.utf8;
 const task_store = @import("task_store.zig");
 
@@ -22,6 +24,7 @@ const DEFAULT_COMPACT_SYSTEM = @embedFile("templates/compact/prompt.md");
 const DEFAULT_SUMMARY_PREFIX = @embedFile("templates/compact/summary_prefix.md");
 const COMPACT_PROMPT_FILE_ENV = "METACODES_COMPACT_PROMPT_FILE";
 const COMPACT_SUMMARY_PREFIX_FILE_ENV = "METACODES_COMPACT_SUMMARY_PREFIX_FILE";
+const SUMMARY_CUT_NOTE = "\n\n[This summary was cut off at the output token limit, so details from the end of the earlier conversation may be missing.]";
 
 pub fn defaultSystemPrompt() []const u8 {
     return DEFAULT_COMPACT_SYSTEM;
@@ -99,12 +102,50 @@ pub fn summarizeWithModel(
         null,
         model_override,
     ) catch |err| {
+        if (err == error.NotImplemented) {
+            var abort = AbortSignal.init();
+            var ignored_usage: UsageDelta = .{};
+            return summarizeAbortable(allocator, provider, drop_msgs, model_override, &abort, &ignored_usage) catch null;
+        }
         log.warn("compact", "summarize API call failed: {s} (falling back to keep-recent)", .{@errorName(err)});
         return null;
     };
-    defer if (resp.content.len > 0) allocator.free(resp.content);
+    defer {
+        if (resp.content.len > 0) allocator.free(resp.content);
+        for (resp.tool_calls) |tc| {
+            if (tc.id.len > 0) allocator.free(tc.id);
+            if (tc.name.len > 0) allocator.free(tc.name);
+            if (tc.input.len > 0) allocator.free(tc.input);
+        }
+        if (resp.tool_calls.len > 0) allocator.free(resp.tool_calls);
+    }
     if (resp.content.len == 0) return null;
-    return applySummaryPrefix(allocator, resp.content) catch null;
+    const extracted = extractTextFromResponseContent(allocator, resp.content) catch return null;
+    defer if (extracted) |buf| allocator.free(buf);
+    const body_text = extracted orelse resp.content;
+    return adoptSummary(allocator, body_text, responseStopReason(resp.stop_reason));
+}
+
+/// Anthropic 非流式 parseApiResponse 返回原始 `"content":[...]` JSON 数组字节。
+/// 若 content 是 JSON 数组,解包并拼接所有 `"type":"text"` 块的 `"text"` 字段(忽略 thinking 块);
+/// 若已是纯文本(如测试桩直接返回字符串),返回 null 让调用方直接使用原切片。
+fn extractTextFromResponseContent(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '[') return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .array) return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const kind = item.object.get("type") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) continue;
+        const text_val = item.object.get("text") orelse continue;
+        if (text_val != .string) continue;
+        try out.appendSlice(allocator, text_val.string);
+    }
+    return try out.toOwnedSlice(allocator);
 }
 
 /// Abortable summary transport used by CompactKernel. It uses the neutral
@@ -130,54 +171,120 @@ pub fn summarizeAbortableWithGate(
     usage_out: *UsageDelta,
     gate: ?@import("request_gate.zig").Gate,
 ) error{ Aborted, RequestBudgetDenied }!?[]u8 {
+    return switch (attemptSummary(allocator, provider, drop_msgs, model_override, abort, usage_out, gate)) {
+        .summary => |summary| summary,
+        .failed => |failure| switch (failure) {
+            .cancelled => error.Aborted,
+            .budget => error.RequestBudgetDenied,
+            .request_failed, .declined => null,
+        },
+    };
+}
+
+pub const RequestFailure = union(enum) {
+    err: anyerror,
+    stopped: StopReason,
+    empty,
+};
+
+pub const SummaryFailure = union(enum) {
+    request_failed: RequestFailure,
+    declined: StopReason,
+    cancelled,
+    budget,
+
+    pub fn format(self: SummaryFailure, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .request_failed => |cause| switch (cause) {
+                .err => |err| try w.print("the summary request failed: {s}", .{@errorName(err)}),
+                .stopped => |stop| try w.print("the summary request ended with stop reason {s}", .{@tagName(stop)}),
+                .empty => try w.writeAll("the summary request returned no text"),
+            },
+            .declined => |stop| try w.print("the model declined to write the summary (stop reason {s})", .{@tagName(stop)}),
+            .cancelled => try w.writeAll("the summary request was cancelled"),
+            .budget => try w.writeAll("the checkpoint budget does not allow the summary"),
+        }
+    }
+};
+
+pub const SummaryAttempt = union(enum) {
+    summary: []u8,
+    failed: SummaryFailure,
+};
+
+fn requestFailed(err: anyerror) SummaryAttempt {
+    return .{ .failed = .{ .request_failed = .{ .err = err } } };
+}
+
+fn unadoptedFailure(text: []const u8, stop_reason: StopReason) SummaryFailure {
+    return switch (stop_reason) {
+        .refusal, .content_filtered => .{ .declined = stop_reason },
+        else => if (stop_reason == .tool_use or stop_reason.isAbnormalTerminal())
+            .{ .request_failed = .{ .stopped = stop_reason } }
+        else if (text.len == 0)
+            .{ .request_failed = .empty }
+        else
+            .{ .request_failed = .{ .err = error.OutOfMemory } },
+    };
+}
+
+pub fn attemptSummary(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    drop_msgs: []const msg.Message,
+    model_override: ?[]const u8,
+    abort: *const AbortSignal,
+    usage_out: *UsageDelta,
+    gate: ?@import("request_gate.zig").Gate,
+) SummaryAttempt {
     usage_out.* = .{};
-    if (drop_msgs.len == 0) return null;
-    if (abort.isAborted()) return error.Aborted;
+    if (drop_msgs.len == 0) return .{ .failed = .{ .request_failed = .empty } };
+    if (abort.isAborted()) return .{ .failed = .cancelled };
 
     var transcript_buf: std.ArrayList(u8) = .empty;
     defer transcript_buf.deinit(allocator);
     for (drop_msgs) |m| {
         const role = if (m.role == .user) "User" else "Assistant";
-        transcript_buf.appendSlice(allocator, role) catch return null;
-        transcript_buf.appendSlice(allocator, ": ") catch return null;
+        transcript_buf.appendSlice(allocator, role) catch |err| return requestFailed(err);
+        transcript_buf.appendSlice(allocator, ": ") catch |err| return requestFailed(err);
         for (m.blocks) |b| switch (b) {
-            .text => |t| transcript_buf.appendSlice(allocator, t) catch return null,
+            .text => |t| transcript_buf.appendSlice(allocator, t) catch |err| return requestFailed(err),
             .tool_use => |tu| {
-                transcript_buf.appendSlice(allocator, "[tool ") catch return null;
-                transcript_buf.appendSlice(allocator, tu.name) catch return null;
-                transcript_buf.appendSlice(allocator, "]") catch return null;
+                transcript_buf.appendSlice(allocator, "[tool ") catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, tu.name) catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, "]") catch |err| return requestFailed(err);
             },
             .tool_result => |tr| {
-                const cap = utf8.repairInvalidUtf8(allocator, utf8.pagePrefix(tr.content, 500)) catch return null;
+                const cap = utf8.repairInvalidUtf8(allocator, utf8.pagePrefix(tr.content, 500)) catch |err| return requestFailed(err);
                 defer allocator.free(cap);
-                transcript_buf.appendSlice(allocator, "[result: ") catch return null;
-                transcript_buf.appendSlice(allocator, cap) catch return null;
-                transcript_buf.appendSlice(allocator, "]") catch return null;
+                transcript_buf.appendSlice(allocator, "[result: ") catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, cap) catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, "]") catch |err| return requestFailed(err);
             },
             .thinking => {},
             .reasoning_item => {},
             .unknown => {},
             .image => |img| {
                 // 总结输入的占位标记(被压缩前缀整体替换为摘要,非 model-visible 会话内容)。
-                transcript_buf.appendSlice(allocator, "[image ") catch return null;
-                transcript_buf.appendSlice(allocator, img.media_type) catch return null;
-                transcript_buf.appendSlice(allocator, "]") catch return null;
+                transcript_buf.appendSlice(allocator, "[image ") catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, img.media_type) catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, "]") catch |err| return requestFailed(err);
             },
         };
-        transcript_buf.append(allocator, '\n') catch return null;
+        transcript_buf.append(allocator, '\n') catch |err| return requestFailed(err);
     }
 
     const user_text = std.fmt.allocPrint(
         allocator,
         "Summarize this conversation for compaction:\n\n{s}",
         .{transcript_buf.items},
-    ) catch return null;
+    ) catch |err| return requestFailed(err);
     defer allocator.free(user_text);
     const system_prompt = loadTemplateOrDefault(
         allocator,
         COMPACT_PROMPT_FILE_ENV,
         DEFAULT_COMPACT_SYSTEM,
-    ) catch return null;
+    ) catch |err| return requestFailed(err);
     defer allocator.free(system_prompt);
     const api_msgs = [_]types.ApiMessage{.{
         .role = .user,
@@ -185,7 +292,7 @@ pub fn summarizeAbortableWithGate(
     }};
     if (gate) |request_gate| {
         const reserve = @import("agent_loop.zig").serializedRequestInputTokenReserve(allocator, provider, &api_msgs, system_prompt, &.{}, model_override) catch std.math.maxInt(u64);
-        if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return error.RequestBudgetDenied;
+        if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return .{ .failed = .budget };
     }
     var stream = provider.sendStream(
         &api_msgs,
@@ -196,25 +303,25 @@ pub fn summarizeAbortableWithGate(
         null,
         "",
     ) catch |err| {
-        if (abort.isAborted() or err == error.Aborted) return error.Aborted;
+        if (abort.isAborted() or err == error.Aborted) return .{ .failed = .cancelled };
         log.warn("compact", "summary stream failed: {s} (falling back to keep-recent)", .{@errorName(err)});
-        return null;
+        return requestFailed(err);
     };
     defer stream.deinit();
 
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(allocator);
     while (true) {
-        if (abort.isAborted()) return error.Aborted;
+        if (abort.isAborted()) return .{ .failed = .cancelled };
         const event = stream.next() catch |err| {
-            if (abort.isAborted() or err == error.Aborted) return error.Aborted;
+            if (abort.isAborted() or err == error.Aborted) return .{ .failed = .cancelled };
             log.warn("compact", "summary stream read failed: {s} (falling back to keep-recent)", .{@errorName(err)});
-            return null;
+            return requestFailed(err);
         } orelse break;
         switch (event) {
             .text => |bytes| {
                 defer allocator.free(bytes);
-                text.appendSlice(allocator, bytes) catch return null;
+                text.appendSlice(allocator, bytes) catch |err| return requestFailed(err);
             },
             .thinking => |bytes| allocator.free(bytes), // 思考过程不进 summary
             // 摘要子请求是一次性的,没有下一轮可回传;续传项就地释放。
@@ -233,9 +340,11 @@ pub fn summarizeAbortableWithGate(
             .done => {},
         }
     }
-    if (abort.isAborted()) return error.Aborted;
-    if (text.items.len == 0) return null;
-    return applySummaryPrefix(allocator, text.items) catch return null;
+    if (abort.isAborted()) return .{ .failed = .cancelled };
+    const stop_reason = stream.stopReason();
+    const summary = adoptSummary(allocator, text.items, stop_reason) orelse
+        return .{ .failed = unadoptedFailure(text.items, stop_reason) };
+    return .{ .summary = summary };
 }
 
 fn accumulateUsage(total: *UsageDelta, delta: UsageDelta) void {
@@ -243,6 +352,36 @@ fn accumulateUsage(total: *UsageDelta, delta: UsageDelta) void {
     total.output_tokens +|= delta.output_tokens;
     total.cache_read_input_tokens +|= delta.cache_read_input_tokens;
     total.cache_creation_input_tokens +|= delta.cache_creation_input_tokens;
+}
+
+pub fn isCompactedHistory(allocator: std.mem.Allocator, text: []const u8) bool {
+    if (std.mem.startsWith(u8, text, trimRightAscii(DEFAULT_SUMMARY_PREFIX, " \t\r\n"))) return true;
+    if (std.mem.startsWith(u8, text, PROMPTS_ONLY_PREAMBLE)) return true;
+    if (!platform_paths.envIsPresent(COMPACT_SUMMARY_PREFIX_FILE_ENV)) return false;
+    const template = loadTemplateOrDefault(allocator, COMPACT_SUMMARY_PREFIX_FILE_ENV, DEFAULT_SUMMARY_PREFIX) catch return false;
+    defer allocator.free(template);
+    const prefix = trimRightAscii(template, " \t\r\n");
+    return prefix.len != 0 and std.mem.startsWith(u8, text, prefix);
+}
+
+fn adoptSummary(allocator: std.mem.Allocator, text: []const u8, stop_reason: StopReason) ?[]u8 {
+    if (stop_reason == .tool_use or stop_reason.isAbnormalTerminal()) {
+        log.warn("compact", "summary stopped with non-completion reason={s} (falling back to keep-recent)", .{@tagName(stop_reason)});
+        return null;
+    }
+    if (text.len == 0) return null;
+    const summary = applySummaryPrefix(allocator, text) catch return null;
+    if (stop_reason != .max_tokens) return summary;
+    defer allocator.free(summary);
+    log.warn("compact", "summary was cut at the output token limit; keeping the {d} bytes that arrived", .{text.len});
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ summary, SUMMARY_CUT_NOTE }) catch null;
+}
+
+fn responseStopReason(raw: ?[]const u8) StopReason {
+    const name = raw orelse return .end_turn;
+    if (std.mem.eql(u8, name, "length")) return .max_tokens;
+    if (std.mem.eql(u8, name, "tool_calls")) return .tool_use;
+    return StopReason.fromStr(name);
 }
 
 pub fn applySummaryPrefix(allocator: std.mem.Allocator, summary_suffix: []const u8) ![]u8 {
@@ -459,8 +598,8 @@ fn renderUserPrompts(allocator: std.mem.Allocator, dropped: []const msg.Message,
 }
 
 fn loadTemplateOrDefault(allocator: std.mem.Allocator, env_name: [:0]const u8, default_text: []const u8) ![]u8 {
-    if (std.c.getenv(env_name.ptr)) |path_c| {
-        const path = std.mem.span(path_c);
+    if (try platform_paths.envUtf8(allocator, env_name)) |path| {
+        defer allocator.free(path);
         if (path.len > 0) {
             return readFileAllocLimited(allocator, path, 128 * 1024) catch |err| {
                 log.warn("compact", "failed to read {s}={s}: {s}; using embedded template", .{ env_name, path, @errorName(err) });
@@ -561,6 +700,58 @@ fn testSummarizeFreesProviderResponseContent() !void {
 
 test "compact summary summarize frees provider response content" {
     try testSummarizeFreesProviderResponseContent();
+}
+
+test "compact summary summarizeWithModel unwraps Anthropic content blocks and falls back to sendStream on NotImplemented" {
+    const a = std.testing.allocator;
+    var input = try msg.textMessage(.user, "hello", a);
+    defer input.deinit(a);
+
+    // 1. Anthropic non-streaming raw content array: extracts only text blocks, drops thinking.
+    var ctx = struct { allocator: std.mem.Allocator }{ .allocator = a };
+    const AnthropicFake = struct {
+        fn model(_: *anyopaque) []const u8 {
+            return "claude-sonnet-4-20250514";
+        }
+        fn send(ctx_ptr: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            const c: *@TypeOf(ctx) = @ptrCast(@alignCast(ctx_ptr));
+            return .{ .content = try c.allocator.dupe(u8, "[{\"type\":\"thinking\",\"thinking\":\"secret\"},{\"type\":\"text\",\"text\":\"clean summary\\nline 2\"}]") };
+        }
+        fn sendStream(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: []const u8) anyerror!provider_mod.StreamHandle {
+            return error.Unused;
+        }
+        fn sendStreamRetry(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            return error.Unused;
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 32_000;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+    };
+    const p1 = provider_mod.Provider{
+        .ctx = &ctx,
+        .modelFn = AnthropicFake.model,
+        .sendStreamFn = AnthropicFake.sendStream,
+        .sendStreamRetryFn = AnthropicFake.sendStreamRetry,
+        .sendFn = AnthropicFake.send,
+        .maxTokensFn = AnthropicFake.maxTokens,
+        .maxInputTokensFn = AnthropicFake.maxInputTokens,
+        .reasoningEffortFn = AnthropicFake.reasoningEffort,
+        .supportsFn = AnthropicFake.supports,
+    };
+    const s1 = summarize(a, p1, &.{input}) orelse return error.TestUnexpectedResult;
+    defer a.free(s1);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "clean summary\nline 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "[{\"type\":") == null);
 }
 
 test "user prompts: first request always kept, recent ones within budget, envelopes skipped" {
@@ -743,4 +934,104 @@ test "task anchor: 不超过 3 个进行中时没有'更早'段,超过上限的 
     const anchor = buildTaskAnchor(a, &store) orelse return error.TestUnexpectedResult;
     defer a.free(anchor);
     try std.testing.expect(std.mem.indexOf(u8, anchor, "(另有 3 个较新的未列出)") != null);
+}
+
+const StoppedSummaryFake = struct {
+    allocator: std.mem.Allocator,
+    text: []const u8 = "the user asked for X",
+    stop_reason: StopReason = .end_turn,
+    response_stop: ?[]const u8 = null,
+    sent: bool = false,
+
+    fn state(ctx: *anyopaque) *StoppedSummaryFake {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn next(ctx: *anyopaque) anyerror!?@import("metacodes-ai").api.stream.StreamEvent {
+        const self = state(ctx);
+        if (self.sent or self.text.len == 0) return null;
+        self.sent = true;
+        return .{ .text = try self.allocator.dupe(u8, self.text) };
+    }
+    fn streamDeinit(_: *anyopaque) void {}
+    fn stop(ctx: *anyopaque) StopReason {
+        return state(ctx).stop_reason;
+    }
+    fn requestId(_: *anyopaque) log.RequestId {
+        return .{ .bytes = .{0} ** 12 };
+    }
+    fn send(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+        const self = state(ctx);
+        return .{ .content = try self.allocator.dupe(u8, self.text), .stop_reason = self.response_stop };
+    }
+    fn sendStream(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: []const u8) anyerror!provider_mod.StreamHandle {
+        return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+    }
+    fn sendStreamRetry(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+        return sendStream(ctx, messages, system, tools, abort, model_override, tool_choice, user_query);
+    }
+    fn model(_: *anyopaque) []const u8 {
+        return "stopped-summary-fake";
+    }
+    fn tokens(_: *anyopaque) u32 {
+        return 4096;
+    }
+    fn effort(_: *anyopaque) ?types.ReasoningEffort {
+        return null;
+    }
+    fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+        return false;
+    }
+
+    fn streamed(allocator: std.mem.Allocator, text: []const u8, stop_reason: StopReason) !?[]u8 {
+        var fake = StoppedSummaryFake{ .allocator = allocator, .text = text, .stop_reason = stop_reason };
+        var input = try msg.textMessage(.user, "hello", std.testing.allocator);
+        defer input.deinit(std.testing.allocator);
+        var abort = AbortSignal.init();
+        var usage: UsageDelta = .{};
+        return summarizeAbortable(allocator, fake.provider(), &.{input}, null, &abort, &usage);
+    }
+
+    fn sentWhole(allocator: std.mem.Allocator, response_stop: ?[]const u8) !?[]u8 {
+        var fake = StoppedSummaryFake{ .allocator = allocator, .response_stop = response_stop };
+        var input = try msg.textMessage(.user, "hello", std.testing.allocator);
+        defer input.deinit(std.testing.allocator);
+        return summarize(allocator, fake.provider(), &.{input});
+    }
+
+    fn provider(self: *StoppedSummaryFake) provider_mod.Provider {
+        return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = tokens, .maxInputTokensFn = tokens, .reasoningEffortFn = effort, .supportsFn = supports };
+    }
+};
+
+fn expectSummary(got: ?[]u8, complete: bool) !void {
+    const summary = got orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(summary);
+    try std.testing.expect(isCompactedHistory(std.testing.allocator, summary));
+    try std.testing.expect(std.mem.indexOf(u8, summary, "the user asked for X") != null);
+    try std.testing.expectEqual(!complete, std.mem.endsWith(u8, summary, SUMMARY_CUT_NOTE));
+}
+
+test "compact summary cut at the output limit is kept and marked, any abnormal stop is refused" {
+    const a = std.testing.allocator;
+    for ([_]StopReason{ .end_turn, .stop_sequence, .unknown }) |reason| try expectSummary(try StoppedSummaryFake.streamed(a, "the user asked for X", reason), true);
+    try expectSummary(try StoppedSummaryFake.streamed(a, "the user asked for X", .max_tokens), false);
+    try std.testing.expect(try StoppedSummaryFake.streamed(a, "", .max_tokens) == null);
+    for ([_]StopReason{ .tool_use, .refusal, .content_filtered, .pause_turn, .context_window_exceeded, .malformed_tool_call, .cancelled, .malformed_output }) |reason| {
+        try std.testing.expect(try StoppedSummaryFake.streamed(a, "the user asked for X", reason) == null);
+    }
+
+    for ([_]?[]const u8{ null, "end_turn", "stop_sequence", "stop", "unknown" }) |reason| try expectSummary(try StoppedSummaryFake.sentWhole(a, reason), true);
+    for ([_][]const u8{ "max_tokens", "length" }) |reason| try expectSummary(try StoppedSummaryFake.sentWhole(a, reason), false);
+    for ([_][]const u8{ "refusal", "content_filter", "pause_turn", "model_context_window_exceeded", "tool_use", "tool_calls" }) |reason| {
+        try std.testing.expect(try StoppedSummaryFake.sentWhole(a, reason) == null);
+    }
+}
+
+fn adoptCutSummary(a: std.mem.Allocator) !void {
+    const summary = adoptSummary(a, "cut", .max_tokens) orelse return error.OutOfMemory;
+    a.free(summary);
+}
+
+test "compact summary cut at the output limit leaks nothing when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, adoptCutSummary, .{});
 }
