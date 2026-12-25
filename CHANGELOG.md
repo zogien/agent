@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.23.0-fork.2 — 2026-12-25
+
 ### Added
 
 - ABI revision 39 (from 36). `transcript->list_sessions` and
