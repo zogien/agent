@@ -130,6 +130,8 @@ const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const MessagePosition = @import("metacodes-kernel").conversation.MessagePosition;
 const transcript = @import("metacodes-coding").core.transcript;
 const session_lock = @import("metacodes-coding").core.session_lock;
+const session_migrate = @import("metacodes-coding").core.session_migrate;
+const state_root_mod = @import("metacodes-base").util.state_root;
 const workspace_policy = @import("metacodes-guard").core.workspace_policy;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const wire = @import("metacodes-coding").core.protocol.wire;
@@ -903,7 +905,57 @@ pub const SessionHost = struct {
             .permission = config.permission_mode,
         };
         defer if (restore.session_lock) |*lock| lock.release();
-        if (spec.id) |id| hosted.id = id;
+        const sessions_root: transcript.StateRoot = if (config.sessions_root.len > 0)
+            .{ .path = config.sessions_root }
+        else
+            policy.stateRoot();
+        const legacy_root: ?transcript.StateRoot = if (config.sessions_root.len > 0 and !std.mem.eql(u8, config.sessions_root, policy.stateRoot().path))
+            policy.stateRoot()
+        else if (state_root_mod.legacySessionsRoot()) |p|
+            .{ .path = p }
+        else
+            null;
+        if (spec.id) |id| {
+            hosted.id = id;
+            if (spec.mode == .@"resume") {
+                const session_cwd = transcript.canonicalSessionCwd(request_arena.allocator(), policy.root) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidCwd => policy.root,
+                };
+                const found = try transcript.resolveExistingSessionDirWithLegacyRoot(request_arena.allocator(), sessions_root, legacy_root, policy.root, id);
+                var dir: []const u8 = if (found) |f| f.path else try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id);
+                if (found) |f| {
+                    if ((f.is_legacy_root or f.is_legacy_hash) and self.options.transcripts) {
+                        try transcript.checkWritableFormat(f.path, self.gpa);
+                        const canonical_hash = try transcript.sessionCwdHash(request_arena.allocator(), session_cwd);
+                        const place = session_migrate.moveForResume(request_arena.allocator(), f.path, sessions_root.path, canonical_hash[0..], id, .{}) catch |err| switch (err) {
+                            error.SessionLocked => return error.SessionAlreadyOpen,
+                            error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
+                            error.MigrationLockBusy, error.OutOfMemory => |e| return e,
+                        };
+                        switch (place) {
+                            .shared => dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id),
+                            .stays => |why| {
+                                log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), f.path, @errorName(why) });
+                                restore.left_in_place = .{
+                                    .sessions_root = sessions_root.path,
+                                    .shared_dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id),
+                                };
+                            },
+                        }
+                    }
+                }
+                restore.resolved_dir = dir;
+                switch (config.artifact_store) {
+                    .saved_session => |*s| s.exact_dir = dir,
+                    else => {},
+                }
+                switch (config.run_journal) {
+                    .saved_session => |*s| s.exact_dir = dir,
+                    else => {},
+                }
+            }
+        }
         const session = if (spec.id) |id|
             try self.runtime.createRestoredSession(config, .{
                 .session_id = id,
@@ -923,8 +975,12 @@ pub const SessionHost = struct {
         hosted.messages = conversation.len();
 
         if (self.options.transcripts) {
+            const session_cwd = transcript.canonicalSessionCwd(request_arena.allocator(), session.workspace.root) catch session.workspace.root;
             if (spec.mode == .@"resume") {
-                const dir = try transcript.sessionDir(self.gpa, session.workspace.stateRoot(), session.workspace.root, hosted.id);
+                const dir = if (restore.resolved_dir.len > 0)
+                    try self.gpa.dupe(u8, restore.resolved_dir)
+                else
+                    try transcript.sessionDir(self.gpa, sessions_root, session_cwd, hosted.id);
                 if (restore.session_lock) |held_lock| {
                     restore.session_lock = null;
                     hosted.writer = transcript.Writer.openExistingWithLock(self.gpa, dir, hosted.model, conversation.len(), held_lock);
@@ -933,7 +989,7 @@ pub const SessionHost = struct {
                     hosted.writer = try transcript.Writer.openExisting(self.gpa, dir, hosted.model, conversation.len());
                 }
             } else {
-                hosted.writer = try transcript.Writer.init(self.gpa, session.workspace.root, session.workspace.stateRoot(), hosted.model, hosted.id);
+                hosted.writer = try transcript.Writer.init(self.gpa, session_cwd, sessions_root, hosted.model, hosted.id);
                 // A fresh conversation under a reused id must not resume the
                 // old one: replace the file now rather than at the first Run.
                 hosted.writer.?.rewriteOnNextFlush();
@@ -1047,17 +1103,20 @@ const HostRestore = struct {
     permission: types.PermissionMode,
     record: ?ui_request_store.Suspended = null,
     session_lock: ?session_lock.SessionLock = null,
+    resolved_dir: []const u8 = "",
+    left_in_place: ?session_migrate.LeftInPlace = null,
 
     fn read(ctx: *anyopaque, conversation: *Conversation) agent_session.RestoredSessionState.ReadError!void {
         const self: *HostRestore = @ptrCast(@alignCast(ctx));
         const hosted = self.hosted;
-        const dir = try transcript.sessionDir(self.arena, self.policy.stateRoot(), self.policy.root, hosted.id);
+        const dir = self.resolved_dir;
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         if (hosted.host.options.transcripts) {
             try transcript.checkWritableFormat(dir, hosted.gpa);
             self.session_lock = try session_lock.SessionLock.acquire(dir);
+            if (self.left_in_place) |left| try left.confirm();
             try transcript.loadTranscriptForResume(conversation, dir, hosted.gpa, &self.session_lock.?);
         } else {
             try transcript.loadTranscript(conversation, dir, hosted.gpa);
@@ -1870,8 +1929,14 @@ pub const HostedSession = struct {
         }
     };
 
+    fn notePhase(self: *HostedSession, phase: session_lock.Phase) void {
+        if (self.writer) |*writer| writer.notePhase(phase);
+    }
+
     fn runSubmission(self: *HostedSession, submission: Submission) void {
         if (!self.applySubmissionConfig(submission)) return;
+        self.notePhase(.{ .busy = .run });
+        defer self.notePhase(.idle);
         self.last_run_id += 1;
         const context = wire.RunContext{ .run_id = self.last_run_id, .trace_id = submission.trace_id };
         self.emitHost(.{ .user_message = .{
@@ -2121,8 +2186,8 @@ pub const HostedSession = struct {
             .update_permission_rules => |rules| if (self.session.updatePermissionRules(rules)) |_| null else |err| err,
             .compact => blk: {
                 self.last_compact_id += 1;
-                _ = self.session.compact(self.last_compact_id, .{}) catch |err| break :blk err;
-                break :blk null;
+                const report = self.session.compact(self.last_compact_id, .{ .on_summary_failure = .keep_history }) catch |err| break :blk err;
+                break :blk if (report.outcome == .summary_failed) error.CompactSummaryFailed else null;
             },
             .cancel_cron_job => |id| blk: {
                 const found = self.session.cancelCronJob(id) catch |err| break :blk err;
@@ -2186,7 +2251,7 @@ pub const HostedSession = struct {
         self.provider_kind = route.binding.provider_kind;
         self.mutex.unlock();
         // The transcript's meta names the model; the writer borrows this copy.
-        if (self.writer) |*writer| writer.model = self.model;
+        if (self.writer) |*writer| writer.setModel(self.model);
         self.gpa.free(previous);
         if (self.held_route) |*old| old.deinit();
         self.held_route = held;
@@ -2219,7 +2284,7 @@ pub const HostedSession = struct {
         self.model = copy;
         self.mutex.unlock();
         // The transcript's meta names the model; the writer borrows this copy.
-        if (self.writer) |*writer| writer.model = self.model;
+        if (self.writer) |*writer| writer.setModel(self.model);
         self.gpa.free(previous);
     }
 
@@ -2949,6 +3014,8 @@ pub const HostedSession = struct {
     /// record.
     fn runResumption(self: *HostedSession, suspension: *Suspension) void {
         if (builtin.is_test) if (testing_hooks.before_resumption) |hook| hook(self);
+        self.notePhase(.{ .busy = .run });
+        defer self.notePhase(.idle);
         // An interrupt that came since it was settled wins over an answer.
         self.mutex.lock();
         if (self.run_interrupted) self.cancelSuspensionLocked(suspension, true);

@@ -57,6 +57,7 @@ const tool_observation_journal = @import("metacodes-guard").core.tool_observatio
 const transcript_mod = @import("metacodes-coding").core.transcript;
 const pfs = @import("platform").fs;
 const project_rule_activation = @import("metacodes-coding").core.project_rule_activation;
+const lean_trigger = @import("metacodes-coding").formal.lean_trigger;
 const learning_turn = @import("metacodes-coding").core.learning_turn;
 const kg_attachment = @import("kg_attachment.zig");
 const log = @import("metacodes-base").util.log;
@@ -607,6 +608,12 @@ pub const AgentRuntime = struct {
         return !gop.found_existing;
     }
 
+    pub fn hasSessionId(self: *AgentRuntime, sid: SessionId) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.session_ids.contains(sid.bytes);
+    }
+
     pub fn releaseSessionIdReservation(self: *AgentRuntime, sid: SessionId) void {
         self.unregisterSessionId(sid);
     }
@@ -858,7 +865,10 @@ pub const ArtifactStoreConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -889,6 +899,7 @@ pub const RunJournalConfig = union(enum) {
     pub const SavedSessionDir = struct {
         state_root: transcript_mod.StateRoot,
         cwd: []const u8,
+        exact_dir: ?[]const u8 = null,
     };
 
     pub fn enabled(self: RunJournalConfig) bool {
@@ -917,7 +928,10 @@ pub const RunJournalConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -951,8 +965,8 @@ pub const ProjectRules = enum {
     /// No bundle is consulted (the default, and every Session before #445).
     ignored,
     /// As the bundled daemon gates a Run (`project_rule_activation.RunControl`):
-    /// when `<dirname(run journal root)>/project-rules` has an active bundle
-    /// for the workspace root, it is re-attested before the provider request
+    /// when `project_rule_activation.lookupActiveRules` finds an active bundle
+    /// for the workspace, it is re-attested before the provider request
     /// and decides each tool call through the project kernel; a missing or
     /// invalid kernel configuration, a bundle that fails attestation, or a
     /// running background job or active team fails the Run before any
@@ -1011,6 +1025,8 @@ pub const SessionConfig = struct {
     kg_state_root: []const u8 = "",
     kg_service_executable: []const u8 = "",
     sessions_root: []const u8 = "",
+    rules_state_root: []const u8 = "",
+    require_rules_state_root: bool = true,
     metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
@@ -1402,7 +1418,9 @@ pub const RestoredSessionState = struct {
         InvalidCharacter,
         LockBusy,
         SessionAlreadyOpen,
+        HandoffInProgress,
         SessionLockFailed,
+        MigrationLockBusy,
         PathTooLong,
         NoParentDir,
         AccessDenied,
@@ -1479,6 +1497,7 @@ pub const CompactOptions = struct {
     /// the existing Conversation replacement linearization point. Default
     /// callers retain the canonical degraded-compaction behavior.
     commit_guard: ?CompactCommitGuard = null,
+    on_summary_failure: compact_kernel.SummaryFailurePolicy = .degrade,
 };
 
 /// Synchronous isolated execution hook used by a facade that needs a fresh
@@ -1562,9 +1581,14 @@ const LedPrompts = struct {
 };
 
 /// A durable Run's control once its journal opened (#445).
+const OpenedRunControl = struct {
+    control: *project_rule_activation.RunControl,
+    rules_notice: ?[]u8 = null,
+};
+
 const RunControlOpening = union(enum) {
     /// The Run goes on; the caller finishes and frees it.
-    open: *project_rule_activation.RunControl,
+    open: OpenedRunControl,
     /// The project rules refused the Run before any provider request or
     /// tool action: an active bundle that cannot be attested (or a kernel
     /// configuration that cannot be used), or a detached worker running.
@@ -1887,11 +1911,11 @@ pub const AdmittedRun = struct {
             _ = try self.finishWithoutConversation();
             return error.InvalidSessionState;
         }
-        // The executor runs its own loop, out of the project rule gate's
-        // reach: refused before anything changes, the Session still usable.
         if (self.constraints.project_rules orelse (self.session.run_control.project_rules == .enforced)) {
-            _ = try self.finishWithoutConversation();
-            return error.ProjectRulesUnsupportedForIsolatedRun;
+            if (self.session.isolatedRunRefusal()) |refusal| {
+                _ = try self.finishWithoutConversation();
+                return refusal;
+            }
         }
         try self.session.claimAdmittedRun(self.identity_value);
         self.completed = true;
@@ -2098,6 +2122,8 @@ pub const AgentSession = struct {
     artifact_root: []u8,
     earlier_artifact_root: []u8,
     sessions_root_abs: []u8,
+    rules_state_root: []u8,
+    require_rules_state_root: bool,
     run_journal_root: []u8,
     /// `RunJournalConfig.resolveEarlierRoot`: a journal found there is settled
     /// and moved aside before a Run opens `run_journal_root`.
@@ -2130,6 +2156,8 @@ pub const AgentSession = struct {
     /// Why the last Run was turned away before it began, as
     /// `tool_observation_journal.describeRefusal` says it; owned.
     run_refusal_notice: ?[]u8 = null,
+    reported_rules_notice: ?[]u8 = null,
+    lean_prefetch: lean_trigger.Prefetcher = .{},
     session_zone: time_context.Zone = time_context.Zone.utc_unknown,
     announcer: ?time_context.Announcer = null,
     telemetry: ?telemetry_mod.RunTelemetry = null,
@@ -2172,6 +2200,7 @@ pub const AgentSession = struct {
     /// (issue #408). Written by that Run on its own thread and read by whoever
     /// made the run call, before the next one.
     last_model_error: ?model_error.Detail = null,
+    last_run_left_input_out: bool = false,
     /// Issue #277: this Session's team membership, when `SessionConfig.team`
     /// was set. Host-scheduled: the lead's `SpawnTeammate` records requests
     /// the embedding Host fulfils; the runtime never starts a teammate. Null
@@ -2489,28 +2518,36 @@ pub const AgentSession = struct {
         model: []u8,
         reasoning_effort: types.ReasoningEffort,
         max_tokens_override: ?u32,
+        transport: session_autotitle.Transport,
 
         pub fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void {
             allocator.free(self.model);
         }
     };
 
-    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn autoTitleSelectionLocked(self: *AgentSession) ?session_autotitle.Selection {
         const pid = session_autotitle.inferProviderId(self.provider_id, self.provider.kind(), self.dialect, self.base_url);
-        const sel = session_autotitle.selectProfile(.{
+        const catalog: ?*const @import("metacodes-ai").api.catalog.Catalog = if (self.model_catalog) |*loaded| loaded else null;
+        return session_autotitle.selectProfile(.{
             .provider_id = pid,
             .wire = session_autotitle.Wire.fromProvider(self.provider.kind(), self.openai_protocol),
             .current_model = self.model,
             .base_url = self.base_url,
             .custom_base_url = self.custom_base_url,
-            .catalog = if (self.model_catalog) |*catalog| catalog else null,
-        }) orelse return null;
+            .catalog = catalog,
+            .gateway_catalog = if (self.dialect.bound() == .metask) catalog else null,
+        });
+    }
+
+    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const sel = self.autoTitleSelectionLocked() orelse return null;
         return .{
             .model = try allocator.dupe(u8, sel.model),
             .reasoning_effort = sel.reasoning_effort,
             .max_tokens_override = sel.max_tokens_override,
+            .transport = sel.transport,
         };
     }
 
@@ -2528,13 +2565,30 @@ pub const AgentSession = struct {
         var owned = blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
+            const current = self.autoTitleSelectionLocked() orelse return error.AutoTitleRouteChanged;
+            if (!std.mem.eql(u8, current.model, selection.model) or current.transport != selection.transport)
+                return error.AutoTitleRouteChanged;
             var spec = self.currentProviderSpec();
             spec.model = selection.model;
             spec.dialect = self.dialect.rebind(self.model, selection.model);
+            const gateway_messages_url: ?[]u8 = switch (selection.transport) {
+                .session_route => null,
+                .metask_gateway_messages => if (spec.kind == .anthropic)
+                    null
+                else
+                    (try session_autotitle.metaskChatToMessagesUrl(allocator, spec.base_url)) orelse return error.AutoTitleRouteChanged,
+            };
+            defer if (gateway_messages_url) |url| allocator.free(url);
+            if (gateway_messages_url) |url| {
+                spec.kind = .anthropic;
+                spec.base_url = url;
+            }
+            var credential = try spec.credential.snapshot(allocator);
+            defer credential.erase();
             break :blk try provider_factory.makeProviderOwningRouteFor(
                 allocator,
                 spec.kind,
-                .{ .replaceable = spec.credential },
+                .{ .fixed = credential.bytes },
                 spec.model,
                 spec.base_url,
                 spec.openai_protocol,
@@ -2621,7 +2675,7 @@ pub const AgentSession = struct {
         var jobs: ?JobRegistry = null;
         for (selected_tools.entries) |entry| {
             if (workspace_mod.isShellTool(entry.definition.name)) {
-                jobs = try JobRegistry.init(allocator);
+                jobs = try JobRegistry.initFor(allocator, workspace.state_root);
                 break;
             }
         }
@@ -2717,6 +2771,8 @@ pub const AgentSession = struct {
         const sessions_root_src = if (config.sessions_root.len > 0) config.sessions_root else workspace.state_root;
         const sessions_root_abs = try allocator.dupe(u8, sessions_root_src);
         errdefer allocator.free(sessions_root_abs);
+        const rules_state_root = try allocator.dupe(u8, config.rules_state_root);
+        errdefer allocator.free(rules_state_root);
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);
         errdefer allocator.free(run_journal_root);
         if (config.run_journal.enabled()) try util_fs.mkdirParents(run_journal_root);
@@ -2761,6 +2817,8 @@ pub const AgentSession = struct {
             .artifact_root = artifact_root,
             .earlier_artifact_root = earlier_artifact_root,
             .sessions_root_abs = sessions_root_abs,
+            .rules_state_root = rules_state_root,
+            .require_rules_state_root = config.require_rules_state_root,
             .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .earlier_run_journal_root = earlier_run_journal_root,
@@ -2825,6 +2883,7 @@ pub const AgentSession = struct {
         // confine, and a sandboxed shell ignores `dangerouslyDisableSandbox`.
         self.permission_ctx.sandbox = self.workspace.sandbox();
         self.permission_ctx.sessions_root_abs = self.sessions_root_abs;
+        self.permission_ctx.state_root_abs = self.workspace.state_root;
         self.lent_permissions.publish(self.permission_ctx.settings, self.workspace.additional_dirs);
         for (AGENT_JOB_TOOLS) |name| {
             if (selected_tools.contains(name)) {
@@ -2857,6 +2916,20 @@ pub const AgentSession = struct {
                     log.warn("agents", "custom agents unavailable: {s}", .{@errorName(err)});
                 break;
             }
+        }
+        if (self.run_control.project_rules == .enforced and self.run_journal_root.len > 0) {
+            const effective_state_root = self.effectiveRulesStateRoot();
+            var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+            _ = project_rule_activation.prefetchActiveRules(
+                &self.lean_prefetch,
+                self.allocator,
+                self.rulesLookup(if (effective_state_root.len > 0) effective_state_root else null),
+                self.require_rules_state_root,
+                .{
+                    .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                    .state_root = effective_state_root,
+                },
+            );
         }
         return self;
     }
@@ -3025,7 +3098,7 @@ pub const AgentSession = struct {
         };
     }
 
-    fn agentJobsRunning(self: *AgentSession) bool {
+    pub fn hasRunningAgentJobs(self: *AgentSession) bool {
         const registry = if (self.agent_jobs) |*registry| registry else return false;
         return registry.runningCount() != 0;
     }
@@ -3099,6 +3172,7 @@ pub const AgentSession = struct {
         const sid = self.session_id;
         const lender = self.permission_lender;
         self.noteClosing(.destroy);
+        self.lean_prefetch.deinit();
         if (self.agent_jobs) |*registry| registry.deinit();
         if (self.swarm) |*s| s.deinit();
         if (self.swarm_self_name) |n| allocator.free(n);
@@ -3108,6 +3182,7 @@ pub const AgentSession = struct {
         if (self.agents) |*set| set.deinit();
         if (self.abandoned_run_notice) |notice| self.allocator.free(notice);
         if (self.run_refusal_notice) |notice| self.allocator.free(notice);
+        if (self.reported_rules_notice) |notice| self.allocator.free(notice);
         self.tasks.deinit();
         self.provider.deinit();
         if (self.model_catalog) |*catalog| catalog.deinit();
@@ -3138,6 +3213,7 @@ pub const AgentSession = struct {
         allocator.free(self.artifact_root);
         allocator.free(self.earlier_artifact_root);
         allocator.free(self.sessions_root_abs);
+        allocator.free(self.rules_state_root);
         allocator.free(self.run_journal_root);
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
@@ -3260,7 +3336,7 @@ pub const AgentSession = struct {
             self.mutex.unlock();
             return;
         }
-        if (self.agentJobsRunning()) {
+        if (self.hasRunningAgentJobs()) {
             self.mutex.unlock();
             return error.SessionBusy;
         }
@@ -3342,7 +3418,7 @@ pub const AgentSession = struct {
             self.mutex.unlock();
             return error.PermissionsInherited;
         }
-        if (self.in_flight_provider_cancels != 0 or self.agentJobsRunning()) {
+        if (self.in_flight_provider_cancels != 0 or self.hasRunningAgentJobs()) {
             self.mutex.unlock();
             return error.SessionBusy;
         }
@@ -3475,6 +3551,11 @@ pub const AgentSession = struct {
             self.cancelMutation();
             return err;
         };
+        if (self.workspace.sandbox()) |settings| @import("metacodes-guard").sandbox.exec.noteWritable(settings, self.workspace.root, self.workspace.home, replacement) catch |err| {
+            workspace_mod.freeDirs(self.allocator, replacement);
+            self.cancelMutation();
+            return err;
+        };
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
         const previous = self.workspace.additional_dirs;
@@ -3595,6 +3676,13 @@ pub const AgentSession = struct {
     /// cron tools. Read it between Runs, when no cron tool runs.
     pub fn cronJobCount(self: *const AgentSession) usize {
         return if (self.cron) |*registry| registry.count() else 0;
+    }
+
+    pub fn scheduledPromptCount(self: *AgentSession) CronAccessError!usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.requireIdleForCron();
+        return self.cronJobCount();
     }
 
     /// Issue #493: how many cron jobs are due now; 0 without cron tools.
@@ -3819,7 +3907,7 @@ pub const AgentSession = struct {
     pub fn reloadHooks(self: *AgentSession) (error{ OutOfMemory, SessionBusy, InvalidSessionState })!HookSummary {
         try self.beginGoalMutation();
         defer self.endGoalMutation();
-        if (self.agentJobsRunning()) return error.SessionBusy;
+        if (self.hasRunningAgentJobs()) return error.SessionBusy;
         var next = try hook_files.load(self.allocator, self.workspace.root, self.workspace.home);
         return self.installHooks(&next);
     }
@@ -4349,6 +4437,7 @@ pub const AgentSession = struct {
                     .ctx = &commit_context,
                     .commit_fn = commitCompact,
                 },
+                .on_summary_failure = options.on_summary_failure,
             },
         );
     }
@@ -4507,7 +4596,7 @@ pub const AgentSession = struct {
             },
         }
         const effort = self.reasoning_effort;
-        if (self.agentJobsRunning()) {
+        if (self.hasRunningAgentJobs()) {
             self.state = .idle;
             self.mutex.unlock();
             return error.SessionBusy;
@@ -5081,19 +5170,38 @@ pub const AgentSession = struct {
         defer rendered_prompt.deinit(self.allocator);
         const system_prompt: ?[]const u8 = rendered_prompt.text;
 
+        if (agent_loop.inputRoom(self.allocator, provider_override orelse self.provider.provider(), null, system_prompt, .{
+            .defs = tool_definitions,
+            .hide_deferred_tools = (if (constraints.policy) |run_policy| run_policy.* else self.run_policy.policy).defer_mcp_tools,
+            .execution_policy = effective_execution_policy,
+        }, &self.conversation)) |room| {
+            if (self.inputOverflow(input, room)) |overflow| {
+                self.leaveInputOut(overflow);
+                const completion = self.finishRunLifecycle();
+                if (completion.callback_failed) return error.CallbackFailed;
+                return .{ .stop_reason = .api_error, .turns = 0, .tool_calls = 0 };
+            }
+            self.run_inputs.limitTokens(room.tokens());
+        }
+
         // #445: the bundled daemon's per-Run control. It opens the durable
         // journal and, under `project_rules = .enforced`, loads and
         // re-attests the active project rule bundle. A journal that cannot
         // open poisons the Session; the project rules refusing the Run fail
         // only the Run, as the daemon reports such a Run failed and takes the
         // next message: nothing of it entered the Conversation yet.
+        var rules_notice: ?[]u8 = null;
+        defer if (rules_notice) |notice| self.allocator.free(notice);
         const run_control: ?*project_rule_activation.RunControl = if (self.run_journal_root.len == 0 or constraints.journal == false)
             null
         else switch (self.openRunControl(identity, rendered_prompt.manifest, constraints.project_rules) catch |err| {
             _ = self.poisonRun();
             return err;
         }) {
-            .open => |control| control,
+            .open => |opened| opened: {
+                rules_notice = opened.rules_notice;
+                break :opened opened.control;
+            },
             .refused => |err| {
                 // A resumption's results stay out of the Conversation too:
                 // its suspended turn still waits for them, so a later Run
@@ -5118,6 +5226,8 @@ pub const AgentSession = struct {
             return err;
         };
         self.announceUnsentOverrides();
+        if (rules_notice) |notice| self.announceRulesNotice(notice);
+        rules_notice = null;
 
         const policy = if (constraints.policy) |policy| policy.* else self.run_policy.policy;
         const kg_recall: ?[]u8 = switch (input) {
@@ -5275,6 +5385,49 @@ pub const AgentSession = struct {
     /// still running, or a team). An error is a journal that cannot open;
     /// the project rules refusing the Run after it opened is `.refused`,
     /// the Run closed in the journal under the refusal's name.
+    fn effectiveRulesStateRoot(self: *const AgentSession) []const u8 {
+        if (self.rules_state_root.len > 0) return self.rules_state_root;
+        if (self.require_rules_state_root) return "";
+        return self.workspace.state_root;
+    }
+
+    pub fn activeProjectRules(self: *const AgentSession, allocator: std.mem.Allocator) !project_rule_activation.RulesLookupResult {
+        const state_root = self.effectiveRulesStateRoot();
+        if (state_root.len == 0 and self.require_rules_state_root) return error.ProjectRulesStateRootUnavailable;
+        return project_rule_activation.lookupActiveRules(allocator, self.rulesLookup(if (state_root.len > 0) state_root else null));
+    }
+
+    fn isolatedRunRefusal(self: *AgentSession) ?anyerror {
+        self.clearRunRefusal();
+        var found = self.activeProjectRules(self.allocator) catch |err| {
+            const report: tool_observation_journal.OpenReport = .{};
+            self.noteRunRefusal(err, &report);
+            return err;
+        };
+        defer found.deinit(self.allocator);
+        switch (found) {
+            .none => return null,
+            .found => |rules| {
+                self.run_refusal_notice = std.fmt.allocPrint(self.allocator, project_rule_activation.isolated_run_refused_format, .{rules.directory}) catch null;
+                return error.ProjectRulesUnsupportedForIsolatedRun;
+            },
+            .unavailable => |path| {
+                self.noteLookupUnavailable(path);
+                return error.ProjectRulesLookupUnavailable;
+            },
+        }
+    }
+
+    fn rulesLookup(self: *const AgentSession, state_root: ?[]const u8) project_rule_activation.RulesLookup {
+        return .{
+            .session_dir = self.run_journal_root,
+            .state_root = state_root,
+            .project_root = self.workspace.root,
+            .cwd = self.workspace.root,
+            .legacy_root = @import("metacodes-base").util.state_root.legacySessionsRoot(),
+        };
+    }
+
     fn openRunControl(
         self: *AgentSession,
         identity: RunIdentity,
@@ -5282,8 +5435,13 @@ pub const AgentSession = struct {
         project_rules: ?bool,
     ) !RunControlOpening {
         var report: tool_observation_journal.OpenReport = .{};
+        var rules_notice: ?[]u8 = null;
+        var notice_handed_off = false;
+        defer if (!notice_handed_off) if (rules_notice) |notice| self.allocator.free(notice);
         self.clearRunRefusal();
         self.settleEarlierRunJournal(identity.session_id, &report) catch |err| return self.refuseOnBusyLease(err, &report);
+        const effective_state_root = self.effectiveRulesStateRoot();
+        const state_root_opt: ?[]const u8 = if (effective_state_root.len > 0) effective_state_root else null;
         const control = project_rule_activation.RunControl.initWithOptions(
             self.allocator,
             self.run_journal_root,
@@ -5293,14 +5451,76 @@ pub const AgentSession = struct {
                 .abandoned_run = self.run_control.abandoned_run,
                 .prompt = prompt,
                 .report = &report,
+                .state_root = state_root_opt,
+                .require_state_root = self.require_rules_state_root,
+                .cwd = self.workspace.root,
+                .legacy_root = @import("metacodes-base").util.state_root.legacySessionsRoot(),
             },
         ) catch |err| return self.refuseOnBusyLease(err, &report);
         self.noteAbandonedRun(&report);
         switch (if (project_rules) |enabled| (if (enabled) ProjectRules.enforced else ProjectRules.ignored) else self.run_control.project_rules) {
             .ignored => {},
-            .enforced => control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
-                control.deinit();
-                return .{ .refused = err };
+            .enforced => {
+                if (self.require_rules_state_root and state_root_opt == null) {
+                    const err = error.ProjectRulesStateRootUnavailable;
+                    self.noteRunRefusal(err, &report);
+                    control.journal.finishRun("project_gate_load_failed") catch {};
+                    control.deinit();
+                    return .{ .refused = err };
+                }
+                var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena_state.deinit();
+                const found = project_rule_activation.lookupActiveRules(
+                    arena_state.allocator(),
+                    self.rulesLookup(state_root_opt),
+                ) catch |err| {
+                    control.journal.finishRun("project_gate_load_failed") catch {};
+                    control.deinit();
+                    return .{ .refused = err };
+                };
+                const maybe_rules_dir: ?[]const u8 = switch (found) {
+                    .none => null,
+                    .found => |rules| hit: {
+                        rules_notice = project_rule_activation.shadowNotice(self.allocator, rules) catch null;
+                        break :hit rules.directory;
+                    },
+                    .unavailable => |path| {
+                        log.warn("project-rules", project_rule_activation.lookup_unavailable_format, .{path});
+                        self.noteLookupUnavailable(path);
+                        control.journal.finishRun("project_gate_load_failed") catch {};
+                        control.deinit();
+                        return .{ .refused = error.ProjectRulesLookupUnavailable };
+                    },
+                };
+                if (maybe_rules_dir) |rules_dir| {
+                    var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+                    var threaded = @import("platform").signal.threadedIo(self.allocator, .{});
+                    defer threaded.deinit();
+                    _ = lean_trigger.ensureForResolvedRules(
+                        self.allocator,
+                        threaded.io(),
+                        rules_dir,
+                        .{
+                            .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                            .state_root = effective_state_root,
+                            .abort = &self.abort_signal,
+                        },
+                    ) catch |err| switch (err) {
+                        error.KernelEnvInvalid => {},
+                        else => |lean_err| {
+                            var msg_buf: [256]u8 = undefined;
+                            self.noteLeanRefusal(lean_trigger.formatFailure(&msg_buf, lean_err));
+                            control.journal.finishRun("lean_kernel_unavailable") catch {};
+                            control.deinit();
+                            return .{ .refused = lean_err };
+                        },
+                    };
+                }
+                control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
+                    if (err == error.ProjectRulesStateRootUnavailable) self.noteRunRefusal(err, &report);
+                    control.deinit();
+                    return .{ .refused = err };
+                };
             },
         }
         control.requireDetachedIdle(
@@ -5311,7 +5531,8 @@ pub const AgentSession = struct {
             control.deinit();
             return .{ .refused = err };
         };
-        return .{ .open = control };
+        notice_handed_off = true;
+        return .{ .open = .{ .control = control, .rules_notice = rules_notice } };
     }
 
     /// A journal the Session kept at `earlier_run_journal_root` (before saved
@@ -5384,9 +5605,73 @@ pub const AgentSession = struct {
         self.run_refusal_notice = self.allocator.dupe(u8, notice) catch null;
     }
 
+    fn announceRulesNotice(self: *AgentSession, notice: []u8) void {
+        if (self.reported_rules_notice) |reported| {
+            if (std.mem.eql(u8, reported, notice)) {
+                self.allocator.free(notice);
+                return;
+            }
+            self.allocator.free(reported);
+        }
+        self.reported_rules_notice = notice;
+        backendEmit(@ptrCast(self), self.session_id, .{ .notification = .{ .message = notice } });
+    }
+
+    fn noteLookupUnavailable(self: *AgentSession, path: []const u8) void {
+        self.clearRunRefusal();
+        self.run_refusal_notice = std.fmt.allocPrint(self.allocator, project_rule_activation.lookup_unavailable_format, .{path}) catch null;
+    }
+
+    fn noteLeanRefusal(self: *AgentSession, message: []const u8) void {
+        self.clearRunRefusal();
+        self.run_refusal_notice = self.allocator.dupe(u8, message) catch null;
+    }
+
     fn clearRunRefusal(self: *AgentSession) void {
         if (self.run_refusal_notice) |notice| self.allocator.free(notice);
         self.run_refusal_notice = null;
+    }
+
+    pub fn lastRunLeftInputOut(self: *const AgentSession) bool {
+        return self.last_run_left_input_out;
+    }
+
+    fn inputOverflow(self: *AgentSession, input: RunInput, room: agent_loop.InputRoom) ?agent_loop.InputOverflow {
+        const input_tokens: usize = switch (input) {
+            .prompts => |prompts| prompts: {
+                var total: usize = 0;
+                for (prompts) |prompt| total +|= agent_loop.userTextTokens(prompt);
+                break :prompts total;
+            },
+            .led_prompts => |led| led: {
+                var total: usize = agent_loop.userTextTokens(led.lead);
+                for (led.prompts) |prompt| total +|= agent_loop.userTextTokens(prompt);
+                break :led total;
+            },
+            .record => |record| agent_loop.userMessageTokens(record),
+            .resumption, .continue_history => return null,
+        };
+        return agent_loop.inputOverflow(room, &self.conversation, input_tokens);
+    }
+
+    pub fn describeRefusedInput(self: *AgentSession, buf: []u8, text: []const u8) []const u8 {
+        const room = self.run_inputs.tokenRoom() orelse return "The input does not fit in one request of this model; it was not accepted.";
+        var size_buf: [3][24]u8 = undefined;
+        return std.fmt.bufPrint(buf, "The input is about {s} tokens and the inputs still waiting before it about {s}; this Run takes at most {s} tokens of input in one request. It was not accepted.", .{
+            agent_loop.InputOverflow.approxTokens(&size_buf[0], agent_loop.userTextTokens(text)),
+            agent_loop.InputOverflow.approxTokens(&size_buf[1], self.run_inputs.waitingTokens()),
+            agent_loop.InputOverflow.approxTokens(&size_buf[2], room),
+        }) catch "The input does not fit in one request of this model; it was not accepted.";
+    }
+
+    fn leaveInputOut(self: *AgentSession, overflow: agent_loop.InputOverflow) void {
+        var text: [512]u8 = undefined;
+        const message = overflow.describe(&text);
+        log.warn("agent_session", "run input left out: {s} message_tokens={d} limit_tokens={d}", .{ overflow.kind.code(), overflow.message_tokens, overflow.limit_tokens });
+        var detail: model_error.Detail = .{};
+        model_error.Detail.inputLeftOut(&detail, overflow.kind.code(), message);
+        self.last_model_error = detail;
+        self.last_run_left_input_out = true;
     }
 
     /// The Run's input, appended to the Conversation (#445). A record is
@@ -5516,6 +5801,7 @@ pub const AgentSession = struct {
         self.active_run_id = run_id;
         self.active_run_started = false;
         self.last_run_id = run_id;
+        self.last_run_left_input_out = false;
         self.callback_failed = false;
         self.active_sink = sink;
         self.run_inputs.open(run_id, self.run_input_admission);

@@ -154,7 +154,7 @@ test "L2 SW6 B: worktree 隔离 create + remove(真 git)" {
     _ = std.c.chdir(&cwd_z);
     defer restoreCwd(saved);
 
-    tp.createWorktree(a, wt, "teammate-bob", "HEAD", root, null) catch return error.SkipZigTest;
+    tp.createWorktree(a, wt, "teammate-bob", "HEAD", root, .configured, null, null) catch return error.SkipZigTest;
     // worktree 目录存在(README 被 checkout)。
     var rb: [256:0]u8 = undefined;
     const rp = try std.fmt.bufPrintZ(&rb, "{s}/README", .{wt});
@@ -164,11 +164,11 @@ test "L2 SW6 B: worktree 隔离 create + remove(真 git)" {
     try std.testing.expect(runGit(a, root, &.{ "worktree", "lock", wt }));
     try std.testing.expectError(
         error.WorktreeRemoveFailed,
-        tp.removeWorktreeStrict(a, wt, root, null),
+        tp.removeWorktreeStrict(a, wt, root, .configured, null),
     );
     try std.testing.expect(core.platform_fs.exists(rp.ptr));
     try std.testing.expect(runGit(a, root, &.{ "worktree", "unlock", wt }));
-    try tp.removeWorktreeStrict(a, wt, root, null);
+    try tp.removeWorktreeStrict(a, wt, root, .configured, null);
     try std.testing.expect(!core.platform_fs.exists(rp.ptr));
 }
 
@@ -260,7 +260,7 @@ test "L2: lead LSP and preview settings reach the teammate process" {
     const Features = core.types_mod.PreviewFeatures;
     for ([_]struct { lsp: bool, preview: Features, flag: ?[]const u8 }{
         .{ .lsp = true, .preview = .none, .flag = null },
-        .{ .lsp = true, .preview = .all, .flag = "--preview=execute_code,teamwork,comment_guard,background_watchdog,monitor_events" },
+        .{ .lsp = true, .preview = .all, .flag = "--preview=execute_code,teamwork,comment_guard,background_watchdog,monitor_events,task_evidence,task_verification" },
         .{ .lsp = false, .preview = .none, .flag = null },
         .{ .lsp = false, .preview = .{ .comment_guard = true }, .flag = "--preview=comment_guard" },
     }) |scenario| {

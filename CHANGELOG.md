@@ -12,6 +12,168 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- ABI revision 39 (from 36). `transcript->list_sessions` and
+  `resolve_session_id` report `display_label`, `title_guess`, `auto_title`,
+  `custom_title`, `title_source`, `created_at_ms`, `byte_size`, `archived`,
+  `creator_product` and `writer_product`, and take filters such as `query`,
+  `include_archived` and `latest`. `transcript->rename_session` and
+  `set_archived` change a saved session nobody holds, and
+  `session_control->rename_session` an open one (upstream #1730, #1739).
+- `SessionCreateConfigV1.auto_title_code` turns on a background title request
+  after a persisted Session's first answer, on the providers with a low-cost
+  model. It is off unless the Host asks. A title change arrives as
+  `session_title_updated`, during a Run or through `poll_events`, when
+  `CALLBACK_FLAG_EXTENDED_EVENTS` is set (upstream #1739).
+- Applications can share saved sessions. `transcript->session_occupancy` tells
+  who holds up to 200 sessions and whether they are busy; `request_handoff` and
+  `session_control->handoff` pass an idle one from one application to another;
+  `sync_gate_code` opens a session that cannot change until the Host confirms
+  the version it shows. `read_messages` and `describe` report a `content_id`
+  that names that version, and `delete_session` takes `expected_content_id`
+  (upstream #1787).
+- `runtime->describe_directories` names the shared sessions directory, the one
+  metacodes uses, and whether earlier sessions still wait to be copied.
+  `transcript->migrate_sessions` copies another state directory's sessions and
+  has a `dry_run`. `import_session` from `metacodes` also copies the tool results
+  the conversation refers to, and `import_progress` follows it from another
+  thread by `copy_id` (upstream #1739, #1787).
+- Node: `Runtime` has `renameSession`, `setArchived`, `migrateSessions`,
+  `sessionOccupancy`, `requestHandoff`, `importProgress` and
+  `describeDirectories`, each returning a Promise; `Session` has
+  `renameSession` and `handoff`; the Session options `autoTitle` and `syncGate`
+  are new. Python has the same as `rename_session`, `set_archived`,
+  `migrate_sessions`, `session_occupancy`, `request_handoff`, `import_progress`,
+  `describe_directories`, `handoff`, `auto_title` and `sync_gate`. A refused
+  call's wire error is on `error.refusal` as well as `error.failure`.
+- The preview bits `PREVIEW_TASK_EVIDENCE` (0x20) and
+  `PREVIEW_TASK_VERIFICATION` (0x40). `PREVIEW_ALL`, which the Node and Python
+  `preview` option sets, includes them.
+- `METASK_HOME` names a sessions root shared between products:
+  `$METASK_HOME/sessions`. It ranks after `sessions_dir` and
+  `METACODES_SESSIONS_DIR` and before `state_dir` and `METACODES_HOME`.
+
+### Changed
+
+- A Runtime that names no directory for saved sessions (`sessions_dir`,
+  `METACODES_SESSIONS_DIR`, `METASK_HOME`, `state_dir` or `METACODES_HOME`)
+  keeps them in `~/.metask/sessions` (`%USERPROFILE%\.metask\sessions` on
+  Windows) instead of under `~/.metacodes`. The first `runtime->create` copies
+  the earlier sessions there and leaves the originals in place. When the new
+  directory cannot be written, the Runtime logs one warning and stays with the
+  old one (upstream #1735).
+- A Run whose response ends in a refusal, a safety or content filter, a paused
+  turn, a context window filled mid-answer, a malformed tool call or a
+  cancellation stops with `STOP_API_ERROR` and one `model_error` event; before,
+  it stopped with `STOP_END_TURN`. `code` is the provider's stop identifier and
+  nothing of that response enters the Conversation (upstream #1731, #1742).
+- A Run input that by itself does not fit the model's window is left out of the
+  Conversation and never sent. The Run returns `STOP_API_ERROR` with
+  `model_error` `code` `message_exceeds_context_window` and `attempts` 0.
+  `submit_input` refuses such an input with `STATUS_RESOURCE_LIMIT`.
+- A manual `compact` that cannot make its summary changes nothing and returns
+  `COMPACT_ABORTED` with a diagnostic naming the cause; before, it dropped the
+  older messages and returned `COMPACT_DEGRADED`.
+- `resolve_session_id` no longer accepts the first characters of an ID. It takes
+  the whole 24-character ID, an exact title or `latest`.
+- `initialize` with `restore_transcript` compares the checkpoint with the saved
+  conversation by `content_id`: anything written elsewhere since, or a deleted
+  conversation, is `CHECKPOINT_SUPERSEDED` (upstream #1787).
+- In a Session with a sandboxed shell, `ApplyPatch`, the files a Skill includes
+  and the Git commands behind worktrees and checks run inside the sandbox.
+  `CodeMap` and `FindSymbol` answer `capability_unsupported` there, because
+  language servers run outside it.
+- The `target` of a `file_target` permission candidate, and the grant it makes,
+  is the physical path the call resolves to, links followed (upstream #1766).
+- `request_overrides.max_tokens` takes effect on OpenAI-compatible and Gemini
+  routes whose `dialect` names an output limit field; before, it was ignored
+  there (upstream #1741).
+- Hooks loaded with `reload_hooks` take `shell` and `args`, and on Windows run
+  in Git Bash or PowerShell, never cmd.
+- When only `meta.json` could not be written, `transcript_outcome_code` is
+  `WRITTEN` with a `transcript_error_code`; before, it was `FAILED` although the
+  turn was saved.
+- A Session that enforces project rules needs a Lean kernel in a workspace whose
+  rules are active, and the Host supplies it through `METACODES_LEAN_KERNEL_PATH`
+  and `METACODES_LEAN_KERNEL_SHA256`. AgentCore ships no kernel and never
+  downloads one; without it the Run fails and does not run without the rules
+  (upstream #1737).
+
+### Fixed
+
+- Python: `Session.close()` and `stop_background_work()` no longer hang when an
+  `on_event` listener or a background sub-agent's Host tool calls back into the
+  Session. A background Host tool's handler runs on its own thread, and a call
+  still pending is answered `session closing` instead of being waited for; a
+  `stream_tool` handler is still waited for. `Runtime.close()` waits for calls
+  other threads have made, Ctrl+C during `close()` no longer destroys a handle
+  twice, and a Runtime dropped without `close()` no longer crashes a background
+  sub-agent that calls a Host tool later.
+- Signed and redacted thinking on Anthropic Messages, and `reasoning_details` on
+  OpenRouter, go back to the provider on later turns, a restored Session
+  included. When an endpoint refuses them, the request is sent once more without
+  them (upstream #1740).
+- Text, thinking and tool arguments no longer carry replacement characters where
+  a provider split a character between two chunks, a chunk that carries
+  reasoning, text and tool calls together delivers all of them, and Gemini
+  thought parts arrive as `thinking_chunk` (upstream #1741, #1742).
+- A tool call cut at the output token limit is not dispatched; the model is asked
+  again, and four such turns in a row stop the Run with `model_error`
+  `output_limit` (upstream #1745).
+- A tool call a model writes as text into its reasoning is dispatched, or asked
+  for again when incomplete, instead of ending the Run with an empty answer.
+- A Run whose conversation holds close to 16 MiB of images no longer ends with
+  `STOP_CHECKPOINT_BUDGET_EXHAUSTED`; the oldest images the model has seen give
+  way first.
+- After compaction the first message of a request is a user message carrying the
+  summary; it was an assistant message (upstream #1742).
+- A saved session with a single message longer than 16 MiB can be restored, read
+  and imported.
+- `read_messages` marks the context a Run started with, such as today's date, as
+  `host_injected`.
+- Fewer Bash and Monitor calls count as reading a stored password: `source`,
+  `eval` or `bash -c` on a variable does so only when its text names a credential
+  tool.
+- A Session that enforces project rules in a subdirectory of a repository also
+  enforces the rules of the repository root, and a forked Skill the model invokes
+  runs under the parent Run's rules (upstream #1739).
+- On Windows, files AgentCore opens are not inherited by processes the Host
+  starts, so saving a conversation no longer fails while such a process runs.
+
+### Migration
+
+- Rebuild against the revision-39 header, bindings and SDK; a revision-36
+  library is refused at discovery. `RuntimeApiV1` is 48 bytes, `TranscriptApiV1`
+  104, the extended `SessionControlApiV1` 192 and `SessionCreateConfigV1` 88.
+  `SessionInitializeConfigV1.reserved1` is now `sync_gate_code`. Zero in the new
+  fields keeps the earlier behaviour.
+- A Host that sets no directory finds its sessions in `~/.metask/sessions`. The
+  first start copies the earlier ones, which can take time and disk space for a
+  large history. To stay in a directory of your own, set `state_dir` or
+  `sessions_dir`.
+- Handle `STOP_API_ERROR` where a refused, filtered or cut-off answer used to be
+  `STOP_END_TURN`. `model_error.attempts` can be 0: the input was not sent, so
+  give the text back to the user and do not retry it.
+- Pass a whole session ID or a title to `resolve_session_id`; an ID prefix
+  answers `no_matching_session`.
+- A full-state checkpoint of a saved session written by this version cannot be
+  restored by an earlier library, which answers `CHECKPOINT_INCOMPATIBLE`. To go
+  back, open the saved conversation with `saved_session_id`. Open it the same way
+  when `initialize` returns `CHECKPOINT_SUPERSEDED`.
+- `SESSION_HANDOFF_IN_PROGRESS` (37) means another application is taking the
+  session over. Treat it like a session in use.
+- Do not select `CodeMap` or `FindSymbol` for a Session with a sandboxed shell.
+- Leave `preview` off, or `TaskCreate`, `TaskUpdate`, `TaskStop` and `Monitor`
+  out, for now: on Windows a Session with every preview bit on that offers one of
+  them beside `Agent` crashes when a sub-agent ends. Before, only `Monitor` did.
+  Upstream has the same problem.
+- A manual `compact` can return `STATUS_OK` with `COMPACT_ABORTED` and a
+  diagnostic; show and release it.
+- Compare a permission `target` with your own path only after resolving yours.
+- Python: a background sub-agent's Host tool handler runs on a thread of its own,
+  so do not rely on thread-local state set by another callback.
+
 ## 0.23.0-fork.1 — 2026-12-22
 
 ### Added

@@ -33,6 +33,11 @@ const servers = @import("metacodes-lsp").servers;
 pub const capability = @import("metacodes-lsp").capability;
 pub const Unavailable = capability.Unavailable;
 
+pub fn refuseInSandbox(ctx: *const ToolContext, comptime tool: []const u8) error{SandboxSymbolsUnavailable} {
+    @import("metacodes-guard").tools.common.setErrorDetail(ctx.error_detail, ctx.allocator, tool ++ " is not available while the sandbox is on: language servers do not run inside it. Use Bash with rg or grep to find definitions, and Read to view them.", .{});
+    return error.SandboxSymbolsUnavailable;
+}
+
 /// "这个文件能不能出符号"的判定结果。**三态里的两态**:能力在位(带那个 server 的 def)
 /// vs 能力缺失(带原因)。第三态"在位但没有符号"属于 `Outcome`,不在门禁这一层。
 pub const Capability = union(enum) {
@@ -128,7 +133,7 @@ pub fn extractSymbols(ctx: *const ToolContext, gpa: std.mem.Allocator, file: []c
         .available => {},
     }
     var abuf: [std.fs.max_path_bytes]u8 = undefined;
-    const ap = lsp_diag.absPath(file, &abuf) orelse
+    const ap = lsp_diag.absPath(ctx, file, &abuf) orelse
         return .{ .unavailable = .{ .reason = .path_unresolved } };
 
     var fetched = svc.fetchSymbols(gpa, ap, source);

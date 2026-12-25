@@ -11,7 +11,19 @@ export type AgentEvent = Record<string, unknown> & {
   teamwork_snapshot?: TeamworkSnapshot;
   teamwork_event?: { change: TeamworkChange; snapshot: TeamworkSnapshot };
   request_overrides_unsent?: RequestOverridesUnsent;
+  session_title_updated?: SessionTitleUpdated;
 };
+export interface SessionTitleUpdated {
+  session_id: string;
+  title: string;
+  display_label: string;
+  title_source: 'user' | 'auto' | 'guess';
+  usage?: {
+    input_tokens: bigint;
+    output_tokens: bigint;
+    cost_usd: number;
+  };
+}
 export interface RequestOverridesUnsent {
   fields: Array<'temperature' | 'top_p' | 'prompt_cache_key' | 'parallel_tool_calls' | 'response_format'>;
   protocol: 'anthropic_messages' | 'openai_chat' | 'openai_responses' | 'gemini_generate_content' | 'bedrock_converse';
@@ -229,6 +241,8 @@ export interface SessionOptions {
   newSessionId?: string;
   initialGoalJson?: string;
   persistTranscript?: boolean;
+  autoTitle?: boolean;
+  syncGate?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   backgroundHostTools?: boolean;
@@ -350,6 +364,8 @@ export class Session {
   updatePermissionRules(rules: Pick<SessionOptions, 'allow' | 'ask' | 'deny'>): void;
   compact(options?: { compactId?: number | bigint }): Promise<CompactResult>;
   abortCompact(): Promise<void>;
+  renameSession(customTitle: string): Record<string, unknown>;
+  handoff(request: Record<string, unknown>): Record<string, unknown>;
   setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
   abortTeamworkInterview(runId: string): void;
   listJobs(): Record<string, unknown>;
@@ -391,9 +407,29 @@ export interface RuntimeSettings {
 export interface SavedSession {
   session_id: string;
   title: string;
+  display_label: string;
+  title_guess: string;
+  auto_title: string;
+  custom_title: string;
+  title_source: 'user' | 'auto' | 'guess';
   model: string;
+  created_at_ms: number;
   last_modified_ns: bigint;
   message_count: number;
+  byte_size: number;
+  archived: boolean;
+  format_version: number;
+  writer_product: string;
+  creator_product: string;
+  kernel_version: string;
+}
+
+export interface SessionOccupancy {
+  session_id: string;
+  exists: boolean;
+  deleted: boolean;
+  last_modified_ns?: bigint;
+  [field: string]: unknown;
 }
 
 export type TranscriptBlock =
@@ -406,6 +442,7 @@ export type TranscriptBlock =
 
 export interface TranscriptPage {
   session_id: string;
+  content_id: string;
   total: number;
   offset: number;
   next_offset: number | null;
@@ -522,11 +559,21 @@ export interface SkillCatalog {
 export class Runtime {
   applyMcpConfiguration(config: { desiredRevision: number | bigint; servers: readonly McpServer[] }):
     Promise<{ disposition: 'applied' | 'superseded' | 'rejected'; desiredRevision: bigint; activeRevision: bigint; catalogGeneration: bigint }>;
-  listSessions(request: { cwd: string }): Promise<{ project_dir: string; sessions: SavedSession[] }>;
-  resolveSessionId(request: { cwd: string; query: string }): Promise<SavedSession>;
-  readMessages(request: { cwd: string; sessionId: string; offset?: number; limit?: number }): Promise<TranscriptPage>;
-  importSession(request: { cwd: string; source: string; path: string; reportId?: string }): Promise<SavedSession>;
-  deleteSession(request: { cwd: string; sessionId: string }): Promise<{ session_id: string; deleted: true }>;
+  listSessions(request: { cwd: string; scope?: string; query?: string; matchMode?: string; source?: string; sort?: string; includeArchived?: boolean }):
+    Promise<{ project_dir: string; sessions: SavedSession[] }>;
+  resolveSessionId(request: { cwd: string; query?: string; latest?: boolean; includeArchived?: boolean }): Promise<SavedSession>;
+  readMessages(request: { cwd: string; sessionId: string; offset?: number; limit?: number; includeImageData?: boolean }): Promise<TranscriptPage>;
+  importSession(request: { cwd: string; source: string; path: string; reportId?: string; copyId?: string }): Promise<SavedSession>;
+  importProgress(request: { copyId: string }): Promise<{ state: string } & Record<string, unknown>>;
+  deleteSession(request: { cwd: string; sessionId: string; expectedContentId?: string }):
+    Promise<{ session_id: string; deleted: true; legacy_retained?: string }>;
+  renameSession(request: { cwd: string; sessionId: string; customTitle: string }): Promise<Record<string, unknown>>;
+  setArchived(request: { cwd: string; sessionId: string; archived: boolean }): Promise<{ session_id: string; archived: boolean }>;
+  migrateSessions(request: { sourceStateDir: string; legacyBlobsOnly?: boolean; sessionCwdMap?: { sessionId: string; cwd: string }[]; dryRun?: boolean }):
+    Promise<{ outcome: string } & Record<string, unknown>>;
+  sessionOccupancy(request: { cwd: string; sessionIds: string[] }): Promise<{ sessions: SessionOccupancy[] }>;
+  requestHandoff(request: { cwd: string; sessionId: string; action: 'request' | 'cancel'; requestId?: string }): Promise<{ outcome: string } & Record<string, unknown>>;
+  describeDirectories(): Promise<Record<string, unknown>>;
   exportSession(request: { cwd: string; sessionId: string; destDir: string }): Promise<{
     session_id: string; dest_dir: string; total_bytes: number;
     files: Array<{ name: string; bytes: number; masked_lines: number }>;
@@ -540,7 +587,7 @@ export class Runtime {
   resolveWorkspaceSkillCatalog(query?: SkillCatalogQuery): SkillCatalog;
   releaseCatalog(catalog: SkillCatalog): void;
   session(model: string, options?: SessionOptions): Session;
-  restoreSession(directory: string, options?: Omit<SessionOptions, 'promptProfile' | 'persistTranscript' | 'savedSessionId'> & { limits?: CheckpointLimits }): Promise<Session>;
+  restoreSession(directory: string, options?: Omit<SessionOptions, 'promptProfile' | 'persistTranscript' | 'savedSessionId' | 'autoTitle' | 'syncGate'> & { limits?: CheckpointLimits }): Promise<Session>;
   close(): void;
 }
 

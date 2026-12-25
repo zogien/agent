@@ -1,6 +1,7 @@
 {
   "runtime.create": "Runtime.__init__",
   "runtime.destroy": "Runtime.close",
+  "runtime.describe_directories": "Runtime.describe_directories",
   "session.abort": "Session.abort",
   "session.create": "Runtime.session",
   "session.destroy": "Session.close",
@@ -14,6 +15,8 @@
     "deferred": "Compaction needs dedicated worker ownership and cancellation."
   },
   "session_control.describe": "Session.describe",
+  "session_control.rename_session": "Session.rename_session",
+  "session_control.handoff": "Session.handoff",
   "session_control.export_checkpoint": {
     "deferred": "Streaming checkpoint I/O and artifact restoration are pending."
   },
@@ -156,6 +159,7 @@
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
   },
   "EVENT_TAG_REQUEST_OVERRIDES_UNSENT": "Session.__init__.on_event",
+  "EVENT_TAG_SESSION_TITLE_UPDATED": "Session.__init__.on_event",
   "EVENT_TAG_TEAMWORK_EVENT": {
     "deferred": "Only a teamwork run emits these tags, and the teamwork calls are deferred in this binding."
   },
@@ -945,6 +949,8 @@
   },
   "session_control.set_run_policy": "Session.set_run_policy",
   "session_create_config_v1.persist_transcript": "Session.__init__.persist_transcript",
+  "session_create_config_v1.auto_title_code": "Session.__init__.auto_title",
+  "session_create_config_v1.sync_gate_code": "Session.__init__.sync_gate",
   "session_create_config_v1.saved_session_id": "Session.__init__.saved_session_id",
   "skill.set_overrides": {
     "deferred": "Upstream revision 30 additions whose bindings follow separately."
@@ -1024,7 +1030,9 @@
   "session_initialize_config_v1.create_config": "Session.__init__.initial_goal_json",
   "session_initialize_config_v1.initial_goal_json": "Session.__init__.initial_goal_json",
   "session_initialize_config_v1.reserved0": "Session.__init__.initial_goal_json",
-  "session_initialize_config_v1.reserved1": "Session.__init__.initial_goal_json",
+  "session_initialize_config_v1.sync_gate_code": {
+    "deferred": "The SDK exposes no host option for this ABI member."
+  },
   "session_initialize_config_v1.restore_config": {
     "deferred": "The SDK exposes no host option for this ABI member."
   },
@@ -1103,6 +1111,12 @@
   },
   "transcript.delete_session": "Runtime.delete_session",
   "transcript.export_session": "Runtime.export_session",
+  "transcript.rename_session": "Runtime.rename_session",
+  "transcript.set_archived": "Runtime.set_archived",
+  "transcript.migrate_sessions": "Runtime.migrate_sessions",
+  "transcript.session_occupancy": "Runtime.session_occupancy",
+  "transcript.request_handoff": "Runtime.request_handoff",
+  "transcript.import_progress": "Runtime.import_progress",
   "run_result_v1.transcript_outcome_code": "RunResult.transcript_outcome",
   "run_result_v1.transcript_error_code": "RunResult.transcript_error",
   "TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT": "RunResult.transcript_error",

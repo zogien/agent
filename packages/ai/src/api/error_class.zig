@@ -29,6 +29,26 @@ pub fn isImageRejection(status_code: u16, body: []const u8) bool {
     return status_code == 400 and isImageRejected(body);
 }
 
+const THINKING_REJECTIONS = [_][]const u8{
+    "is bound to a different conversation",
+    "Invalid `signature` in `thinking` block",
+    "`redacted_thinking` blocks in the latest assistant message cannot be modified",
+};
+
+pub fn isThinkingRejected(message: []const u8) bool {
+    for (THINKING_REJECTIONS) |phrase| if (std.mem.indexOf(u8, message, phrase) != null) return true;
+    return false;
+}
+
+test "isThinkingRejected: the documented refusals of a replayed thinking block, bare or inside a gateway's envelope" {
+    try std.testing.expect(isThinkingRejected("{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \\\"drop_block\\\".\"}}"));
+    try std.testing.expect(isThinkingRejected("messages.3.content.0: Invalid `signature` in `thinking` block"));
+    try std.testing.expect(isThinkingRejected("messages.3.content.1: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response."));
+    try std.testing.expect(isThinkingRejected("{\"error\":{\"message\":\"Provider returned error\",\"code\":400,\"metadata\":{\"raw\":\"{\\\"message\\\":\\\"messages.1.content.0: Invalid `signature` in `thinking` block\\\"}\"}}}"));
+    try std.testing.expect(!isThinkingRejected("adaptive thinking is not supported on this model"));
+    try std.testing.expect(!isThinkingRejected("messages.1.content.0.thinking.cache_control: Extra inputs are not permitted"));
+}
+
 /// Numbers an overflow message may carry. Every field is optional: this is a
 /// best-effort reading across dialects, and the agent loop keeps a
 /// provider-neutral fallback (the last accepted prompt size) for messages that
@@ -128,6 +148,17 @@ pub fn parseContextWindowNumbers(body: []const u8) ContextWindowNumbers {
             }
         }
     }
+    const sum_form = "exceed context limit:";
+    if (indexOfIgnoreCase(body, 0, sum_form)) |at| sum: {
+        const input = readDigits(body, skipSpaces(body, at + sum_form.len)) orelse break :sum;
+        const plus = skipSpaces(body, input.end);
+        if (plus >= body.len or body[plus] != '+') break :sum;
+        const completion = readDigits(body, skipSpaces(body, plus + 1)) orelse break :sum;
+        const limit = numberAfter(body, indexOfGreaterThan(body, completion.end) orelse break :sum) orelse break :sum;
+        out.input_actual = input.value;
+        out.completion = completion.value;
+        out.total_limit = limit.value;
+    }
     for ([_][]const u8{ "from the input messages", "in the messages" }) |phrase| {
         if (indexOfIgnoreCase(body, 0, phrase)) |at| {
             if (numberBefore(body, at)) |v| out.input_actual = out.input_actual orelse v;
@@ -139,6 +170,12 @@ pub fn parseContextWindowNumbers(body: []const u8) ContextWindowNumbers {
         }
     }
     return out;
+}
+
+fn skipSpaces(body: []const u8, from: usize) usize {
+    var at = from;
+    while (at < body.len and body[at] == ' ') at += 1;
+    return at;
 }
 
 /// Position just past the first `>` (literal or JSON-escaped `\u003e`) at or
@@ -368,4 +405,19 @@ test "overflow numbers: OpenRouter states an approximate request size after the 
     try std.testing.expectEqual(@as(?u64, 200000), n.total_limit);
     try std.testing.expectEqual(@as(?u64, 222956), n.total_actual);
     try std.testing.expectEqual(@as(?u64, 200000 - 14000), n.inputCap(14000));
+}
+
+test "context window numbers: the input plus max_tokens sum states the whole window" {
+    const n = parseContextWindowNumbers("{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"input length and `max_tokens` exceed context limit: 188240 + 21333 \\u003e 200000, decrease input length or `max_tokens` and try again\"}}");
+    try std.testing.expectEqual(@as(?u64, null), n.input_limit);
+    try std.testing.expectEqual(@as(?u64, 200_000), n.total_limit);
+    try std.testing.expectEqual(@as(?u64, 188_240), n.input_actual);
+    try std.testing.expectEqual(@as(?u64, 21_333), n.completion);
+    try std.testing.expectEqual(@as(?u64, 200_000 - 21_333), n.inputCap(4_096));
+
+    const literal = parseContextWindowNumbers("input length and `max_tokens` exceed context limit: 40000 + 100000 > 128000");
+    try std.testing.expectEqual(@as(?u64, 128_000), literal.total_limit);
+    for ([_][]const u8{ "exceed context limit: 40000", "exceed context limit: 40000 + many > 128000", "exceed context limit: 40000 + 100000. Request ID: 987654" }) |partial| {
+        try std.testing.expectEqual(@as(?u64, null), parseContextWindowNumbers(partial).total_limit);
+    }
 }

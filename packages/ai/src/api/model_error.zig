@@ -117,6 +117,17 @@ pub const Detail = struct {
         out.* = .{ .category = .output_limit, .retry = .not_retryable };
         out.message.set("The model kept reaching its output token limit without completing an answer.", null);
     }
+
+    pub fn inputLeftOut(out: *Detail, code: []const u8, message: []const u8) void {
+        out.* = .{ .category = .context_window, .retry = .not_retryable, .attempts = 0 };
+        out.code.set(code, null);
+        out.message.set(message, null);
+    }
+
+    pub fn outputLimitInToolCalls(out: *Detail) void {
+        out.* = .{ .category = .output_limit, .retry = .not_retryable };
+        out.message.set("The model's tool calls were cut off at its output token limit several times in a row, so they were not run. Ask for smaller steps, or raise the output limit (--max-tokens, or max_tokens in request_overrides).", null);
+    }
 };
 
 pub const SendKind = enum { first, token_replay, transient_retry, cache_control_retry };
@@ -186,6 +197,8 @@ const ResponseHead = struct {
     request_id: Text(REQUEST_ID_CAP) = .{},
 };
 
+pub const ReplayedReasoning = enum { none, signed_thinking, encrypted_reasoning };
+
 /// The state one Run's provider calls write to. Owned by `agent_loop.run`.
 pub const Capture = struct {
     has_failure: bool = false,
@@ -196,6 +209,12 @@ pub const Capture = struct {
     credential: ?SecretPrint = null,
     sends: SendLog = .{},
     image_rejected: bool = false,
+    thinking_rejected: bool = false,
+    unexplained_refusal: bool = false,
+    replayed: ReplayedReasoning = .none,
+    held: Detail = .{},
+    held_attempts: u32 = 0,
+    held_summary: ?last_error.Snapshot = null,
 
     /// The Run's failure into `out`; `unknownFailure` when none was recorded.
     pub fn finish(self: *const Capture, out: *Detail) void {
@@ -206,6 +225,8 @@ pub const Capture = struct {
     fn fresh(self: *Capture) *Detail {
         self.has_failure = true;
         self.image_rejected = false;
+        self.thinking_rejected = false;
+        self.unexplained_refusal = false;
         self.failure = .{};
         return &self.failure;
     }
@@ -269,6 +290,60 @@ pub fn clearFailure() void {
 pub fn beginSends() void {
     const capture = active orelse return;
     capture.sends = .{};
+    capture.replayed = .none;
+}
+
+pub fn noteReplayed(kind: ReplayedReasoning) void {
+    const capture = active orelse return;
+    capture.replayed = kind;
+}
+
+pub fn suspectedReplay() ReplayedReasoning {
+    const capture = active orelse return .none;
+    return if (capture.has_failure and capture.unexplained_refusal) capture.replayed else .none;
+}
+
+pub fn holdFailure() void {
+    const capture = active orelse return;
+    capture.held = capture.failure;
+    capture.held_attempts = capture.attempts;
+    capture.held_summary = last_error.snapshot();
+}
+
+pub fn restoreHeldFailure() void {
+    const capture = active orelse return;
+    capture.fresh().* = capture.held;
+    capture.attempts = capture.held_attempts;
+    last_error.restore(capture.held_summary);
+}
+
+const OTHER_REFUSALS = [_][]const u8{
+    "unsupported_endpoint", "model_not_found",       "model not found",      "unknown model", "no such model", "invalid model",
+    "max_tokens",           "max_completion_tokens", "max_output_tokens",    "rate limit",    "rate_limit",    "quota",
+    "billing",              "credit balance",        "insufficient_balance", "api key",       "api_key",       "invalid_token",
+    "token_expired",        "cache_control",
+};
+
+fn namesAnotherRefusal(body: []const u8) bool {
+    if (error_class.isContextWindowExceeded(body) or error_class.isImageRejected(body)) return true;
+    for (OTHER_REFUSALS) |phrase| if (std.ascii.indexOfIgnoreCase(body, phrase) != null) return true;
+    return false;
+}
+
+fn isUnexplainedRefusal(status: ?u16, parsed: Parsed, body: []const u8) bool {
+    if (status != 400) return false;
+    if (parsed.upstream_status) |upstream| if (upstream != 400) return false;
+    for ([_]?[]const u8{ parsed.type_name, parsed.code, parsed.status }) |name| {
+        if (technicalCategory(name)) |category| if (category != .invalid_request) return false;
+    }
+    return !error_class.isThinkingRejected(body) and !namesAnotherRefusal(body);
+}
+
+fn streamRefusalStatus(parsed: Parsed) ?u16 {
+    if (parsed.upstream_status) |status| return status;
+    if (parsed.code) |code| if (std.fmt.parseInt(u16, code, 10)) |status| return status else |_| {};
+    const category = technicalCategory(parsed.type_name) orelse technicalCategory(parsed.code) orelse technicalCategory(parsed.status);
+    return if (category == .invalid_request) 400 else null;
 }
 
 pub fn nextSendIs(kind: SendKind) void {
@@ -304,6 +379,8 @@ pub fn noteHttpFailure(status: u16, body: []const u8) void {
     capture.sends.noteCode(parsed, secret);
     const detail = capture.fresh();
     capture.image_rejected = error_class.isImageRejection(status, body);
+    capture.thinking_rejected = status == 400 and error_class.isThinkingRejected(body);
+    capture.unexplained_refusal = isUnexplainedRefusal(status, parsed, body);
     capture.withHead(detail);
     detail.http_status = status;
     detail.retry_after_ms = capture.head.retry_after_ms;
@@ -341,6 +418,11 @@ pub fn rejectedImageMessage() ?[]const u8 {
     const capture = active orelse return null;
     if (!capture.has_failure or !capture.image_rejected) return null;
     return capture.failure.message.slice();
+}
+
+pub fn failureRejectsThinking() bool {
+    const capture = active orelse return false;
+    return capture.has_failure and capture.thinking_rejected;
 }
 
 pub fn restateFailureMessage(message: []const u8) void {
@@ -535,6 +617,8 @@ pub fn noteStreamError(payload: []const u8) void {
     const parsed = parseErrorPayload(&scratch, payload);
     capture.sends.noteCode(parsed, capture.credential);
     const detail = capture.fresh();
+    capture.thinking_rejected = error_class.isThinkingRejected(payload);
+    capture.unexplained_refusal = isUnexplainedRefusal(streamRefusalStatus(parsed), parsed, payload);
     capture.withHead(detail);
     fillUpstream(detail, parsed, capture.credential);
     if (detail.request_id.len == 0) if (parsed.request_id) |id| detail.request_id.set(id, capture.credential);
@@ -586,6 +670,40 @@ pub fn noteStreamFailure(category: Category, retry: Retry, message: []const u8) 
     detail.message.set(message, capture.credential);
 }
 
+/// An accepted HTTP 200 stream that ended on a non-completion protocol stop
+/// reason (refusal, safety/content filter, paused server turn, context-window
+/// limit, malformed tool call, or cancelled response). Records the upstream
+/// stop identifier verbatim in `code` under the accepted response's head.
+pub fn noteAbnormalStop(category: Category, code: []const u8, message: []const u8) void {
+    const capture = active orelse return;
+    const detail = capture.fresh();
+    capture.withHead(detail);
+    detail.category = category;
+    detail.retry = .not_retryable;
+    if (code.len > 0) detail.code.set(code, capture.credential);
+    if (message.len > 0) {
+        detail.message.set(message, capture.credential);
+    } else {
+        var buf: [160]u8 = undefined;
+        detail.message.set(
+            std.fmt.bufPrint(
+                &buf,
+                "The model stopped before completing an answer ({s}).",
+                .{if (code.len > 0) code else "abnormal_stop"},
+            ) catch "The model stopped before completing an answer.",
+            capture.credential,
+        );
+    }
+}
+
+/// Fallback net for abnormal protocol stops when a test fake or wrapper did
+/// not already populate `Capture` via `noteAbnormalStop`.
+pub fn ensureAbnormalStop(category: Category, code: []const u8, message: []const u8) void {
+    const capture = active orelse return;
+    if (capture.has_failure) return;
+    noteAbnormalStop(category, code, message);
+}
+
 /// The Run stops on a context-window rejection that automatic compaction could
 /// not recover from. The provider's own rejection stays the reported failure
 /// when it is still the latest one; when a later recovery request replaced or
@@ -598,6 +716,21 @@ pub fn noteContextWindowUnrecovered(message: []const u8) void {
     detail.category = .context_window;
     detail.retry = .not_retryable;
     detail.message.set(message, capture.credential);
+}
+
+pub fn explainContextWindow(message: []const u8) void {
+    const capture = active orelse return;
+    const answered = capture.has_failure and capture.failure.category == .context_window and capture.failure.http_status != null;
+    if (!answered) {
+        const detail = capture.fresh();
+        detail.category = .context_window;
+        detail.retry = .not_retryable;
+        detail.message.set(message, capture.credential);
+        return;
+    }
+    var buf: [2 * MESSAGE_CAP]u8 = undefined;
+    const joined = std.fmt.bufPrint(&buf, "{s} The provider said: {s}", .{ message, capture.failure.message.slice() }) catch message;
+    capture.failure.message.set(joined, capture.credential);
 }
 
 /// `agent_loop`'s net under the clients: a failed send nobody described.
@@ -717,6 +850,7 @@ fn technicalCategory(name: ?[]const u8) ?Category {
         .{ "service_unavailable", .overloaded },
         .{ "UNAVAILABLE", .overloaded },
         .{ "server_is_overloaded", .overloaded },
+        .{ "insufficient_system_resource", .overloaded },
         .{ "rate_limit_error", .rate_limited },
         .{ "rate_limit_exceeded", .rate_limited },
         .{ "authentication_error", .authentication },
@@ -731,6 +865,8 @@ fn technicalCategory(name: ?[]const u8) ?Category {
         .{ "server_error", .server_error },
         .{ "internal_error", .server_error },
         .{ "internal_server_error", .server_error },
+        .{ "aborted", .server_error },
+        .{ "network_error", .server_error },
         .{ "INTERNAL", .server_error },
         .{ "timeout_error", .timeout },
         .{ "request_timeout", .timeout },
@@ -1462,4 +1598,107 @@ test "a request that sends more than the log holds keeps the latest sends and co
     try testing.expectEqual(@as(usize, MAX_SENDS), log.items.len);
     try testing.expectEqual(@as(u64, 2), log.items[log.items.len - 1].body_bytes);
     try testing.expectEqual(SendKind.transient_retry, log.items[0].kind);
+}
+
+test "a context window explanation keeps the provider's words, and stands alone when nothing was answered" {
+    var capture: Capture = .{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    var detail: Detail = .{};
+    noteContextWindowUnrecovered("The estimated request size reached the local context blocking limit.");
+    explainContextWindow("Lower the output limit.");
+    capture.finish(&detail);
+    try testing.expectEqualStrings("Lower the output limit.", detail.view().message);
+    try testing.expectEqual(Category.context_window, detail.category);
+
+    noteResponseHead(400, null, null, "");
+    noteHttpFailure(400, "{\"error\":{\"message\":\"maximum context length is 128000 tokens\"}}");
+    explainContextWindow("Lower the output limit.");
+    capture.finish(&detail);
+    try testing.expectEqualStrings("Lower the output limit. The provider said: maximum context length is 128000 tokens", detail.view().message);
+    try testing.expectEqual(@as(?u16, 400), detail.http_status);
+}
+
+test "namesAnotherRefusal: a request problem the text names, not a refusal worded in a way nobody listed" {
+    for ([_][]const u8{
+        "prompt is too long: 250000 tokens > 200000 maximum",
+        "max_tokens: 999999 > 128000, which is the maximum allowed number of output tokens",
+        "Could not process image",
+        "{\"error\":{\"code\":\"model_not_found\"}}",
+        "Your credit balance is too low to access the API",
+        "Rate limit reached",
+        "{\"error\":{\"code\":\"unsupported_endpoint\"}}",
+        "Incorrect API key provided",
+    }) |body| try std.testing.expect(namesAnotherRefusal(body));
+    for ([_][]const u8{
+        "reasoning replay verification failed",
+        "thinking signature mismatch",
+        "The encrypted content for item rs_1 could not be verified.",
+        "messages: unexpected field",
+    }) |body| try std.testing.expect(!namesAnotherRefusal(body));
+}
+
+fn suspectAfter(status: u16, body: []const u8) ReplayedReasoning {
+    noteHttpFailure(status, body);
+    return suspectedReplay();
+}
+
+test "suspectedReplay: an unexplained 400 to a request that carried replayed reasoning, nothing else" {
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    const strange = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"reasoning replay verification failed\"}}";
+    try testing.expectEqual(ReplayedReasoning.none, suspectAfter(400, strange));
+    noteReplayed(.signed_thinking);
+    try testing.expectEqual(ReplayedReasoning.signed_thinking, suspectAfter(400, strange));
+    try testing.expectEqual(ReplayedReasoning.signed_thinking, suspectAfter(400, "bad thinking"));
+    noteReplayed(.encrypted_reasoning);
+    try testing.expectEqual(ReplayedReasoning.encrypted_reasoning, suspectAfter(400, "{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"could not be verified\"}}"));
+    for ([_]u16{ 401, 403, 404, 422, 429, 500, 503 }) |status| try testing.expectEqual(ReplayedReasoning.none, suspectAfter(status, strange));
+    for ([_][]const u8{
+        "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+        "{\"error\":{\"type\":\"authentication_error\",\"message\":\"no\"}}",
+        "{\"error\":{\"type\":\"not_found_error\",\"message\":\"no\"}}",
+        "{\"error\":{\"message\":\"busy\",\"upstream_status\":429}}",
+        "{\"error\":{\"message\":\"messages.1.content.0: Invalid `signature` in `thinking` block\"}}",
+    }) |body| try testing.expectEqual(ReplayedReasoning.none, suspectAfter(400, body));
+
+    noteStreamError("{\"message\":\"reasoning replay verification failed\",\"code\":400}");
+    try testing.expectEqual(ReplayedReasoning.encrypted_reasoning, suspectedReplay());
+    noteStreamError("{\"type\":\"invalid_request_error\",\"message\":\"reasoning replay verification failed\"}");
+    try testing.expectEqual(ReplayedReasoning.encrypted_reasoning, suspectedReplay());
+    noteStreamError("{\"message\":\"reasoning replay verification failed\",\"code\":502}");
+    try testing.expectEqual(ReplayedReasoning.none, suspectedReplay());
+    noteStreamError("{\"message\":\"reasoning replay verification failed\"}");
+    try testing.expectEqual(ReplayedReasoning.none, suspectedReplay());
+
+    _ = suspectAfter(400, strange);
+    clearFailure();
+    try testing.expectEqual(ReplayedReasoning.none, suspectedReplay());
+    _ = suspectAfter(400, strange);
+    beginSends();
+    try testing.expectEqual(ReplayedReasoning.none, suspectedReplay());
+}
+
+test "a held failure comes back whole after a later one, in the Run's detail and in the summary" {
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    noteAttempt();
+    noteHttpFailure(400, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the first\"}}");
+    last_error.recordHttp(400, "the first");
+    holdFailure();
+    clearFailure();
+    noteAttempt();
+    noteHttpFailure(503, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"the second\"}}");
+    last_error.recordHttp(503, "the second");
+    restoreHeldFailure();
+    var detail: Detail = .{};
+    capture.finish(&detail);
+    try testing.expectEqualStrings("the first", detail.view().message);
+    try testing.expectEqual(@as(?u16, 400), detail.view().http_status);
+    try testing.expectEqual(Category.invalid_request, detail.view().category);
+    try testing.expectEqual(@as(u32, 1), detail.view().attempts);
+    var summary: [last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    try testing.expectEqualStrings("HTTP 400: the first", last_error.take(&summary).?);
 }

@@ -92,7 +92,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 |---|---|---|---|
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 36 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 39 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('@zogien/agent-sdk')` ([Node SDK](../sdk/node/README.md)) | Node and Electron main, Windows/macOS/GNU Linux x64 and ARM64 | platform package pairs the prebuilt Node-API 8 addon with its exact AgentCore ABI revision |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -192,10 +192,38 @@ Preview features default to disabled, and each has its own switch:
 | `comment_guard` | The no-comment instruction and the editors' comment check |
 | `background_watchdog` | A time limit on background Bash jobs (`timeout`, default 30 minutes, at most 2 hours) and a one-time notice when a background job seems to wait for interactive input |
 | `monitor_events` | `Monitor` pushes each batch of stdout lines to the model as a `<task-notification>` event |
+| `task_evidence` | A task closes only with a conclusion, its basis and the evidence; reopening it needs a reason; the conclusions are reviewed once before the final answer |
+| `task_verification` | A task takes a `verification` (criteria and command) and completes only after that command has run and passed in this session |
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 36 adds `RunContextV1.job_id`, set only on a Host tool
+AgentCore ABI revision 39 lets applications on one computer share saved
+sessions: `transcript->session_occupancy` tells who has a session,
+`transcript->request_handoff` and `session_control->handoff` pass it on while
+its holder is idle, `sync_gate_code` keeps a Session from changing a
+conversation its Host has not shown yet, and `runtime->describe_directories`
+names the shared sessions root before a Runtime exists
+([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#sharing-saved-sessions-between-applications)).
+
+Revision 37 had extended `TranscriptApiV1` with
+`rename_session`, `set_archived`, and `migrate_sessions`,
+`SessionControlApiV1` with `rename_session` for active sessions, and
+`SessionCreateConfigV1` (88 bytes) with `auto_title_code`
+(`DEFAULT = 0` off when the Host does not opt in, `ON = 1` opt in subject to
+`config.json` / `METACODES_AUTO_TITLE` / `TTY_SKIP_MODEL=1` / budget / low-cost
+provider matrix, `OFF = 2` off). It added the
+`session_title_updated` observation event, delivered via `poll_events` or Run
+(never from a background thread while idle), and background auto-title
+for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_sessions` and
+`resolve_session_id` return `display_label`, `title_guess`, `auto_title`,
+`custom_title`, `title_source`, `creator_product`, `created_at_ms`,
+`byte_size`, and `archived`; duplicate titles within the same
+`(cwd_hash, effective_source)` group append a local-time suffix computed from
+UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
+than historical DST offsets, so historical sessions across a DST boundary may
+shift by 1 hour in `display_label`).
+
+AgentCore ABI revision 39 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag
 `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
 sub-agent is not offered the Host tools; Python and Node default it on. A
@@ -212,9 +240,10 @@ the route's `protocol` and a displayable `message`; Anthropic Messages leaves
 out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 `parallel_tool_calls` among others (the run policy section of
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
-AgentCore ABI revision 36 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 39 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
-`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
+`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`,
+`_TASK_VERIFICATION`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
 `new Runtime({ preview: true })` set every bit. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
@@ -230,6 +259,57 @@ text with a known baseline and up to 512 KiB on each side. It uses the bundled
 highlighter's string and comment rules, so language-specific constructs can be
 misclassified. It skips Bash sources containing `<<`, and YAML and CSS files entirely. Writes by shell commands,
 external tools and edits to unsupported formats rely on the prompt guidance.
+
+`task_evidence` ties each decision to the task it settles. It changes the
+`Task*` tools and adds one message at the end of a Run:
+
+- `TaskUpdate` with `status=completed` requires `conclusion`, `basis` (the rule
+  or requirement, quoted, with its source) and `evidence` (what was observed);
+  `failed` and `deleted` require `conclusion`. A call that lacks one fails with
+  `TaskEvidenceRequired` and changes nothing. A persistent `kg-*` task stores
+  all three as its closure evidence; `TaskGet` returns them as `closure` for an
+  in-session task.
+- A closed task is reopened with `status=in_progress` or `pending` and
+  `overturned_by`, the evidence or rule text that overturns the old basis. An
+  in-session task keeps its id. A `kg-*` task is terminal in TinyKG, so a
+  successor task linked by `derived_from` continues it, and the result names it
+  in `reopened_as`.
+- `TaskCreate` accepts `objects`, up to 200 names, and creates one task for
+  each, titled `<subject>: <object>`.
+- `TaskStop` stops background agent jobs only.
+- When the model ends its turn, a Run that closed at least one task as
+  completed gets one `[task review]` message listing the conclusions closed in
+  that Run with their basis and evidence, and the model compares them with its
+  final answer and files.
+
+The runtime checks that the fields are present, not that a quotation is
+accurate or that the conclusion follows from it. The list behind the review is
+kept in memory: conclusions closed before a restart are in TinyKG only.
+
+`task_verification` lets a task complete only after its check has run:
+
+- `TaskCreate` and `TaskUpdate` take `verification`: `criteria`, what is checked
+  and what counts as passing, and `command`, a shell command that exits 0 only
+  when the criteria hold. `TaskUpdate` replaces it at any time while the task is
+  open.
+- `TaskUpdate` with `status=completed` and `TaskStop` fail with
+  `TaskNotVerified`, and the task stays open, until exactly that command has run
+  through `Bash` in this session, in an earlier turn and after the last observed
+  file change, and exited 0. The last run of a command decides. A background run
+  counts once `BashOutput` reports that it exited. Files written by running a
+  task's verification command, such as build output, do not void other runs.
+- A command that hides its exit code (an unquoted `;`, `|`, `||`, `&` or line
+  break) or only prints text is refused when the verification is set.
+- A persistent `kg-*` task stores the criteria, the command and its output with
+  the closure evidence.
+- `deleted` (`failed` for `kg-*` tasks) needs no verification.
+- Without `Bash` in the request, a verification cannot be set, a task that has
+  one stays open, and other tasks complete as before.
+
+The runtime checks that the command ran and passed, not that it is the right
+check for the criteria. File changes that the workspace observation does not see,
+including those of subagents, do not void an earlier run, and runs are not kept
+across a restart.
 
 `monitor_events` turns `Monitor` from a job the model polls with `BashOutput`
 into an event stream. Each non-empty stdout line of the monitored command is an
@@ -371,6 +451,71 @@ normative model; the entry points are:
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
 
+### Session auto-title
+
+A persisted interactive session whose Host asks for a title (see the opt-in
+paragraph below) generates a one-shot background title after the first
+completed assistant turn (`end_turn`), persisting it to `meta.json` as
+`auto_title` without modifying `Conversation`, `transcript.jsonl`, or the
+main-conversation prompt cache prefix. Requests use an isolated system prompt,
+`tools = null`, a 1,000-byte user excerpt (expanding Skill invocations to
+`/<name> <args>` and skipping host/context injections), an optional 400-byte
+assistant text excerpt, a 256-byte visible `text_delta` cap, a 6-second wall-clock
+watchdog, pre-flight `cost_budget_usd`/`request_gate` gating, and once-only
+side-channel cost accounting. Lock edges are strictly acyclic:
+`AutoTitleRunner.mutex` -> `RequestAbortRegistry.mutex`, independent
+`Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
+`AutoTitleRunner.pending_title_mutex`.
+
+Only a title response that finishes normally (`end_turn`, `stop_sequence`, or
+a stop reason this build does not recognize) is used. A response that stops on a
+refusal, a content filter, `max_tokens`, a context-window overflow,
+`pause_turn`, a malformed tool call or output, or a cancellation is discarded,
+and so is a stream that fails before it finishes: `auto_title` stays empty, the session
+keeps its first-prompt title, and the request's cost is still recorded. The
+Run that started the request reads `config.json` and `METACODES_AUTO_TITLE`
+once, and the background request follows that decision. The title request
+takes its endpoint, model, auth scheme and credential together, under the
+session lock, when it is prepared; a route, model or provider switch after
+that (a `/model` queued during the reply, or a Host's `set_route` right after
+the Run) does not change them, so one provider's key is never sent to another
+provider's endpoint.
+
+Host opt-in and configuration precedence: since AgentCore's revision 37,
+`SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
+background auto-title off until a Host explicitly opts in with `ON` (1)
+(`OFF` (2) also disables it, and checkpoint-restored sessions keep it off).
+When a Host opts in with `ON` (1), precedence is `TTY_SKIP_MODEL=1` (force
+off), then `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid
+treated as unset), then the root `"auto_title"` boolean in
+`<state root>/config.json`, then the default `true`, still subject to `cost_budget_usd`/`request_gate` and the low-cost
+provider matrix. Headless `-p`, subagents (`agent_depth > 0`), and
+teammates/swarm members never trigger title generation. Title updates are
+delivered via `session_title_updated` on `poll_events` or Run (when
+`CALLBACK_FLAG_EXTENDED_EVENTS` is set).
+
+Display labels (`display_label`) disambiguate duplicate effective titles within
+the same `(cwd_hash, effective_source)` group using the local timezone (UTC
+`created_at_ms` stays unchanged on disk). On POSIX, local timezone conversion
+uses the historical offset at `created_at_ms`; on Windows, local timezone
+conversion uses the current timezone offset only, so historical sessions
+created across a DST change may show a 1-hour offset difference.
+
+Per-provider low-cost selection matrix (`packages/coding/src/core/session_autotitle.zig`,
+keyed strictly by concrete `provider_id`, never `model_tiers`):
+
+| Provider ID | v1 Strategy | Model / Parameters |
+|---|---|---|
+| `gemini` | Enabled | `gemini-3.8-flash`, `reasoning_effort = low` |
+| `deepseek` | Enabled | `deepseek-flash`, thinking disabled (`none`); `max_tokens = 64` on Anthropic wire |
+| `qwen` | Enabled | `qwen3.8-flash`, thinking disabled (`none`); `max_tokens = 64` on Anthropic wire |
+| `minimax` | Enabled | `MiniMax-M3.1-Flash`, `reasoning_effort = low` |
+| `zai-coding-plan` | Enabled | `glm-5.3-flash`, `reasoning_effort = low`; `max_tokens = 64` on Anthropic wire |
+| `metask` | Catalog-gated | With the model catalog of the session's own Metask gateway (Messages or Chat Completions wire): the current model when the catalog says it is served on `/v1/messages` and its reasoning can be turned off (`reasoning.disable.supported`) or it has none (`reasoning.supported: false`); else the first lightweight model of the same vendor (a `haiku`, `flash`, `lite`, `mini` or `nano` id) the catalog says the same of; else skipped. A model whose catalog entry lacks these fields counts as one whose reasoning cannot be turned off. The request goes to `/v1/messages` on the gateway's origin with the session's credential, `max_tokens = 64` and thinking disabled. No model of another vendor is borrowed. Without such a catalog: `claude-haiku-4-5-20251001` when the default endpoint's catalog lists it, else the current Claude 3.x/4.x model on the Messages wire with thinking disabled (`none`) and `max_tokens = 64`; other models skipped |
+| `bedrock` | Model-gated | Current Claude `<= 4.x`/`5.0` (non-`adaptive_only`) with thinking disabled (`none`) and `maxTokens = 64`; others skipped |
+| `kimi` | K2 only | Legacy K2 with thinking disabled (`none`); K3 and K2.7 skipped |
+| `openai`, `chatgpt-codex`, `openrouter`, `kimi-code`, custom providers | Skipped in v1 | Keeps `title_guess` |
+
 A committed route is broadcast on the UI event stream as `config_changed` →
 `route`, carrying provider, channel, protocol, wire model id, offer id,
 credential *reference*, and scope. The model name alone cannot identify a route,
@@ -433,11 +578,12 @@ manifests pin for the target, layout).
 contract: {binary_abi_version, binary_abi_revision, config_schema_version},
 expected_runtime_assets: [{name, version, sha256}]}`, where `sha256` is null
 when the vendored bundle has no artifact for the target. `metacodes doctor
-[--json | --plain] [--strict]` reports where ripgrep, TinyKG (CLI and daemon) and the two
-Lean governance kernels resolve from (`source`: `env`, `config`, `adjacent`,
-`path`, `fallback`), the SHA-256 of each resolved file, the digest the file is
+[--json | --plain] [--strict]` reports where ripgrep, TinyKG (CLI and daemon) and the
+Lean governance kernel resolve from (`source`: `env`, `config`, `adjacent`,
+`path`, `fallback`; the kernel is checked twice, as `formal_kernel` and
+`project_kernel`, both naming the one `metacodes-lean-kernel` binary), the SHA-256 of each resolved file, the digest the file is
 held to (the build's pin, or the environment pair's digest for a kernel named by
-`METACODES_<FORMAL|PROJECT>_KERNEL_PATH`/`_SHA256`), `match`, and
+`METACODES_LEAN_KERNEL_PATH`/`_SHA256`), `match`, and
 `provenance`: for the kernels, whether the sidecar beside the kernel is a valid
 manifest for *that* kernel (`formal_kernel`: the v4 manifest plus build
 receipt; `project_kernel`: the v6 manifest); for `tinykg`/`tinykgd`, whether
@@ -505,10 +651,19 @@ does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
 `metacodes update [--check] [--version X.Y.Z] [--release-base <url>]
-[--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
+[--allow-downgrade] [--no-sdk] [--ignore-running] [--skip-lean] [--json] [--verbose]` brings the install
 the executable belongs to up to date from CloudBase, the default release base for every
 install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
 `--release-base` names another base for one run and is not recorded.
+- **Lean component:** a downloaded Lean kernel that matches the new version's
+  pin is kept. The new version's is downloaded when the install had a
+  downloaded one or any project on the machine has active project rules
+  (`metacodes lean status --json` reports `active_rules`), unless
+  `--skip-lean` or `lean_kernel.auto_download: false`. The two kernels 0.18.2
+  bundles are removed and do not count as a downloaded one. A failed download
+  is a `warning:` line naming `metacodes lean install [--from <archive>]`; the
+  update still exits 0. Otherwise no Lean request is made. `metacodes install
+  --upgrade` does the same and takes `--skip-lean` too.
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
   refused or fails, 2 for a usage error, and 3 with `--check` when an update
   or repair is available.
@@ -546,7 +701,9 @@ placeholders rather than a claim of free work. Explicit numeric zero usage is
 `metacodes mcp login` command for a server that answered 401), and the run
 writes one `warning: MCP server '<name>' did not connect: <detail>` line per
 server to stderr before it starts; with every server connected, neither
-appears. Flag removals or semantic changes require a changelog entry.
+appears. When the settings turn the sandbox on, the result line carries
+`"sandbox":"on"`, or `"sandbox":"unavailable"` on a machine without one
+([SANDBOX_DESIGN.md](SANDBOX_DESIGN.md)); otherwise it has no such field. Flag removals or semantic changes require a changelog entry.
 
 ### System-One memory advisor (optional)
 
@@ -681,9 +838,24 @@ input window and output limit (`Declaration.max_input_tokens` and
 `max_tokens`, or `ModelProfileV1` over the ABI); they outrank
 `models.toml`, the catalog (read on the Messages route only) and the defaults.
 On the Messages and Bedrock routes the run policy's
-`request_overrides.max_tokens` outranks the declared output limit; the
-OpenAI-compatible and Gemini routes send no output limit and do not apply that
-override
+`request_overrides.max_tokens` outranks the declared output limit. On an
+OpenAI-compatible or Gemini route a declared output limit is only the local
+reservation and is never sent. The user's own limit (`--max-tokens`, or
+`request_overrides.max_tokens`) is sent there, unchanged, and is what request
+budgets count, only when the route or the bound model's entry declares its
+vendor dialect and that vendor documents a field for it:
+`max_completion_tokens` on Chat Completions for `openai`, `kimi`, `minimax`,
+`qwen` and `openrouter`; `max_tokens` for `deepseek`, `glm` and `mistral`;
+`max_output_tokens` (raised to its minimum of 16) on Responses for `openai`,
+except the ChatGPT sign-in, which refuses one; `generation_config.maxOutputTokens`
+for `gemini`. On every other such route, the Metask gateway included, the
+user's limit is not applied. The limit is never lowered to fit the model: one
+the model does not allow is refused by the provider, whose message the user
+sees. `--max-tokens 0` is refused at startup. On all these routes the window checks reserve
+the output limit whole only inside a window the Host declares, and at most
+half of a `models.toml` or default window. These vendors count reasoning tokens toward the
+limit, so a small one can end a reply before any visible text. An AgentCore
+Session declares its vendor with `set_route`'s `dialect`
 ([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#model-token-limits)). The
 image-input truth has three layers, resolved in each
 client's `dialectFor` (Anthropic, OpenAI and Gemini alike) through
@@ -771,18 +943,23 @@ picture itself reaches the provider. Two different units apply: context estimati
 the AgentCore payload cap charge it at `IMAGE_RESULT_BUDGET_BYTES` (6,400
 budget bytes, four bytes per token). The AgentCore durable budget is charged
 the real bytes. Because images bypass the byte budgets, the bytes they put
-on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
-(16 MiB, under every wired provider's inline-image request limit): the
-projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop clears the oldest
-already-delivered images — both image tool results and first-class user
-`.image` blocks — until the active history fits
-(`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). A cleared user image is replaced in place
+on the wire are capped separately: a request's images get what
+`types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` (16 MiB, the AgentCore default
+`provider_request_cap_bytes`, under every wired provider's inline-image
+request limit) leaves after the request's other bytes — system prompt, tool
+definitions and conversation text, measured the way the AgentCore budget
+measures them — and 128 KiB of headroom, and never more than
+`agent_loop.Options.image_request_bytes_cap`. Before each request the agent
+loop clears the oldest already-delivered images — both image tool results
+and first-class user `.image` blocks — until the active history fits, and
+the projection spills the largest images of the current turn that would not
+fit, estimated from the last request's other bytes, into artifact envelopes.
+A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
+the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
-what the cap leaves after undelivered (non-trimmable) images.
+what is left after undelivered (non-trimmable) images.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
@@ -1046,7 +1223,9 @@ This is not `Block.thinking`. A thinking block is readable assistant
 reasoning that the UI displays and that only a model asking for its reasoning
 back receives (see the previous section); a reasoning item is opaque provider
 state that is never displayed, never enters a compaction summary, and never
-becomes assistant text. Every dialect other than OpenAI Responses skips it.
+becomes assistant text. Bedrock, Anthropic Messages and OpenRouter keep their
+signed reasoning in the same block (next section); each wire sends only the
+items that are its own and skips every other.
 
 Capture is event-independent: the same item may arrive in
 `response.output_item.done`, in the terminal `response.completed`'s
@@ -1061,6 +1240,60 @@ rather than sent to a model that would reject them. Reasoning items round-trip
 through the JSONL transcript and the AgentCore checkpoint (block tag 6), so a
 resumed session keeps the continuity. A conversation with no reasoning items
 serializes byte-identically to before.
+
+### Signed thinking (Anthropic Messages, OpenRouter)
+
+A response whose thinking is signed or encrypted becomes one
+`Block.reasoning_item` whose `json` names its wire:
+
+- `{"anthropic_messages":{"prefix":"<32 hex>","content":[...]}}`: the
+  response's `thinking` (with `signature`) and `redacted_thinking` blocks,
+  an empty signed block included. When text or tool calls came between them,
+  `text_ref` and `tool_use_ref` entries hold their places by length and digest.
+- `{"openrouter_chat":{"prefix":"<32 hex>","reasoning_details":[...]}}`: the
+  streamed `delta.reasoning_details`. A text or summary fragment joins the last
+  entry of its `index` when the type matches and the `id`s do not differ;
+  encrypted entries are left whole.
+
+One response makes one item, so its blocks go back together or not at all; a
+response with an unsigned block among them makes none. `prefix` is a digest of
+the system prompt, the tools and the messages of the request that produced the
+response. An item is sent when the wire and the model name match and, unless
+the model or its route is known not to be Claude, the same digest still holds:
+Claude 5.5 and later bind a signature to exactly that prefix and answer 400
+once it changed. A withheld item leaves the request as it was before items
+existed, with OpenRouter getting `reasoning_content` again. An item whose text
+or call in between was changed since is withheld as well, and so is one that
+would split the answer into a text block of whitespace alone.
+
+When a provider refuses a signature all the same (`is bound to a different
+conversation`, `Invalid signature in thinking block`), the agent loop removes
+every signed item from the conversation and sends the request once more; the
+later requests of that session no longer carry them. Blocks signed after that
+are sent again, so a refusal over one changed prefix costs no continuity. An
+endpoint that refuses the same model twice in a row, or four times in all, gets
+no signed item from that conversation again: its requests keep the shape they
+had before items existed. A completed response to a request that carried signed
+items ends a row. The count lives in memory with the conversation, per endpoint
+and model. Compaction and a copy of the conversation keep it; a sub-agent and a
+resumed session start without it. This covers Bedrock's items too.
+
+A 400 worded in any other way may be the same refusal, and so may an error
+frame inside an accepted stream that stands for a 400 and comes before any
+output. When the refused request carried such items and the answer names no
+other cause the agent loop knows (context window, output limit, image, rate
+limit, quota, billing or credit, authentication, model, unsupported endpoint,
+`cache_control`), the loop sends it once more with the items left out of the
+request only. Once that answer starts to stream normally, the items leave the
+conversation and the refusal counts as above. If it fails too, whatever the
+reason, the items stay, nothing is counted and the first failure is the one
+reported. A request without such items is never sent again for this. OpenAI
+Responses' encrypted reasoning takes the same path.
+
+Each item counts as 2,048 tokens in the conversation's own estimate, like the
+Responses items. The estimate and the AgentCore byte budget that serialize the
+request in the Anthropic shape count an Anthropic item's real bytes and leave
+out the other wires' items.
 
 ## Zig source embedding
 
@@ -1156,7 +1389,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 36 does not carry them.
+AgentCore revision 39 does not carry them.
 
 ### Permission modes at startup
 
@@ -1232,14 +1465,24 @@ the file in one warning: a startup notice in the Rust TUI, a line on stderr
 for `-p` and `serve`, and the log while the built-in Zig interface
 owns the terminal.
 
+Rules in the older `permission_rules` array of that `config.json` are enforced by
+`-p` and not by the Rust TUI. When the array holds a `deny` or `ask` rule that
+`-p` would load, the TUI says so in one warning at startup, on stderr in line
+mode, and `/permissions` marks each rule `not enforced here`.
+
 A protected path is recognized however a call spells it. `/` and `\` both
-separate segments and names compare ASCII case-insensitively, so `.ENV`,
-`.git\config` and `.GIT/config` are `.env` and `.git/config`; the letters a
-case-insensitive volume such as macOS's default APFS reads as ASCII letters
-compare as those letters too (`ß` and `ẞ` as `ss`, `ſ` as `s`, the Kelvin
-sign as `k`, the ligatures `ﬀ` `ﬁ` `ﬂ` `ﬃ` `ﬄ` `ﬅ` `ﬆ` as the letters they
-join), so `.proﬁle` and `.ßh/authorized_keys` are `.profile` and
-`.ssh/authorized_keys` even before the file exists; a segment's
+separate segments and names compare case-insensitively, so `.ENV`,
+`.git\config` and `.GIT/config` are `.env` and `.git/config`. Names compare
+character by character the way a case-insensitive, normalization-insensitive
+volume such as macOS's default APFS reads them: Unicode case folding (`ß` and
+`ẞ` as `ss`, `ſ` as `s`, the Kelvin sign as `k`, the ligatures `ﬀ` `ﬁ` `ﬂ`
+`ﬃ` `ﬄ` `ﬅ` `ﬆ` as the letters they join, `ı` as `i`), composed and
+decomposed forms as one (`é` and `e` followed by a combining acute, `が` and
+`か` followed by a combining voiced mark, a compatibility ideograph and its
+unified ideograph), and Default_Ignorable code points such as zero-width
+joiners left out, so `.proﬁle`, `.e<U+200C>nv` and `.ßh/authorized_keys` are
+`.profile`, `.env` and `.ssh/authorized_keys` even before the file exists,
+while two different words in any script stay different; a segment's
 trailing dots and spaces and an NTFS stream suffix (`:name`) are ignored, and
 `.docker/config.json` and `.kube/config` match the path's last two segments.
 The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
@@ -1266,9 +1509,36 @@ path matches. When no physical path can be worked out, including through a
 dangling link, both checks fail closed: an allow rule and the
 working-directory check do not match, and a deny or ask rule matches. Deny and
 ask path rules match as the protected paths do on every platform; an allow path
-rule matches as the host opens files: case-insensitively with both separators
-on Windows, and case-sensitively with `/` only elsewhere, where a differently
-spelled path asks instead.
+rule matches as the host opens files: ASCII case-insensitively with both
+separators on Windows, and byte for byte with `/` only elsewhere, where a
+differently spelled path asks instead.
+
+Write, Edit, NotebookEdit and ApplyPatch write only the files that were
+checked. When the call is admitted, the physical path of every target is
+worked out (for ApplyPatch every file the patch adds, updates or deletes, and
+both ends of a move), and the permission check reads those physical paths for
+the files the call writes; for a file ApplyPatch deletes and for the source of
+a move it works out the path again, and the binding is compared again before
+the deletion. When
+the file is opened or deleted, the path is worked out again, before and after
+any missing parent directories are created; when it resolves differently the
+call is denied or the write refused before any content is written. The file
+is then opened so that no link can appear on the way (`O_NOFOLLOW_ANY` on
+macOS, a per-directory `openat` walk with `O_NOFOLLOW` on Linux, and on
+Windows an open that refuses reparse points, compares the handle's final path
+and truncates only after that check; a refused open there can leave an empty
+new file behind). A link that already points inside the workspace keeps
+receiving the write at its target. When an earlier call in the same batch
+moves the session's working root (EnterWorktree or ExitWorktree), every write
+call that has not run yet is checked again under the new root before it runs,
+with the same rules, protected paths, working-directory check and mode. The
+host's decision callback is called again for the same tool call id and its last
+answer counts; PreToolUse hooks do not run a second time. A call that would now
+ask is asked, and where nobody can be asked it is refused with a request to
+issue the write again. On Windows the physical path comes from the
+drive path, or, on a volume that reports none, from the volume GUID path and
+then the device path; only when none can be read is the write refused, and the
+error names the path.
 
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.
@@ -1278,6 +1548,8 @@ and `disableAutoMode` do not apply to them; the host decides which modes it offe
 A `Bash` or `Monitor` call that reads a password from a credential store
 (`security find-generic-password -w` or `-g`, `secret-tool lookup`,
 `Get-StoredCredential`, and similar) runs without a prompt in full access.
+`security -i` and `security -p`, which take their subcommands from standard
+input, count as such a read whatever feeds them.
 Its output is hidden from every Host, the transcript, the tool-results
 artifacts and the hooks: the tool result is `Output hidden: this command read a
 stored password. Exit code N. To use the password, pass it to the target program
@@ -1287,6 +1559,26 @@ permission modes such a read asks first. A call that writes a password to a file
 or exports a keychain asks in every mode, including full access, and offers no
 "always allow". Its permission request carries `"reason":"credential_to_file"`
 (also on the wire v1 `permission` request); every other request has no `reason`.
+A `source`, `.` or `eval` of a variable or a command substitution, or a
+`bash -c`, `python3 -c`, `node -e` or `pwsh -Command` whose script holds one,
+counts as such a read only when the command's text names a credential tool
+somewhere (`find-generic-password`, `secret-tool`, `Get-StoredCredential`,
+...), for example `X="security find-generic-password -s x -w"; eval "$X"`.
+`source "$HOME/.cargo/env"`, `eval "$(brew shellenv)"` or
+`bash -c "cd $DIR && make"` run like any other command, with their output.
+A program taken from a variable counts only when its first non-option
+argument is a credential tool. `.RetrievePassword(` and
+`.GetNetworkCredential(` count as calls and `PasswordVault` only as a type in
+brackets or after `New-Object`, and none of them counts in `rg`, `grep`,
+`git`, `ag`, `findstr` or `Select-String`. A credential tool named in another
+part of the command counts for an interpreter only when the interpreter reads
+its script from standard input or runs a script after that part wrote to a
+file. A command that matches none of these but names a keychain read
+(`find-generic-password`, `find-internet-password`, `dump-keychain`,
+`secret-tool`, or `security` followed by one of those subcommands or by
+`export`) counts as a read, and as a write when it also writes a file. This
+includes attribute lookups such as `security find-generic-password -s x`
+without `-w`.
 
 ### Permission modes the settings disable
 
@@ -1317,6 +1609,54 @@ way to disable a mode, so the refusal above cannot trigger for a Session today:
 the Host owns which modes it offers its users and must not pass one it
 forbids. The check is in place for a Session that does carry such settings.
 
+### Hook shells and exec form
+
+A command hook in `.claude/settings.json` takes the same `shell` and `args`
+fields as in Claude Code.
+
+- **Shell form** (no `args`): the `command` string runs in a shell. With no
+  `shell`, or `"shell": "bash"`, that is `/bin/sh` on macOS and Linux (the
+  bundled BusyBox `sh` when there is no `/bin/sh`). On Windows it is Git Bash
+  (the one the Bash tool uses), then the bundled BusyBox `sh`, then PowerShell
+  7 or Windows PowerShell; hooks never run in cmd. `"shell": "powershell"`
+  runs the command in PowerShell 7 or Windows PowerShell (`pwsh` on `PATH` on
+  macOS and Linux); without one the hook cannot be started.
+- **Exec form** (`args` is a list of strings, possibly empty): `command` is
+  looked up as an executable on `PATH` and started with `args` as its
+  arguments, each one exactly as written, with no shell; `shell` is ignored.
+  On Windows `command` must be a real executable such as `node.exe`; a
+  `.cmd` or `.bat` shim cannot be started this way.
+- **Hooks written for Windows without `shell`** (Windows only; a hook with
+  `shell` or `args` is never affected):
+  - A command that shows a clear PowerShell sign (`$env:`, `$LASTEXITCODE`,
+    `[Console]::`, a statement that starts with a `Verb-Noun` cmdlet such as
+    `Get-Content`, or a leading `& `), or whose program is `powershell`,
+    `pwsh`, `cmd` (with or without `.exe`) or a `.ps1` script, runs in
+    PowerShell, and `/hooks` suggests adding `"shell": "powershell"`.
+  - A command with other Windows syntax (a drive path with backslashes such
+    as `C:\hooks\guard.exe`, a path that starts with `.\` or `..\`, a
+    relative backslash path to a script or program such as
+    `.claude\hooks\guard.js`, or a `.ps1`, `.bat` or `.cmd` file) runs in
+    `sh`, and `/hooks` suggests adding
+    `"shell": "powershell"` or `"shell": "bash"`.
+  - Any other command runs in `sh` with Claude Code's rules.
+
+In PowerShell, metacodes keeps the hook's own exit code: when the last
+statement fails and `$LASTEXITCODE` is a non-zero integer, the hook exits with
+it, so a hook whose last command is a program that exits with 2 blocks; a
+failing cmdlet alone still exits with 1. If an earlier program exited with 2
+and the last cmdlet then fails, the hook exits with 2 (PowerShell itself would
+report 1). A command that ends with a backtick line continuation is joined to
+the line metacodes appends and may fail to parse, which blocks.
+
+A `shell` value other than `"bash"` or `"powershell"`, or an `args` that is
+not a list of strings, is reported by `/hooks` and in `reload_hooks`
+`problems`; such a hook does not run. `onFailure` is reported as unsupported
+and ignored: a `PreToolUse` hook that cannot run, times out or gives no
+complete verdict already blocks the call (below), which is what Claude Code
+does with `"onFailure": "block"`, and a failing hook of another event changes
+nothing.
+
 ### PreToolUse hooks that give no complete verdict
 
 A `PreToolUse` hook blocks a tool call when it exits with 2 or prints a
@@ -1326,9 +1666,17 @@ is also blocked when the hook gives no complete verdict:
 - it runs past its time limit (5 s, or the hook's `"timeout"` in seconds);
 - the hooks of the call have used up their shared time (15 s, or the sum of
   their limits when that is larger) before it could run;
-- its shell cannot be started;
+- its shell or its exec-form program cannot be started;
+- PowerShell cannot parse it, so none of it runs;
+- its `shell` or `args` value is invalid;
 - it writes more than 4 KB to stdout, so a verdict after that is cut off;
-- the run is stopped while it runs.
+- the run is stopped while it runs;
+- it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
+  found (Claude Code applies the same rule when it falls back to PowerShell),
+  or, on Windows with no `shell`, it was written for Windows as described
+  above, and it exited with a code other than 0 or 2;
+- on Windows with no `shell`, it ran in `sh` and exited with 126 or 127, so its
+  command was not found or could not run.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so
@@ -1337,8 +1685,8 @@ logs a warning and sends a `notification` event naming the hook command and
 the cause, for example ``PreToolUse hook `./check.sh` timed out after 5 s; the
 tool call was blocked. Raise the hook's "timeout" in settings if it needs
 longer.`` The model receives the same `PreToolUseBlocked` tool error as for any
-other hook block. A hook that exits with a code other than 0 or 2 still lets
-the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
+other hook block. Otherwise a hook that exits with a code other than 0 or 2
+still lets the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
 `PostCompact` hooks keep their handling: one that gives no complete verdict
 changes nothing.
 
@@ -1419,6 +1767,89 @@ permission prompt to the model without attributing it to the user's refusal
 `tests/fixtures/wire/v1` pins one line for every event tag and request
 kind, plus capability frames with core's reply to each, and doubles as
 conformance vectors for Hosts in other languages.
+
+#### Why a model turn failed
+
+`api_error` covers two kinds of failure. The request can fail: the provider
+refuses it, the connection breaks, or the retries run out. The provider can also
+accept it (`http_status` 200) and then stop before it finished an answer. In that
+case `code` is the provider's own stop identifier, unchanged, `retry` is
+`not_retryable`, and `category` is `unknown`, or `context_window` for a full
+context window:
+
+| Why it stopped | Anthropic Messages | Bedrock Converse | OpenAI Chat Completions | OpenAI Responses | Gemini |
+|---|---|---|---|---|---|
+| refusal | `refusal` | `guardrail_intervened` | `refusal` (the text came in the refusal field) | `refusal` (likewise), and any other `incomplete_details.reason` except `max_output_tokens` | `OTHER`, `IMAGE_OTHER`, `NO_IMAGE`, `MISSING_THOUGHT_SIGNATURE` |
+| safety or content filter | `content_filter`, `content_filtered` | `content_filtered` | `content_filter`, `sensitive` (GLM) | `content_filter` | `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `LANGUAGE`, `ESCALATION`, `PUP_LIMITED_DISABLED`, `IMAGE_SAFETY`, `IMAGE_PROHIBITED_CONTENT`, `IMAGE_RECITATION`, and any `promptFeedback.blockReason` |
+| paused server turn | `pause_turn` | | | `pause_turn` | |
+| context window full while answering | `model_context_window_exceeded` | `model_context_window_exceeded` | `model_length` (Mistral) | `max_input_tokens`, `context_window_exceeded`, `model_context_window_exceeded` | |
+| malformed tool call or output | | `malformed_tool_use`, `malformed_model_output` | | | `MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, `TOO_MANY_TOOL_CALLS`, `MALFORMED_RESPONSE` |
+| cancelled by the provider | | | | `cancelled` | |
+
+A Chat Completions endpoint that passes on the Anthropic names is read the same
+way. `message` is the provider's explanation when it sent one (OpenAI's refusal
+text, Anthropic's `stop_details.explanation`, Gemini's `finishMessage` or
+`blockReasonMessage`). Otherwise it is
+`The model stopped before completing an answer (<code>).`, or
+`The response was cancelled by the provider.` for a cancelled one. The
+interactive interface shows it under `API request failed; the turn stopped.`
+
+A message that by itself does not fit the model's window never reaches the
+provider: `api_error` with `category` `context_window`, `http_status` null,
+`attempts` 0 and `code` `message_exceeds_context_window`. It is not added to
+the conversation or saved. `metacodes-tui` puts the text back in the input box
+under `Not sent: <message>`; `-p` prints the message on stderr and exits 1.
+When a saved session already holds such a message after the last answer, a new
+message is left out the same way with `code`
+`pending_message_exceeds_context_window`, and the interface points to
+`/rewind` and `/clear`. A follow-up typed during a reply that does not fit is
+refused the same way and goes back to the input box. The `message` gives the
+sizes, as "about 402K tokens" and "at most 150K tokens for a message" (the
+room the system prompt and tools leave).
+
+What such a response had already streamed is `partial`. It stays on the screen,
+but it does not enter the conversation, so the next turn does not carry it, and
+none of its tool calls is committed.
+
+A stop identifier metacodes does not recognize counts as a finished answer, with
+one exception: when a tool call of that response has arguments that are not valid
+JSON, no tool runs and the turn ends with `api_error` and `code`
+`malformed_tool_call`. After a recognized normal stop such arguments are repaired
+and the call runs.
+
+DeepSeek sometimes writes a tool call into its reasoning or its answer as text and
+sends no real tool call. When the call is complete, ends the reply and names a tool
+offered in that request, it runs like any other call, permission checks included.
+When it is incomplete, the model is asked to send it again; the fourth such reply
+ends the turn with `api_error` and `code` `malformed_tool_call`. The count starts
+again only after a reply that is neither incomplete nor cut off at the output
+limit, and a cut-off reply's continuation count starts again on the same
+condition, so the two cannot keep each other going. A reply whose call was
+recovered from text leaves both counts where they were. Text already streamed is
+not withdrawn, so the raw call can stay on the screen.
+
+The answer is read this way only when the model is DeepSeek: its name contains
+`deepseek` in any letter case, or the endpoint is DeepSeek's. Any other model's
+answer stays text whatever it contains. For DeepSeek, an answer is left as it is
+when it shows the syntax in a code block (a fence closes only on a fence of the
+same character that is at least as long), on lines indented by four spaces or a
+tab, in a list item or in a block quote, when it goes on after the call, or when
+it only ends a sentence with a closing `calls` or `invoke` tag. A call counts as
+inside a list item or a block quote when its paragraph (the lines above it up to
+a blank line) has a list item or a quoted line, and an indented call also when
+any earlier line of the answer is a list item.
+
+A Chat Completions endpoint that finishes with
+`insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`
+reports a failure of its own, and `code` is that word. The first is retried like
+an overloaded service. The others are sent again only where a Run may repeat any
+failed stream, as `metacodes -p` does; the interactive interface shows the
+failure at once.
+
+`metacodes -p` exits 1 on `api_error`. It still writes the text that arrived to
+stdout, and with `--json` the result line has `"stop_reason":"api_error"` and
+`"text_kind":"partial"`. It does not print the reason; `METACODES_LOG=warn` logs
+the kind of stop to stderr.
 
 ### SessionHost: a multi-session service for network Hosts
 
@@ -1646,7 +2077,13 @@ leaving every Host to rebuild them:
   recorded open, so the answer the refused Run took is dropped and a later
   `respond` (also after a restart) resumes the turn. A journal that cannot
   open still poisons. After a Run the bundle is re-attested and the Run's
-  operational observation is published beside the journal.
+  operational observation is published beside the journal. Every child loop
+  of a gated Run runs under the same gate and records into the same journal:
+  a Task, a TaskBatch child and a model-invoked `context: fork` Skill.
+  Detached work stays refused while the gate is loaded, so it never outlives
+  the Run's checks: `Task(run_in_background)`, a named teammate and
+  `TeamCreate` fail with `ProjectRulesRequireSynchronousAgent`, and
+  background `Bash` and `Monitor` with `ProjectRulesRequireSynchronousExecution`.
   `abandoned_run = .record_abandoned` closes a Run whose process died as
   abandoned and runs the next one. The default,
   `fail_closed`, keeps the Session closed (`UnfinishedRun`).
@@ -1845,7 +2282,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 36,
+table tails with fallback to the original profile. Both require ABI revision 39,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.

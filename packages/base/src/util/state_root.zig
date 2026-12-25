@@ -37,6 +37,7 @@ const sync = platform.sync;
 pub const env_variable = "METACODES_HOME";
 pub const sessions_env_variable = "METACODES_SESSIONS_DIR";
 pub const metask_env_variable = "METASK_HOME";
+pub const shared_home_dir_name = ".metask";
 pub const shared_sessions_subdir = "sessions";
 pub const manifest_relative_path = "etc/metacodes/install.json";
 pub const manifest_schema = "metacodes-install-v1";
@@ -82,6 +83,7 @@ pub const SessionRootSource = enum {
     env,
     metask_home,
     state_root,
+    default_shared,
 
     pub fn label(source: SessionRootSource) []const u8 {
         return switch (source) {
@@ -89,6 +91,7 @@ pub const SessionRootSource = enum {
             .env => "env",
             .metask_home => "metask_home",
             .state_root => "state_root",
+            .default_shared => "default_shared",
         };
     }
 };
@@ -155,8 +158,119 @@ pub fn resolveSessionsFrom(inputs: SessionInputs, buf: []u8) Error!ResolvedSessi
         const path = try joinInto(buf, &.{ base, shared_sessions_subdir });
         return .{ .path = trimTrailingSeparators(path), .source = .metask_home };
     }
-    const state = try resolveFrom(inputs.state_inputs, buf);
-    return .{ .path = state.path, .source = .state_root };
+    var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const state = try resolveFrom(inputs.state_inputs, &state_buf);
+    if (state.source == .flag or state.source == .env) {
+        return .{ .path = try copyInto(state.path, buf), .source = .state_root };
+    }
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_input = if (is_windows) platform.paths.windowsHomeFrom(inputs.state_inputs.home, null, null, null, &home_buf) else inputs.state_inputs.home;
+    if (nonEmpty(home_input)) |home| {
+        var plain_home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const plain_home = trimTrailingSeparators(try plain(try copyInto(home, &plain_home_buf)));
+        const path = try joinInto(buf, &.{ plain_home, shared_home_dir_name, shared_sessions_subdir });
+        return .{ .path = trimTrailingSeparators(path), .source = .default_shared };
+    }
+    return .{ .path = try copyInto(state.path, buf), .source = .state_root };
+}
+
+pub const SessionsOrigin = enum {
+    flag,
+    env,
+    metask_home,
+    default_shared,
+    state_flag,
+    state_env,
+    state_install,
+    state_home,
+
+    pub fn of(sessions: SessionRootSource, state: Source) SessionsOrigin {
+        return switch (sessions) {
+            .flag => .flag,
+            .env => .env,
+            .metask_home => .metask_home,
+            .default_shared => .default_shared,
+            .state_root => switch (state) {
+                .flag => .state_flag,
+                .env => .state_env,
+                .install => .state_install,
+                .home => .state_home,
+            },
+        };
+    }
+};
+
+pub const SessionsDirectory = struct {
+    path: []const u8,
+    origin: SessionsOrigin,
+
+    pub fn resolveFrom(inputs: SessionInputs, buf: []u8) Error!SessionsDirectory {
+        const sessions = try resolveSessionsFrom(inputs, buf);
+        if (sessions.source != .state_root) return .{ .path = sessions.path, .origin = .of(sessions.source, .home) };
+        var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const state = try state_root_namespace.resolveFrom(inputs.state_inputs, &state_buf);
+        return .{ .path = sessions.path, .origin = .of(.state_root, state.source) };
+    }
+};
+
+const state_root_namespace = @This();
+
+pub const Directories = struct {
+    shared: Error!SessionsDirectory,
+    metacodes: Error!SessionsDirectory,
+    legacy_state: ?[]const u8,
+
+    pub const Buffers = struct {
+        shared: [std.fs.max_path_bytes]u8 = undefined,
+        metacodes: [std.fs.max_path_bytes]u8 = undefined,
+        state: [std.fs.max_path_bytes]u8 = undefined,
+    };
+
+    pub fn resolveFrom(inputs: SessionInputs, buffers: *Buffers) Directories {
+        const metacodes = SessionsDirectory.resolveFrom(inputs, &buffers.metacodes);
+        return .{
+            .shared = SessionsDirectory.resolveFrom(.{
+                .metask_home = inputs.metask_home,
+                .state_inputs = .{ .home = inputs.state_inputs.home },
+            }, &buffers.shared),
+            .metacodes = metacodes,
+            .legacy_state = legacy: {
+                const sessions = metacodes catch break :legacy null;
+                const source: SessionRootSource = switch (sessions.origin) {
+                    .default_shared => .default_shared,
+                    .metask_home => .metask_home,
+                    else => break :legacy null,
+                };
+                const state = state_root_namespace.resolveFrom(inputs.state_inputs, &buffers.state) catch break :legacy null;
+                break :legacy legacyStateRootFor(state, .{ .path = sessions.path, .source = source });
+            },
+        };
+    }
+};
+
+pub fn describeDirectories(buffers: *Directories.Buffers) Directories {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return .resolveFrom(.{
+        .env = sessionsEnvValue(),
+        .metask_home = metaskEnvValue(),
+        .state_inputs = .{
+            .env = envValue(),
+            .exe_path = platform.paths.selfExeRealPath(&exe_buf),
+            .home = platform.paths.homeDir(),
+        },
+    }, buffers);
+}
+
+pub fn legacyStateRootFor(state: Resolved, sessions: ResolvedSessionRoot) ?[]const u8 {
+    switch (sessions.source) {
+        .default_shared => {},
+        .metask_home => if (state.source == .flag or state.source == .env) return null,
+        else => return null,
+    }
+    if (std.mem.eql(u8, state.path, sessions.path)) return null;
+    return state.path;
 }
 
 const RawResolved = struct {
@@ -191,10 +305,14 @@ pub fn prefixOf(exe_path: []const u8) ?[]const u8 {
     return std.fs.path.dirname(bin_dir);
 }
 
+fn openManifest(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadShared(path);
+}
+
 fn manifestRoot(prefix: []const u8, buf: []u8) Error!?[]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const manifest_path = try joinZ(&path_buf, &.{ prefix, manifest_relative_path });
-    const fd = pfs.open(manifest_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const fd = openManifest(manifest_path.ptr);
     if (fd < 0) {
         if (!pfs.exists(manifest_path.ptr)) return null;
         return error.InstallManifestUnreadable;
@@ -269,6 +387,8 @@ var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
 var cached: ?(Error!Resolved) = null;
 var resolved_sessions_buf: [std.fs.max_path_bytes]u8 = undefined;
 var cached_sessions: ?(Error!ResolvedSessionRoot) = null;
+var legacy_sessions_root_buf: [std.fs.max_path_bytes]u8 = undefined;
+var legacy_sessions_root: ?[]const u8 = null;
 
 /// Records `--state-dir`. Must run before the first `resolve()`/`get()`;
 /// `dir` must already be absolute (the CLI resolves it against the cwd).
@@ -346,6 +466,7 @@ pub fn resetForTest() void {
     cached = null;
     sessions_flag_override = null;
     cached_sessions = null;
+    legacy_sessions_root = null;
 }
 
 fn resolveStateLocked() Error!Resolved {
@@ -369,9 +490,7 @@ pub fn resolve() Error!Resolved {
     return resolveStateLocked();
 }
 
-pub fn resolveSessionsRoot() Error!ResolvedSessionRoot {
-    _ = init_mutex.lock();
-    defer _ = init_mutex.unlock();
+fn resolveSessionsLocked() Error!ResolvedSessionRoot {
     if (cached_sessions) |result| return result;
     const result: Error!ResolvedSessionRoot = blk: {
         if (nonEmpty(sessions_flag_override)) |dir| {
@@ -389,10 +508,92 @@ pub fn resolveSessionsRoot() Error!ResolvedSessionRoot {
             break :blk .{ .path = trimTrailingSeparators(path), .source = .metask_home };
         }
         const state = resolveStateLocked() catch |err| break :blk err;
-        break :blk .{ .path = state.path, .source = .state_root };
+        if (state.source == .flag or state.source == .env) {
+            const path = copyInto(state.path, &resolved_sessions_buf) catch |err| break :blk err;
+            break :blk .{ .path = path, .source = .state_root };
+        }
+        if (nonEmpty(platform.paths.homeDir())) |home| {
+            var plain_home_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const copied = copyInto(home, &plain_home_buf) catch |err| break :blk err;
+            const plain_home = trimTrailingSeparators(plain(copied) catch |err| break :blk err);
+            const path = joinInto(&resolved_sessions_buf, &.{ plain_home, shared_home_dir_name, shared_sessions_subdir }) catch |err| break :blk err;
+            break :blk .{ .path = trimTrailingSeparators(path), .source = .default_shared };
+        }
+        const path = copyInto(state.path, &resolved_sessions_buf) catch |err| break :blk err;
+        break :blk .{ .path = path, .source = .state_root };
     };
     cached_sessions = result;
     return result;
+}
+
+pub fn resolveSessionsRoot() Error!ResolvedSessionRoot {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    return resolveSessionsLocked();
+}
+
+pub fn setLegacySessionsRoot(dir: ?[]const u8) Error!void {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    if (dir) |raw| {
+        if (raw.len == 0) {
+            legacy_sessions_root = null;
+            return;
+        }
+        legacy_sessions_root = trimTrailingSeparators(try absoluteInto(raw, &legacy_sessions_root_buf));
+    } else {
+        legacy_sessions_root = null;
+    }
+}
+
+pub fn fallbackSessionsRootToStateRoot() Error!ResolvedSessionRoot {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    const state = try resolveStateLocked();
+    const path = try copyInto(state.path, &resolved_sessions_buf);
+    const resolved: ResolvedSessionRoot = .{ .path = path, .source = .state_root };
+    cached_sessions = resolved;
+    legacy_sessions_root = null;
+    return resolved;
+}
+
+pub fn legacySessionsRoot() ?[]const u8 {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    if (legacy_sessions_root) |path| return path;
+    const sessions = resolveSessionsLocked() catch return null;
+    const state = resolveStateLocked() catch return null;
+    if (legacyStateRootFor(state, sessions)) |legacy| return legacy;
+    if (sessions.source == .flag and
+        nonEmpty(sessionsEnvValue()) == null and
+        nonEmpty(metaskEnvValue()) == null and
+        nonEmpty(envValue()) == null and
+        !std.mem.eql(u8, state.path, sessions.path))
+    {
+        if (nonEmpty(platform.paths.homeDir())) |home| {
+            var plain_home_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const copied = copyInto(home, &plain_home_buf) catch return null;
+            const plain_home = trimTrailingSeparators(plain(copied) catch return null);
+            var default_shared_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const default_shared = trimTrailingSeparators(joinInto(&default_shared_buf, &.{ plain_home, shared_home_dir_name, shared_sessions_subdir }) catch return null);
+            if (std.mem.eql(u8, sessions.path, default_shared)) {
+                var default_state_buf: [std.fs.max_path_bytes]u8 = undefined;
+                var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const inferred_state = resolveFrom(.{
+                    .exe_path = platform.paths.selfExeRealPath(&exe_buf),
+                    .home = home,
+                }, &default_state_buf) catch return null;
+                if (std.mem.eql(u8, state.path, inferred_state.path)) {
+                    return state.path;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+pub fn sharedDefault(allocator: std.mem.Allocator, home: []const u8) error{OutOfMemory}![]u8 {
+    return std.fs.path.join(allocator, &.{ home, shared_home_dir_name, shared_sessions_subdir });
 }
 
 /// `<home>/.metacodes`, owned by the caller. For hosts that configure a home
@@ -478,6 +679,30 @@ test "a verbatim install manifest root is never joined to the prefix" {
     try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveFrom(inputs, &buf));
     try install.writeManifest("{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"\\\\\\\\?\\\\C:\\\\mc-state\"}");
     try std.testing.expectError(error.StateRootNotAbsolute, resolveFrom(inputs, &buf));
+}
+
+test "an install replaces the manifest while a reader still holds it open, and that reader keeps the bytes it opened" {
+    var install: TestInstall = .{ .tmp = undefined };
+    try install.init();
+    defer install.tmp.cleanup();
+    const old_record = "{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"state-a\"}";
+    try install.writeManifest(old_record);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try joinZ(&path_buf, &.{ install.root, manifest_relative_path });
+    const reader = openManifest(path.ptr);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+
+    try @import("fs.zig").writeAtomicMode(std.testing.allocator, path, "{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"state-b\"}", 0o644);
+
+    var held_buf: [256]u8 = undefined;
+    const held = pfs.read(reader, &held_buf);
+    try std.testing.expect(held >= 0);
+    try std.testing.expectEqualStrings(old_record, held_buf[0..@intCast(held)]);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = try resolveFrom(.{ .exe_path = install.exe, .home = install.root }, &buf);
+    try std.testing.expectEqual(Source.install, resolved.source);
+    try std.testing.expectEqualStrings("state-b", std.fs.path.basename(resolved.path));
 }
 
 test "a broken manifest fails closed instead of falling back to home" {
@@ -735,4 +960,175 @@ test "Windows: METASK_HOME verbatim drive and UNC paths strip verbatim and appen
         .metask_home = "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\metask",
         .state_inputs = .{ .flag = "C:\\state" },
     }, &buf));
+}
+
+test "sessions root 5-level D19 precedence defaults unset and install.json to ~/.metask/sessions while explicit state_dir/env keeps state_root" {
+    if (is_windows) return error.SkipZigTest;
+    var install: TestInstall = .{ .tmp = undefined };
+    try install.init();
+    defer install.tmp.cleanup();
+    try install.writeManifest("{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"state\"}");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    const from_home_default = try resolveSessionsFrom(.{
+        .state_inputs = .{ .home = "/home/u/" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/home/u/.metask/sessions", from_home_default.path);
+    try std.testing.expectEqual(SessionRootSource.default_shared, from_home_default.source);
+    try std.testing.expectEqualStrings("default_shared", from_home_default.source.label());
+
+    const from_install_default = try resolveSessionsFrom(.{
+        .state_inputs = .{ .exe_path = install.exe, .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/home/u/.metask/sessions", from_install_default.path);
+    try std.testing.expectEqual(SessionRootSource.default_shared, from_install_default.source);
+
+    const from_install_no_home = try resolveSessionsFrom(.{
+        .state_inputs = .{ .exe_path = install.exe },
+    }, &buf);
+    var expected_install_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const expected_install = try std.fmt.bufPrint(&expected_install_buf, "{s}/state", .{install.root});
+    try std.testing.expectEqualStrings(expected_install, from_install_no_home.path);
+    try std.testing.expectEqual(SessionRootSource.state_root, from_install_no_home.source);
+
+    const explicit_flag_state = try resolveSessionsFrom(.{
+        .state_inputs = .{ .flag = "/explicit/state", .exe_path = install.exe, .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/explicit/state", explicit_flag_state.path);
+    try std.testing.expectEqual(SessionRootSource.state_root, explicit_flag_state.source);
+
+    const explicit_env_state = try resolveSessionsFrom(.{
+        .state_inputs = .{ .env = "/env/state", .exe_path = install.exe, .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/env/state", explicit_env_state.path);
+    try std.testing.expectEqual(SessionRootSource.state_root, explicit_env_state.source);
+
+    const metask_beats_explicit_state = try resolveSessionsFrom(.{
+        .metask_home = "/custom/metask",
+        .state_inputs = .{ .flag = "/explicit/state", .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/custom/metask/sessions", metask_beats_explicit_state.path);
+    try std.testing.expectEqual(SessionRootSource.metask_home, metask_beats_explicit_state.source);
+
+    const state_home: Resolved = .{ .path = "/home/u/.metacodes", .source = .home };
+    try std.testing.expectEqualStrings("/home/u/.metacodes", legacyStateRootFor(state_home, from_home_default).?);
+    try std.testing.expect(legacyStateRootFor(.{ .path = "/explicit/state", .source = .flag }, explicit_flag_state) == null);
+    try std.testing.expectEqualStrings("/home/u/.metacodes", legacyStateRootFor(state_home, metask_beats_explicit_state).?);
+    try std.testing.expect(legacyStateRootFor(.{ .path = "/explicit/state", .source = .flag }, metask_beats_explicit_state) == null);
+    try std.testing.expect(legacyStateRootFor(.{ .path = "/env/state", .source = .env }, metask_beats_explicit_state) == null);
+
+    const shared = try sharedDefault(std.testing.allocator, "/home/u");
+    defer std.testing.allocator.free(shared);
+    try std.testing.expectEqualStrings("/home/u/.metask/sessions", shared);
+}
+
+test "fallbackSessionsRootToStateRoot switches cached sessions root to state root and clears legacy root" {
+    if (is_windows) return error.SkipZigTest;
+    const saved_home = try platform.paths.envOwnedZ(std.testing.allocator, "HOME");
+    defer {
+        defer if (saved_home) |v| std.testing.allocator.free(v);
+        platform.paths.setEnvUtf8("HOME", saved_home) catch {};
+    }
+    const saved_mc_home = try platform.paths.envOwnedZ(std.testing.allocator, env_variable);
+    defer {
+        defer if (saved_mc_home) |v| std.testing.allocator.free(v);
+        platform.paths.setEnvUtf8(env_variable, saved_mc_home) catch {};
+    }
+    const saved_sessions = try platform.paths.envOwnedZ(std.testing.allocator, sessions_env_variable);
+    defer {
+        defer if (saved_sessions) |v| std.testing.allocator.free(v);
+        platform.paths.setEnvUtf8(sessions_env_variable, saved_sessions) catch {};
+    }
+    const saved_metask = try platform.paths.envOwnedZ(std.testing.allocator, metask_env_variable);
+    defer {
+        defer if (saved_metask) |v| std.testing.allocator.free(v);
+        platform.paths.setEnvUtf8(metask_env_variable, saved_metask) catch {};
+    }
+    resetForTest();
+    defer resetForTest();
+
+    try platform.paths.setEnvUtf8(env_variable, null);
+    try platform.paths.setEnvUtf8(sessions_env_variable, null);
+    try platform.paths.setEnvUtf8(metask_env_variable, null);
+    try platform.paths.setEnvUtf8("HOME", "/tmp/mc-pr3-fallback-home");
+
+    const initial = try resolveSessionsRoot();
+    try std.testing.expectEqualStrings("/tmp/mc-pr3-fallback-home/.metask/sessions", initial.path);
+    try std.testing.expectEqual(SessionRootSource.default_shared, initial.source);
+    try std.testing.expectEqualStrings("/tmp/mc-pr3-fallback-home/.metacodes", legacySessionsRoot().?);
+
+    const fb = try fallbackSessionsRootToStateRoot();
+    try std.testing.expectEqualStrings("/tmp/mc-pr3-fallback-home/.metacodes", fb.path);
+    try std.testing.expectEqual(SessionRootSource.state_root, fb.source);
+    try std.testing.expect(legacySessionsRoot() == null);
+    try std.testing.expectEqualStrings("/tmp/mc-pr3-fallback-home/.metacodes", (try resolveSessionsRoot()).path);
+    try adoptFlagOverrides("/tmp/mc-pr3-fallback-home/.metacodes", "/tmp/mc-pr3-fallback-home/.metacodes");
+    try std.testing.expectError(error.SessionsRootAlreadyResolved, adoptFlagOverrides("/tmp/mc-pr3-fallback-home/.metacodes", "/tmp/mc-pr3-fallback-home/.metask/sessions"));
+    try std.testing.expectEqualStrings("/tmp/mc-pr3-fallback-home/.metacodes", (try resolveSessionsRoot()).path);
+}
+
+test "Windows: unset default sessions root resolves to %USERPROFILE%\\.metask\\sessions while explicit state_dir stays state_root" {
+    if (!is_windows) return error.SkipZigTest;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const default_shared = try resolveSessionsFrom(.{
+        .state_inputs = .{ .home = "C:\\Users\\me\\" },
+    }, &buf);
+    try std.testing.expectEqualStrings("C:\\Users\\me\\.metask\\sessions", default_shared.path);
+    try std.testing.expectEqual(SessionRootSource.default_shared, default_shared.source);
+
+    const explicit_state = try resolveSessionsFrom(.{
+        .state_inputs = .{ .flag = "C:\\isolated", .home = "C:\\Users\\me" },
+    }, &buf);
+    try std.testing.expectEqualStrings("C:\\isolated", explicit_state.path);
+    try std.testing.expectEqual(SessionRootSource.state_root, explicit_state.source);
+}
+
+test "the shared root ignores what only metacodes reads, and each root says where it comes from" {
+    if (is_windows) return error.SkipZigTest;
+    const Case = struct {
+        inputs: SessionInputs,
+        shared: []const u8,
+        shared_origin: SessionsOrigin,
+        metacodes: []const u8,
+        metacodes_origin: SessionsOrigin,
+        legacy: ?[]const u8,
+    };
+    for ([_]Case{
+        .{ .inputs = .{ .state_inputs = .{ .home = "/h" } }, .shared = "/h/.metask/sessions", .shared_origin = .default_shared, .metacodes = "/h/.metask/sessions", .metacodes_origin = .default_shared, .legacy = "/h/.metacodes" },
+        .{ .inputs = .{ .metask_home = "/m", .state_inputs = .{ .home = "/h" } }, .shared = "/m/sessions", .shared_origin = .metask_home, .metacodes = "/m/sessions", .metacodes_origin = .metask_home, .legacy = "/h/.metacodes" },
+        .{ .inputs = .{ .metask_home = "/m", .state_inputs = .{ .env = "/state", .home = "/h" } }, .shared = "/m/sessions", .shared_origin = .metask_home, .metacodes = "/m/sessions", .metacodes_origin = .metask_home, .legacy = null },
+        .{ .inputs = .{ .env = "/own", .state_inputs = .{ .home = "/h" } }, .shared = "/h/.metask/sessions", .shared_origin = .default_shared, .metacodes = "/own", .metacodes_origin = .env, .legacy = null },
+        .{ .inputs = .{ .state_inputs = .{ .env = "/state", .home = "/h" } }, .shared = "/h/.metask/sessions", .shared_origin = .default_shared, .metacodes = "/state", .metacodes_origin = .state_env, .legacy = null },
+    }) |case| {
+        var buffers: Directories.Buffers = .{};
+        const found = Directories.resolveFrom(case.inputs, &buffers);
+        const shared = try found.shared;
+        const metacodes = try found.metacodes;
+        try std.testing.expectEqualStrings(case.shared, shared.path);
+        try std.testing.expectEqual(case.shared_origin, shared.origin);
+        try std.testing.expectEqualStrings(case.metacodes, metacodes.path);
+        try std.testing.expectEqual(case.metacodes_origin, metacodes.origin);
+        if (case.legacy) |legacy| try std.testing.expectEqualStrings(legacy, found.legacy_state.?) else try std.testing.expect(found.legacy_state == null);
+    }
+}
+
+test "an install record names the root only without a home, and one root that cannot be resolved leaves the other alone" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prefix = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "etc/metacodes");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = manifest_relative_path, .data = "{\"schema_version\":\"" ++ manifest_schema ++ "\",\"state_root\":\"state\"}" });
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = try std.fmt.bufPrint(&exe_buf, "{s}/bin/metacodes", .{prefix});
+    var buffers: Directories.Buffers = .{};
+    const installed = Directories.resolveFrom(.{ .state_inputs = .{ .exe_path = exe } }, &buffers);
+    try std.testing.expectError(error.NoStateRoot, installed.shared);
+    try std.testing.expectEqual(SessionsOrigin.state_install, (try installed.metacodes).origin);
+
+    var other: Directories.Buffers = .{};
+    const relative = Directories.resolveFrom(.{ .env = "relative", .state_inputs = .{ .home = "/h" } }, &other);
+    try std.testing.expectError(error.StateRootNotAbsolute, relative.metacodes);
+    try std.testing.expectEqualStrings("/h/.metask/sessions", (try relative.shared).path);
 }

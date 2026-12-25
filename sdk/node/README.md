@@ -37,7 +37,7 @@ path than the one `provider` and `openaiProtocol` select, such as
 Preview features default to disabled. `new Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
-`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 36.
+`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 39.
 
 Set `new Runtime({ progressUpdates: true })` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -77,7 +77,7 @@ async function continueConversation(cwd, stateDir, model) {
 ```
 
 Use an absolute existing directory for `cwd`. `resolveSessionId({ cwd, query })`
-looks up an ID prefix. `readMessages({ cwd, sessionId, offset, limit })` returns
+takes a whole ID or an exact title. `readMessages({ cwd, sessionId, offset, limit })` returns
 a page of messages, including each text block's `host_injected` flag. The
 default page starts at offset 0 and holds up to 100 messages.
 `importSession({ cwd, source, path })` reads an absolute file path and returns
@@ -88,7 +88,26 @@ a `bigint`. Structured refusals expose their wire error on `error.failure.error`
 an existing absolute directory. The result lists each file's size and masked-line
 count. Import its `transcript.jsonl` with `source: 'metacodes'` and an optional
 `reportId` to create a new session. Close a session before calling
-`deleteSession({ cwd, sessionId })`.
+`deleteSession({ cwd, sessionId, expectedContentId })`; the optional
+`expectedContentId` refuses the delete when the session changed since
+`readMessages` or `describe().transcript` reported that `content_id`.
+
+`listSessions` also takes `query`, `includeArchived` and the other filters of the
+ABI request, and `resolveSessionId({ cwd, latest: true })` finds the newest session.
+`renameSession({ cwd, sessionId, customTitle })` and
+`setArchived({ cwd, sessionId, archived })` change a saved session no process
+holds; an open one takes `session.renameSession(title)`.
+`migrateSessions({ sourceStateDir, dryRun })` copies the sessions of another state
+directory. `sessionOccupancy({ cwd, sessionIds })` reports who holds a session,
+`requestHandoff({ cwd, sessionId, action: 'request' })` asks the holder to let go,
+and the holder answers through `session.handoff({ action: 'poll', … })`.
+`describeDirectories()` names the shared sessions directory. The request and
+result fields are in [AGENTCORE_BINARY_ABI.md](https://github.com/zogien/agent/blob/main/doc/AGENTCORE_BINARY_ABI.md).
+
+Create a persisted Session with `autoTitle: true` to have it titled after its
+first answer; `extendedEvents` delivers `session_title_updated`. `syncGate: true`
+opens a saved session that cannot change until
+`session.handoff({ action: 'confirm_synced', content_id })`.
 
 ## Session configuration and input
 

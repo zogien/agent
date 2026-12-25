@@ -8,7 +8,12 @@ const { exportSnapshot, restoreSnapshot } = require('./checkpoint');
 const { addonPath, candidateLibraryPaths } = require('./location');
 const path = require('node:path');
 
-const ABI_REVISION = 36;
+const ABI_REVISION = 39;
+const AUTO_TITLE_DEFAULT = 0;
+const AUTO_TITLE_ON = 1;
+const AUTO_TITLE_OFF = 2;
+const SYNC_GATE_OFF = 0;
+const SYNC_GATE_ON = 1;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -136,6 +141,14 @@ function toJson(value, what) {
   const text = JSON.stringify(value ?? null);
   if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
   return text;
+}
+
+// A request object in the ABI's snake_case; nested keys and arrays included.
+function wireRequest(value) {
+  if (Array.isArray(value)) return value.map(wireRequest);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+    [key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`), wireRequest(item)]));
 }
 
 function decode(kind, json) {
@@ -521,37 +534,50 @@ class Runtime {
     if (!this._handle) throw new Error('runtime is closed');
     this._transcriptJobs++;
     try {
-      const result = await this._native[operation](this._handle, JSON.stringify(fields));
+      const result = await this._native[operation](this._handle, toJson(wireRequest(fields), `${operation} request`));
       if (result.status) {
         const error = new AgentCoreError(operation, result.status, result.statusName, result.diagnostic);
-        if (result.document) error.failure = JSON.parse(result.document);
+        if (result.document) error.failure = error.refusal = JSON.parse(result.document);
         throw error;
       }
       return projection ? decode(projection, result.document) : JSON.parse(result.document);
     } finally { this._transcriptJobs--; }
   }
 
-  async listSessions({ cwd }) {
-    return this.#transcript('listSessions', { cwd: stringField(cwd, 'cwd') }, 7);
+  async listSessions({ cwd, ...options }) {
+    return this.#transcript('listSessions', { ...options, cwd: stringField(cwd, 'cwd') }, 7);
   }
 
-  async resolveSessionId({ cwd, query }) {
-    return this.#transcript('resolveSessionId', { cwd: stringField(cwd, 'cwd'), query: stringField(query, 'query') }, 8);
+  async resolveSessionId({ cwd, query, ...options }) {
+    if (query !== undefined || !options.latest) options.query = stringField(query, 'query');
+    return this.#transcript('resolveSessionId', { ...options, cwd: stringField(cwd, 'cwd') }, 8);
   }
 
-  async readMessages({ cwd, sessionId, offset = 0, limit = 100 }) {
+  async readMessages({ cwd, sessionId, offset = 0, limit = 100, includeImageData }) {
     if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(limit))
       throw new TypeError('offset and limit must be safe integers');
     return this.#transcript('readMessages', {
-      cwd: stringField(cwd, 'cwd'), session_id: stringField(sessionId, 'sessionId'), offset, limit,
+      cwd: stringField(cwd, 'cwd'), session_id: stringField(sessionId, 'sessionId'), offset, limit, includeImageData,
     });
   }
 
-  async deleteSession({ cwd, sessionId }) {
+  async deleteSession({ cwd, sessionId, expectedContentId }) {
     return this.#transcript('deleteSession', {
-      cwd: stringField(cwd, 'cwd'), session_id: stringField(sessionId, 'sessionId'),
+      cwd: stringField(cwd, 'cwd'), session_id: stringField(sessionId, 'sessionId'), expectedContentId,
     });
   }
+
+  async renameSession(request) { return this.#transcript('renameSession', request); }
+
+  async setArchived(request) { return this.#transcript('setArchived', request); }
+
+  async migrateSessions(request) { return this.#transcript('migrateSessions', request); }
+
+  async sessionOccupancy(request) { return this.#transcript('sessionOccupancy', request, 7); }
+
+  async requestHandoff(request) { return this.#transcript('requestHandoff', request); }
+
+  async describeDirectories() { return this.#transcript('describeDirectories', {}); }
 
   async exportSession({ cwd, sessionId, destDir }) {
     return this.#transcript('exportSession', {
@@ -559,12 +585,14 @@ class Runtime {
     });
   }
 
-  async importSession({ cwd, source, path, reportId }) {
+  async importSession({ cwd, source, path, reportId, copyId }) {
     return this.#transcript('importSession', {
       cwd: stringField(cwd, 'cwd'), source: stringField(source, 'source'), path: stringField(path, 'path'),
-      report_id: reportId === undefined ? undefined : stringField(reportId, 'reportId'),
+      report_id: reportId === undefined ? undefined : stringField(reportId, 'reportId'), copyId,
     }, 8);
   }
+
+  async importProgress({ copyId }) { return this.#transcript('importProgress', { copyId: stringField(copyId, 'copyId') }); }
 
   async applyMcpConfiguration({ desiredRevision, servers }) {
     this._mcpJobs++;
@@ -656,8 +684,6 @@ class Runtime {
   connectConfigured(request) {
     return JSON.parse(this._native.runtimeConnectConfigured(this._handle, toJson(request, 'configured MCP request')));
   }
-
-
 }
 
 class Session {
@@ -737,9 +763,12 @@ class Session {
     const journal = ['ephemeral', 'durable_workspace'].indexOf(options.runJournalMode ?? 'ephemeral');
     if (journal < 0) throw new TypeError('invalid runJournalMode');
     if (readCheckpoint && options.promptProfile != null) throw new TypeError('restore uses the checkpoint prompt profile');
-    const { persistTranscript = false, savedSessionId = '', skillCatalog, skillPolicy } = options;
+    const { persistTranscript = false, savedSessionId = '', autoTitle, syncGate = false, skillCatalog, skillPolicy } = options;
     if (typeof persistTranscript !== 'boolean') throw new TypeError('persistTranscript must be a boolean');
-    if (readCheckpoint && (persistTranscript || savedSessionId))
+    if (autoTitle !== undefined && autoTitle !== null && typeof autoTitle !== 'boolean')
+      throw new TypeError('autoTitle must be a boolean');
+    if (typeof syncGate !== 'boolean') throw new TypeError('syncGate must be a boolean');
+    if (readCheckpoint && (persistTranscript || savedSessionId || autoTitle || syncGate))
       throw new TypeError('restore uses the checkpoint session');
     const bindSkills = skillCatalog !== undefined || skillPolicy !== undefined;
     const config = {
@@ -753,6 +782,8 @@ class Session {
       grants: bindSkills ? copyGrants(skillPolicy) : null,
       catalog: bindSkills ? runtime._catalogHandle(skillCatalog) : null,
       promptProfile: copyProfile(options.promptProfile),
+      autoTitleCode: autoTitle == null ? AUTO_TITLE_DEFAULT : autoTitle ? AUTO_TITLE_ON : AUTO_TITLE_OFF,
+      syncGateCode: syncGate ? SYNC_GATE_ON : SYNC_GATE_OFF,
       AgentCoreError, persistTranscript: Number(persistTranscript), savedSessionId: Buffer.from(stringField(savedSessionId, 'savedSessionId')),
       modelCapabilities: copyCapabilities(options.modelCapabilities),
       durableBudget: copyBudget(options.durableBudget),
@@ -1240,6 +1271,15 @@ class Session {
       }
       await new Promise(resolve => setTimeout(resolve, 1));
     }
+  }
+
+  renameSession(customTitle) {
+    if (typeof customTitle !== 'string') throw new TypeError('customTitle must be a string');
+    return JSON.parse(this._native.sessionRenameSession(this._handle, JSON.stringify({ custom_title: customTitle })));
+  }
+
+  handoff(request) {
+    return JSON.parse(this._native.sessionHandoff(this._handle, toJson(request, 'handoff request')));
   }
 
   setRunPolicy(policy) {

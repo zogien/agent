@@ -50,8 +50,8 @@ const WindowsO = struct {
     APPEND: bool = false,
     EXCL: bool = false,
     NOFOLLOW: bool = false,
-    /// `_O_NOINHERIT`: the handle is never inheritable, not even between the
-    /// open and a later `makeCloseOnExec`.
+    /// Accepted for the shared spelling. On Windows no handle opened here is
+    /// inheritable, with or without it (`windowsOflag`).
     CLOEXEC: bool = false,
 
     pub const AccessMode = enum(u2) { RDONLY = 0, WRONLY = 1, RDWR = 2 };
@@ -158,9 +158,10 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+const ERROR_DIRECTORY: u32 = 267;
 
 fn windowsOflag(flags: WindowsO) c_int {
-    var o: c_int = _O_BINARY;
+    var o: c_int = _O_BINARY | _O_NOINHERIT;
     o |= switch (flags.ACCMODE) {
         .RDONLY => _O_RDONLY,
         .WRONLY => _O_WRONLY,
@@ -170,7 +171,6 @@ fn windowsOflag(flags: WindowsO) c_int {
     if (flags.TRUNC) o |= _O_TRUNC;
     if (flags.APPEND) o |= _O_APPEND;
     if (flags.EXCL) o |= _O_EXCL;
-    if (flags.CLOEXEC) o |= _O_NOINHERIT;
     return o;
 }
 
@@ -192,6 +192,19 @@ pub fn openReadShared(path: [*:0]const u8) c_int {
         return openSharedWindows(path, GENERIC_READ, OPEN_EXISTING, _O_RDONLY);
     }
     return open(path, .{ .ACCMODE = .RDONLY }, 0);
+}
+
+pub fn openReadSharedNoFollow(path: [*:0]const u8) c_int {
+    if (is_windows) {
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(path), &wbuf) catch return -1;
+        if (windowsIsLink(wide)) {
+            setErrno(.LOOP);
+            return -1;
+        }
+        return openReadShared(path);
+    }
+    return open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
 }
 
 /// Create or truncate a private spool. Inherited writer handles must allow
@@ -360,9 +373,10 @@ pub fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*std.c.FILE {
         const wide = toWide(std.mem.span(path), &wbuf) catch return null;
         const mode_bytes = std.mem.span(mode);
         var wmode: [16:0]u16 = undefined;
-        if (mode_bytes.len >= wmode.len) return null;
+        if (mode_bytes.len + 1 >= wmode.len) return null;
         for (mode_bytes, 0..) |byte, index| wmode[index] = byte;
-        wmode[mode_bytes.len] = 0;
+        wmode[mode_bytes.len] = 'N';
+        wmode[mode_bytes.len + 1] = 0;
         return _wfopen(wide.ptr, @ptrCast(&wmode));
     } else {
         return std.c.fopen(path, mode);
@@ -403,6 +417,10 @@ pub fn lastErrno() c_int {
 /// errno 是否等于 `code`。整数比较,任何取值都不会触发枚举安全检查。
 pub fn lastErrnoIs(code: std.c.E) bool {
     return lastErrno() == @intFromEnum(code);
+}
+
+pub fn lastErrnoIsNoSpace() bool {
+    return lastErrnoIs(.NOSPC) or (if (comptime @hasField(std.c.E, "DQUOT")) lastErrnoIs(.DQUOT) else false);
 }
 
 /// `raw` 对应的 `std.c.E` 名;没命名的值返回 null(而不是 panic)。非穷举枚举(Linux)同样只认命名值。
@@ -492,11 +510,18 @@ pub fn fileInfo(fd: Fd) error{StatFailed}!FileInfo {
         .is_regular = (@as(u32, @intCast(st.mode)) & S_IFMT) == S_IFREG,
         .link_count = @intCast(st.nlink),
         .mode = @intCast(st.mode),
-        .device = @intCast(st.dev),
+        .device = deviceNumber(st.dev),
         .inode = @intCast(st.ino),
         .uid = @intCast(st.uid),
         .is_dir = (@as(u32, @intCast(st.mode)) & S_IFMT) == S_IFDIR,
         .modified_wall_ns = @as(i128, st.mtime().sec) * std.time.ns_per_s + st.mtime().nsec,
+    };
+}
+
+fn deviceNumber(dev: anytype) u64 {
+    return switch (@typeInfo(@TypeOf(dev)).int.signedness) {
+        .signed => @bitCast(@as(i64, dev)),
+        .unsigned => dev,
     };
 }
 
@@ -558,7 +583,7 @@ pub fn statFd(fd: Fd) !StatInfo {
     if (is_windows) {
         var st: Stat64 = undefined;
         if (_fstat64(fd, &st) != 0) return error.StatFailed;
-        return .{ .mtime_ns = @as(i128, st.st_mtime) * std.time.ns_per_s, .size = @intCast(st.st_size) };
+        return .{ .mtime_ns = windowsModifiedNs(fd) orelse @as(i128, st.st_mtime) * std.time.ns_per_s, .size = @intCast(st.st_size) };
     }
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
@@ -616,7 +641,7 @@ pub fn statPath(path: []const u8) !StatInfo {
         return .{ .mtime_ns = sec * std.time.ns_per_s + nsec, .size = stx.size };
     } else {
         // macOS arm64: std.c.stat 绑定缺失（private.stat 未声明）。改为 open + fstat。
-        const fd = open(path_z, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const fd = open(path_z, nonBlocking(.{ .ACCMODE = .RDONLY }), @as(std.c.mode_t, 0));
         if (fd < 0) return error.StatFailed;
         defer _ = close(fd);
         return statFd(fd);
@@ -648,19 +673,45 @@ pub fn makeCloseOnExec(fd: Fd) error{CloseOnExecFailed}!void {
 /// any content: a Windows byte-range lock is mandatory for its range, and a
 /// reader that finds the lock taken must still read what the file says.
 pub fn tryLockExclusive(fd: Fd) error{ WouldBlock, LockFailed }!void {
+    return tryLock(fd, .exclusive);
+}
+
+pub fn tryLockShared(fd: Fd) error{ WouldBlock, LockFailed }!void {
+    return tryLock(fd, .shared);
+}
+
+fn tryLock(fd: Fd, mode: enum { shared, exclusive }) error{ WouldBlock, LockFailed }!void {
     if (is_windows) {
         const raw = _get_osfhandle(fd);
         if (raw == -1) return error.LockFailed;
         var overlapped: Overlapped = .{ .OffsetHigh = lock_range_offset_high };
-        const flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+        const flags: u32 = LOCKFILE_FAIL_IMMEDIATELY | switch (mode) {
+            .shared => 0,
+            .exclusive => LOCKFILE_EXCLUSIVE_LOCK,
+        };
         if (LockFileEx(@ptrFromInt(@as(usize, @bitCast(raw))), flags, 0, 1, 0, &overlapped) == 0)
             return if (GetLastError() == ERROR_LOCK_VIOLATION) error.WouldBlock else error.LockFailed;
         return;
     }
-    while (std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) != 0) {
+    const operation: c_int = switch (mode) {
+        .shared => std.c.LOCK.SH,
+        .exclusive => std.c.LOCK.EX,
+    };
+    while (std.c.flock(fd, operation | std.c.LOCK.NB) != 0) {
         if (lastErrnoIs(.INTR)) continue;
         return if (lastErrnoIs(.AGAIN)) error.WouldBlock else error.LockFailed;
     }
+}
+
+pub fn unlock(fd: Fd) void {
+    if (is_windows) {
+        const raw = _get_osfhandle(fd);
+        if (raw == -1) return;
+        var overlapped: Overlapped = .{ .OffsetHigh = lock_range_offset_high };
+        _ = UnlockFileEx(@ptrFromInt(@as(usize, @bitCast(raw))), 0, 1, 0, &overlapped);
+        return;
+    }
+    while (std.c.flock(fd, std.c.LOCK.UN) != 0 and lastErrnoIs(.INTR)) {}
 }
 
 pub fn lockFirstByte(fd: Fd) error{LockFailed}!void {
@@ -695,6 +746,13 @@ extern "kernel32" fn LockFileEx(
     dwReserved: u32,
     nNumberOfBytesToLockLow: u32,
     nNumberOfBytesToLockHigh: u32,
+    lpOverlapped: *Overlapped,
+) callconv(.winapi) c_int;
+extern "kernel32" fn UnlockFileEx(
+    hFile: *anyopaque,
+    dwReserved: u32,
+    nNumberOfBytesToUnlockLow: u32,
+    nNumberOfBytesToUnlockHigh: u32,
     lpOverlapped: *Overlapped,
 ) callconv(.winapi) c_int;
 
@@ -733,6 +791,254 @@ pub fn openZ(path: []const u8, flags: O, mode: c_uint) error{OpenFailed}!Fd {
     const fd = open(@ptrCast(&pbuf), flags, mode);
     if (fd < 0) return error.OpenFailed;
     return fd;
+}
+
+pub const NoLinkOpenError = error{ OpenFailed, PathChanged };
+
+const darwin_nofollow_any: u32 = 0x20000000;
+
+pub fn openWithoutLinks(path: []const u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len == 0 or path.len >= pbuf.len) {
+        setErrno(.NAMETOOLONG);
+        return error.OpenFailed;
+    }
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&pbuf);
+    if (is_windows) {
+        return windowsOpenWithoutLinks(path, path_z, flags, mode);
+    } else if (builtin.os.tag == .linux) {
+        return linuxOpenWithoutLinks(pbuf[0..path.len :0], flags, mode);
+    } else {
+        var no_links = flags;
+        no_links.NOFOLLOW = false;
+        no_links.CLOEXEC = true;
+        const raw: u32 = @bitCast(no_links);
+        const fd = std.c.open(path_z, @bitCast(raw | darwin_nofollow_any), mode);
+        if (fd >= 0) return fd;
+        return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+    }
+}
+
+fn linuxOpenWithoutLinks(path: [:0]u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    if (path[0] != '/') {
+        setErrno(.INVAL);
+        return error.OpenFailed;
+    }
+    const dir_flags: O = .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    var dir = std.c.open("/", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (dir < 0) return error.OpenFailed;
+    defer _ = std.c.close(dir);
+    const base_start = (std.mem.lastIndexOfScalar(u8, path, '/') orelse 0) + 1;
+    if (base_start >= path.len) {
+        setErrno(.ISDIR);
+        return error.OpenFailed;
+    }
+    var start: usize = 1;
+    while (start < base_start) {
+        var end = start;
+        while (path[end] != '/') end += 1;
+        if (end > start) {
+            path[end] = 0;
+            const next = std.c.openat(dir, path[start..end :0].ptr, dir_flags, @as(std.c.mode_t, 0));
+            if (next < 0) {
+                const replaced_by_link = lastErrnoIs(.LOOP) or (lastErrnoIs(.NOTDIR) and linuxIsLinkAt(dir, path[start..end :0].ptr));
+                path[end] = '/';
+                if (replaced_by_link) {
+                    setErrno(.LOOP);
+                    return error.PathChanged;
+                }
+                return error.OpenFailed;
+            }
+            path[end] = '/';
+            _ = std.c.close(dir);
+            dir = next;
+        }
+        start = end + 1;
+    }
+    var final = flags;
+    final.NOFOLLOW = true;
+    final.CLOEXEC = true;
+    const fd = std.c.openat(dir, path[base_start..].ptr, final, mode);
+    if (fd >= 0) return fd;
+    return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+}
+
+fn linuxIsLinkAt(dir: Fd, name: [*:0]const u8) bool {
+    if (builtin.os.tag != .linux) return false;
+    var stx: std.os.linux.Statx = undefined;
+    const rc = std.os.linux.statx(dir, name, 0x100, std.os.linux.STATX.BASIC_STATS, &stx);
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    return (@as(u32, stx.mode) & S_IFMT) == S_IFLNK;
+}
+
+fn windowsOpenWithoutLinks(path: []const u8, path_z: [*:0]const u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    var deferred = flags;
+    deferred.TRUNC = false;
+    deferred.NOFOLLOW = true;
+    const fd = open(path_z, deferred, mode);
+    if (fd < 0) return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+    errdefer close(fd);
+    var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const final = windowsFdFinalPath(fd, volumeNameForm(path), &final_buf) orelse return error.OpenFailed;
+    if (!sameWindowsPath(final, path)) {
+        setErrno(.LOOP);
+        return error.PathChanged;
+    }
+    if (flags.TRUNC) setSize(fd, 0) catch return error.OpenFailed;
+    return fd;
+}
+
+fn windowsFdFinalPath(fd: Fd, form: VolumeNameForm, out: []u8) ?[]const u8 {
+    if (!is_windows) return null;
+    const raw = _get_osfhandle(fd);
+    if (raw == -1) return null;
+    const fetcher = HandleNames{ .handle = @ptrFromInt(@as(usize, @bitCast(raw))) };
+    if (builtin.is_test and volume_name_failures_for_test.contains(form)) return null;
+    const reported = fetcher.fetch(form, out) orelse return null;
+    return spellVolumeName(form, reported, out);
+}
+
+pub const VolumeNameForm = enum(u32) { dos = 0, guid = 1, nt = 2 };
+
+pub var volume_name_failures_for_test: std.EnumSet(VolumeNameForm) = .initEmpty();
+
+const verbatim_volume_prefix = "\\\\?\\Volume{";
+const nt_device_root = "\\\\?\\GLOBALROOT";
+
+pub fn volumeNameForm(path: []const u8) VolumeNameForm {
+    if (startsWithIgnoreCase(path, verbatim_volume_prefix)) return .guid;
+    if (startsWithIgnoreCase(path, nt_device_root ++ "\\")) return .nt;
+    return .dos;
+}
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+pub fn spellVolumeName(form: VolumeNameForm, reported: []const u8, out: []u8) ?[]const u8 {
+    switch (form) {
+        .dos => {
+            if (!std.mem.startsWith(u8, reported, verbatim_prefix)) return copyInto(out, 0, reported);
+            const rest = reported[verbatim_prefix.len..];
+            if (!startsWithIgnoreCase(rest, verbatim_unc_marker)) return copyInto(out, 0, rest);
+            const spelled = copyInto(out, 2, rest[verbatim_unc_marker.len..]) orelse return null;
+            out[0] = '\\';
+            out[1] = '\\';
+            return spelled;
+        },
+        .guid => return if (startsWithIgnoreCase(reported, verbatim_volume_prefix)) copyInto(out, 0, reported) else null,
+        .nt => {
+            if (reported.len == 0 or reported[0] != '\\') return null;
+            const spelled = copyInto(out, nt_device_root.len, reported) orelse return null;
+            @memcpy(out[0..nt_device_root.len], nt_device_root);
+            return spelled;
+        },
+    }
+}
+
+fn copyInto(out: []u8, offset: usize, text: []const u8) ?[]const u8 {
+    if (out.len < offset + text.len) return null;
+    const dest = out[offset..][0..text.len];
+    if (@intFromPtr(dest.ptr) <= @intFromPtr(text.ptr)) std.mem.copyForwards(u8, dest, text) else std.mem.copyBackwards(u8, dest, text);
+    return out[0 .. offset + text.len];
+}
+
+pub fn firstVolumeSpelling(fetcher: anytype, out: []u8) ?[]const u8 {
+    for ([_]VolumeNameForm{ .dos, .guid, .nt }) |form| {
+        if (builtin.is_test and volume_name_failures_for_test.contains(form)) continue;
+        const reported = fetcher.fetch(form, out) orelse continue;
+        if (spellVolumeName(form, reported, out)) |spelled| return spelled;
+    }
+    return null;
+}
+
+const HandleNames = struct {
+    handle: std.os.windows.HANDLE,
+
+    fn fetch(self: HandleNames, form: VolumeNameForm, out: []u8) ?[]const u8 {
+        if (!is_windows) return null;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const n = GetFinalPathNameByHandleW(self.handle, &wbuf, wbuf.len, @intFromEnum(form));
+        if (n == 0 or n >= wbuf.len) return null;
+        const plain = fromWide(wbuf[0..n], out) orelse return null;
+        return std.mem.span(plain);
+    }
+};
+
+pub fn fdFinalPath(fd: Fd, out: []u8) ?[]const u8 {
+    switch (builtin.os.tag) {
+        .windows => {
+            const raw = _get_osfhandle(fd);
+            if (raw == -1) return null;
+            return firstVolumeSpelling(HandleNames{ .handle = @ptrFromInt(@as(usize, @bitCast(raw))) }, out);
+        },
+        .macos, .ios, .tvos, .watchos, .visionos => {
+            if (out.len < 1024) return null;
+            if (std.c.fcntl(fd, std.c.F.GETPATH, out.ptr) == -1) return null;
+            return std.mem.sliceTo(out, 0);
+        },
+        .linux => {
+            var link_buf: [32]u8 = undefined;
+            const link = std.fmt.bufPrintZ(&link_buf, "/proc/self/fd/{d}", .{fd}) catch return null;
+            const count = std.c.readlink(link.ptr, out.ptr, out.len);
+            if (count <= 0 or @as(usize, @intCast(count)) >= out.len) return null;
+            return out[0..@intCast(count)];
+        },
+        else => return null,
+    }
+}
+
+test "fdFinalPath names the physical file an open descriptor refers to" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "opened.txt", .data = "x" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.joinZ(std.testing.allocator, &.{ root, "opened.txt" });
+    defer std.testing.allocator.free(path);
+    const fd = try openZ(path, .{ .ACCMODE = .RDONLY }, 0);
+    defer close(fd);
+    const expected_buf = try std.testing.allocator.alloc(u8, std.fs.max_path_bytes);
+    defer std.testing.allocator.free(expected_buf);
+    const expected = finalPathAnyVolume(path.ptr, expected_buf) orelse return error.SkipZigTest;
+    const got_buf = try std.testing.allocator.alloc(u8, std.fs.max_path_bytes);
+    defer std.testing.allocator.free(got_buf);
+    const got = fdFinalPath(fd, got_buf) orelse return error.SkipZigTest;
+    try std.testing.expectEqualStrings(expected, got);
+}
+
+pub fn finalPathAnyVolume(file_name: [*:0]const u8, resolved_name: []u8) ?[]const u8 {
+    if (is_windows) {
+        const win = std.os.windows;
+        var wbuf: [win.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(file_name), &wbuf) catch return null;
+        const handle = CreateFileW(wide.ptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null);
+        if (handle == win.INVALID_HANDLE_VALUE) return null;
+        defer win.CloseHandle(handle);
+        return firstVolumeSpelling(HandleNames{ .handle = handle }, resolved_name);
+    } else {
+        const resolved = std.c.realpath(file_name, resolved_name.ptr) orelse return null;
+        return std.mem.span(resolved);
+    }
+}
+
+fn sameWindowsPath(opened: []const u8, expected: []const u8) bool {
+    var opened_segments = std.mem.tokenizeAny(u8, opened, "/\\");
+    var expected_segments = std.mem.tokenizeAny(u8, expected, "/\\");
+    while (true) {
+        const got = opened_segments.next();
+        const want = expected_segments.next();
+        if (got == null or want == null) return got == null and want == null;
+        if (!std.ascii.eqlIgnoreCase(got.?, win32SegmentSpelling(want.?))) return false;
+    }
+}
+
+fn win32SegmentSpelling(segment: []const u8) []const u8 {
+    if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return segment;
+    const trimmed = std.mem.trimEnd(u8, segment, ". ");
+    return if (trimmed.len == 0) segment else trimmed;
 }
 
 /// `read` 的 error-union 包装:收编 `std.posix.read(fd, buf) catch …` 样板。返回读到字节
@@ -1199,6 +1505,36 @@ const posix_install = struct {
 
 pub const RenameNoReplaceError = error{ PathAlreadyExists, Unsupported, AccessDenied, RenameFailed };
 
+pub const RenameDirError = error{
+    PathAlreadyExists,
+    RetryableSharingError,
+    AccessDenied,
+    Unsupported,
+    RenameFailed,
+};
+
+pub fn renameDirNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameDirError!void {
+    if (is_windows) {
+        var fbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        var tbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const from_w = toWide(std.mem.span(from), &fbuf) catch return error.RenameFailed;
+        const to_w = toWide(std.mem.span(to), &tbuf) catch return error.RenameFailed;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        if (MoveFileExW(from_w.ptr, to_w.ptr, MOVEFILE_WRITE_THROUGH) != 0) return;
+        return switch (GetLastError()) {
+            80, 183 => error.PathAlreadyExists,
+            ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION => error.RetryableSharingError,
+            else => error.RenameFailed,
+        };
+    }
+    return renameNoReplace(from, to) catch |err| switch (err) {
+        error.PathAlreadyExists => error.PathAlreadyExists,
+        error.AccessDenied => error.AccessDenied,
+        error.Unsupported => error.Unsupported,
+        error.RenameFailed => error.RenameFailed,
+    };
+}
+
 pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceError!void {
     if (is_windows) {
         var fbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
@@ -1234,8 +1570,59 @@ pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceEr
     return error.Unsupported;
 }
 
+pub fn renameFresh(from: [*:0]const u8, to: [*:0]const u8) bool {
+    renameNoReplace(from, to) catch |err| switch (err) {
+        error.Unsupported => return renameReplace(from, to) == 0,
+        else => return false,
+    };
+    return true;
+}
+
 const darwin_rename = struct {
     extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
+};
+
+pub const CloneResult = union(enum) {
+    cloned: Fd,
+    already_exists,
+    unsupported,
+};
+
+pub fn cloneFileNoReplace(src_fd: Fd, to: [*:0]const u8, mode: c_uint) CloneResult {
+    if (builtin.os.tag.isDarwin()) {
+        var src_stat: std.c.Stat = undefined;
+        if (std.c.fstat(src_fd, &src_stat) != 0 or src_stat.flags != 0) return .unsupported;
+        const at_fdcwd: c_int = -2;
+        if (darwin_clone.fclonefileat(src_fd, at_fdcwd, to, 0) != 0) {
+            return if (lastErrnoIs(.EXIST)) .already_exists else .unsupported;
+        }
+        const fd = open(to, .{ .ACCMODE = .RDWR, .NOFOLLOW = true }, 0);
+        if (fd < 0) {
+            unlinkPath(to) catch {};
+            return .unsupported;
+        }
+        if (std.c.fchmod(fd, @intCast(mode)) != 0) {
+            close(fd);
+            unlinkPath(to) catch {};
+            return .unsupported;
+        }
+        return .{ .cloned = fd };
+    }
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const fd = open(to, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, mode);
+        if (fd < 0) return if (lastErrnoIs(.EXIST)) .already_exists else .unsupported;
+        const ficlone: u32 = 0x40049409;
+        if (linux.errno(linux.ioctl(fd, ficlone, @intCast(src_fd))) == .SUCCESS) return .{ .cloned = fd };
+        close(fd);
+        unlinkPath(to) catch {};
+        return .unsupported;
+    }
+    return .unsupported;
+}
+
+const darwin_clone = struct {
+    extern "c" fn fclonefileat(src_fd: c_int, dst_dir_fd: c_int, dst: [*:0]const u8, flags: u32) c_int;
 };
 
 test "renameNoReplace moves a file or a directory to a free name and never onto an existing one" {
@@ -1321,6 +1708,66 @@ test "openReadShared: a reader holding the file does not block renameReplace and
     try std.testing.expect(lastErrnoIs(.NOENT));
 }
 
+test "openReadSharedNoFollow: a held reader does not block renameReplace, and a symbolic link is refused" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const target = try std.fmt.allocPrintSentinel(allocator, "{s}/current", .{root}, 0);
+    defer allocator.free(target);
+    const staged = try std.fmt.allocPrintSentinel(allocator, "{s}/current.tmp", .{root}, 0);
+    defer allocator.free(staged);
+
+    try writeWholeFile(target, "old-bytes");
+    const reader = openReadSharedNoFollow(target.ptr);
+    try std.testing.expect(reader >= 0);
+    defer close(reader);
+    try writeWholeFile(staged, "new-bytes");
+    try std.testing.expectEqual(@as(c_int, 0), renameReplace(staged.ptr, target.ptr));
+    var buf: [32]u8 = undefined;
+    const n = read(reader, buf[0..]);
+    try std.testing.expectEqualStrings("old-bytes", buf[0..@intCast(n)]);
+
+    if (is_windows) return;
+    const link = try std.fmt.allocPrintSentinel(allocator, "{s}/link", .{root}, 0);
+    defer allocator.free(link);
+    try tmp.dir.symLink(std.testing.io, target, "link", .{});
+    try std.testing.expectEqual(@as(c_int, -1), openReadSharedNoFollow(link.ptr));
+    try std.testing.expect(lastErrnoIs(.LOOP));
+}
+
+test "tryLockShared: shared holders admit each other and exclude an exclusive one, and unlock frees the lock before the file is closed" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/shared.lock", .{root}, 0);
+    defer a.free(path);
+    const writer = open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o600);
+    try std.testing.expect(writer >= 0);
+    defer close(writer);
+    const first = openReadShared(path.ptr);
+    try std.testing.expect(first >= 0);
+    defer close(first);
+    const second = openReadShared(path.ptr);
+    try std.testing.expect(second >= 0);
+    defer close(second);
+
+    try tryLockShared(first);
+    try tryLockShared(second);
+    try std.testing.expectError(error.WouldBlock, tryLockExclusive(writer));
+    unlock(first);
+    try std.testing.expectError(error.WouldBlock, tryLockExclusive(writer));
+    unlock(second);
+    try tryLockExclusive(writer);
+    try std.testing.expectError(error.WouldBlock, tryLockShared(first));
+    unlock(writer);
+    try tryLockShared(first);
+}
+
 test "tryLockExclusive: one open file holds the lock until it is closed" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1368,6 +1815,23 @@ test "fileInfo reports when a file was last written, on the wall clock" {
     // After 2020-09-13 (1.6e18 ns), and in the order the files were written.
     try std.testing.expect(written_a > 1_600_000_000 * std.time.ns_per_s);
     try std.testing.expect(written_b >= written_a);
+}
+
+test "statFd and statPath report the same write time for one file, to the nanosecond" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/stamped", .{root_buffer[0..root_len]}, 0);
+    defer allocator.free(path);
+    try writeWholeFile(path, "stamped contents");
+    const fd = open(path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    defer close(fd);
+    const by_handle = try statFd(fd);
+    const by_path = try statPath(path);
+    try std.testing.expectEqual(by_path.mtime_ns, by_handle.mtime_ns);
+    try std.testing.expectEqual(by_path.size, by_handle.size);
 }
 
 test "Windows: a plain open reader (no FILE_SHARE_DELETE) does block renameReplace" {
@@ -1542,6 +2006,69 @@ pub fn presence(path: [*:0]const u8) Presence {
     return if (lastErrnoIs(.NOENT) or lastErrnoIs(.NOTDIR)) .absent else .unknown;
 }
 
+pub const WriteAccess = enum { granted, denied, unknown };
+
+pub const WriteUse = enum { add_entries, read_write_file };
+
+pub fn writeAccess(path: [*:0]const u8, use: WriteUse) WriteAccess {
+    if (is_windows) {
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(path), &wbuf) catch return .unknown;
+        const wanted: u32 = switch (use) {
+            .add_entries => FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+            .read_write_file => GENERIC_READ_WRITE,
+        };
+        const flags: u32 = if (use == .add_entries) FILE_FLAG_BACKUP_SEMANTICS else 0;
+        const handle = CreateFileW(wide.ptr, wanted, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, flags, null);
+        if (handle != std.os.windows.INVALID_HANDLE_VALUE) {
+            std.os.windows.CloseHandle(handle);
+            return .granted;
+        }
+        return switch (GetLastError()) {
+            5, 19 => .denied,
+            else => .unknown,
+        };
+    }
+    const wanted: c_uint = switch (use) {
+        .add_entries => std.c.W_OK | std.c.X_OK,
+        .read_write_file => std.c.R_OK | std.c.W_OK,
+    };
+    if (std.c.faccessat(std.c.AT.FDCWD, path, wanted, AT_EACCESS) == 0) return .granted;
+    return if (lastErrnoIs(.ACCES) or lastErrnoIs(.PERM) or lastErrnoIs(.ROFS)) .denied else .unknown;
+}
+const AT_EACCESS: c_uint = if (builtin.os.tag == .linux) 0x200 else std.c.AT.EACCESS;
+const FILE_ADD_FILE: u32 = 0x2;
+const FILE_ADD_SUBDIRECTORY: u32 = 0x4;
+const GENERIC_READ_WRITE: u32 = 0xC000_0000;
+
+test "writeAccess tells a place that refuses writing from one that allows it and one it cannot judge, and leaves both alone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "place");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "place/file", .data = "x" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&dir_buf, "{s}/place", .{root});
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.bufPrintZ(&file_buf, "{s}/place/file", .{root});
+    var gone_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const gone = try std.fmt.bufPrintZ(&gone_buf, "{s}/place/gone", .{root});
+    const before = try statNoFollow(file);
+    try std.testing.expectEqual(WriteAccess.granted, writeAccess(dir, .add_entries));
+    try std.testing.expectEqual(WriteAccess.granted, writeAccess(file, .read_write_file));
+    try std.testing.expectEqual(WriteAccess.unknown, writeAccess(gone, .read_write_file));
+    try std.testing.expectEqual(WriteAccess.unknown, writeAccess(gone, .add_entries));
+    try std.testing.expectEqual(Presence.absent, presence(gone));
+    try std.testing.expectEqual(before.modified_ns, (try statNoFollow(file)).modified_ns);
+    if (is_windows or std.c.geteuid() == 0) return;
+    try std.testing.expectEqual(@as(c_int, 0), chmod(file, 0o400));
+    try std.testing.expectEqual(WriteAccess.denied, writeAccess(file, .read_write_file));
+    try std.testing.expectEqual(@as(c_int, 0), chmod(dir, 0o500));
+    defer _ = chmod(dir, 0o700);
+    try std.testing.expectEqual(WriteAccess.denied, writeAccess(dir, .add_entries));
+}
+
 test "presence tells a path that is gone from one that cannot be looked up" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1609,6 +2136,156 @@ const S_IFMT: u32 = 0o170000;
 const S_IFSOCK: u32 = 0o140000;
 const S_IFLNK: u32 = 0o120000;
 const S_IFDIR: u32 = 0o040000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFBLK: u32 = 0o060000;
+const S_IFIFO: u32 = 0o010000;
+
+pub const SpecialFile = enum {
+    character_device,
+    block_device,
+    fifo,
+    socket,
+
+    pub fn label(self: SpecialFile) []const u8 {
+        return switch (self) {
+            .character_device => "character device",
+            .block_device => "block device",
+            .fifo => "FIFO",
+            .socket => "socket",
+        };
+    }
+};
+
+fn specialFileOfMode(mode: u32) ?SpecialFile {
+    return switch (mode & S_IFMT) {
+        S_IFCHR => .character_device,
+        S_IFBLK => .block_device,
+        S_IFIFO => .fifo,
+        S_IFSOCK => .socket,
+        else => null,
+    };
+}
+
+const FILE_TYPE_CHAR: u32 = 0x0002;
+const FILE_TYPE_PIPE: u32 = 0x0003;
+extern "kernel32" fn GetFileType(hFile: std.os.windows.HANDLE) callconv(.winapi) u32;
+
+pub fn specialFile(fd: Fd) ?SpecialFile {
+    if (is_windows) {
+        const raw = _get_osfhandle(fd);
+        if (raw == -1) return null;
+        return switch (GetFileType(@ptrFromInt(@as(usize, @bitCast(raw))))) {
+            FILE_TYPE_CHAR => .character_device,
+            FILE_TYPE_PIPE => .fifo,
+            else => null,
+        };
+    }
+    const info = fileInfo(fd) catch return null;
+    return specialFileOfMode(info.mode);
+}
+
+pub fn specialFileAt(path_z: [*:0]const u8) ?SpecialFile {
+    const mode = statMode(path_z, true) orelse return null;
+    return specialFileOfMode(mode);
+}
+
+pub fn nonBlocking(flags: O) O {
+    if (is_windows) return flags;
+    var with = flags;
+    with.NONBLOCK = true;
+    return with;
+}
+
+pub const Opened = union(enum) { file: Fd, special: SpecialFile };
+
+pub fn settleOpened(fd: Fd) Opened {
+    if (specialFile(fd)) |kind| {
+        close(fd);
+        return .{ .special = kind };
+    }
+    if (!is_windows) {
+        const current = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        const nonblock: c_int = @bitCast(@as(u32, @bitCast(O{ .NONBLOCK = true })));
+        if (current >= 0) _ = std.c.fcntl(fd, std.c.F.SETFL, current & ~nonblock);
+    }
+    return .{ .file = fd };
+}
+
+pub fn openForReading(path: []const u8) error{OpenFailed}!Opened {
+    const fd = openZ(path, nonBlocking(.{ .ACCMODE = .RDONLY }), 0) catch |err| {
+        const failed = lastErrno();
+        defer if (errnoTag(failed)) |tag| setErrno(tag);
+        var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (path.len >= pbuf.len) return err;
+        @memcpy(pbuf[0..path.len], path);
+        pbuf[path.len] = 0;
+        if (specialFileAt(@ptrCast(&pbuf))) |kind| return .{ .special = kind };
+        return err;
+    };
+    return settleOpened(fd);
+}
+
+test "openForReading names a device instead of opening it for reading, and opens a regular file" {
+    const device = if (is_windows) "NUL" else "/dev/null";
+    switch (try openForReading(device)) {
+        .file => |fd| {
+            close(fd);
+            return error.TestExpectedSpecialFile;
+        },
+        .special => |kind| try std.testing.expectEqual(SpecialFile.character_device, kind),
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "plain.txt", .data = "body" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "plain.txt" });
+    defer std.testing.allocator.free(path);
+    const fd = switch (try openForReading(path)) {
+        .file => |fd| fd,
+        .special => return error.TestExpectedRegularFile,
+    };
+    defer close(fd);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try readZ(fd, &buf));
+    if (!is_windows) {
+        const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        const nonblock: c_int = @bitCast(@as(u32, @bitCast(O{ .NONBLOCK = true })));
+        try std.testing.expectEqual(@as(c_int, 0), flags & nonblock);
+    }
+}
+
+test "openForReading returns at once for a FIFO that has no writer" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.joinZ(std.testing.allocator, &.{ root, "pipe" });
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqual(@as(c_int, 0), makeFifo(path.ptr, 0o600));
+    try std.testing.expectEqual(Opened{ .special = .fifo }, try openForReading(path));
+    try std.testing.expectEqual(@as(?SpecialFile, .fifo), specialFileAt(path.ptr));
+}
+
+test "openForReading names a socket that cannot be opened" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "s" });
+    defer std.testing.allocator.free(path);
+    var addr: std.c.sockaddr.un = .{ .family = std.c.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    if (path.len >= addr.path.len) return error.SkipZigTest;
+    @memcpy(addr.path[0..path.len], path);
+    const sock = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    try std.testing.expect(sock >= 0);
+    defer close(sock);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)));
+    try std.testing.expectEqual(Opened{ .special = .socket }, try openForReading(path));
+}
 
 /// Bounded lstat-style classification for pre-dispatch policy sensors. It
 /// distinguishes a proven absence from lookup failure so a caller may allow
@@ -1758,6 +2435,49 @@ pub const StatError = error{
     Unavailable,
 };
 
+pub fn statNoFollowByHandle(path_z: [*:0]const u8) StatError!PathStat {
+    if (!is_windows) return statNoFollow(path_z);
+    var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+    const wide = toWide(std.mem.span(path_z), &wbuf) catch return error.Unavailable;
+    const handle = CreateFileW(
+        wide.ptr,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        null,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | PIN_FLAG_OPEN_REPARSE_POINT,
+        null,
+    );
+    if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
+        const code = GetLastError();
+        return if (code == 2 or code == 3) error.NotFound else error.Unavailable;
+    }
+    defer std.os.windows.CloseHandle(handle);
+    var info: BY_HANDLE_FILE_INFORMATION = undefined;
+    if (GetFileInformationByHandle(handle, &info) == 0) return error.Unavailable;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return statNoFollow(path_z);
+    var basic: FileBasicInfo = undefined;
+    const file_basic_info_class: u32 = 0;
+    if (GetFileInformationByHandleEx(handle, file_basic_info_class, &basic, @sizeOf(FileBasicInfo)) == 0) return error.Unavailable;
+    return .{
+        .kind = if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) .directory else .regular,
+        .size = (@as(u64, info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+        .modified_ns = (@as(i128, basic.last_write_time) - 116_444_736_000_000_000) * 100,
+        .changed_ns = (@as(i128, basic.change_time) - 116_444_736_000_000_000) * 100,
+        .device = info.dwVolumeSerialNumber,
+        .inode = (@as(u64, info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+        .created_ns = (@as(i128, basic.creation_time) - 116_444_736_000_000_000) * 100,
+    };
+}
+
+const FileBasicInfo = extern struct {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
+};
+
 /// lstat-semantics observation of `path_z`. Windows reads the directory entry
 /// itself (`FindFirstFileW`), which describes a link rather than its target.
 pub fn statNoFollow(path_z: [*:0]const u8) StatError!PathStat {
@@ -1768,7 +2488,7 @@ pub fn statNoFollow(path_z: [*:0]const u8) StatError!PathStat {
         const handle = FindFirstFileW(wide.ptr, &data);
         if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
             const code = GetLastError();
-            return if (code == 2 or code == 3) error.NotFound else error.Unavailable;
+            return if (code == 2 or code == 3 or code == ERROR_DIRECTORY) error.NotFound else error.Unavailable;
         }
         _ = FindClose(handle);
         const is_link = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 and
@@ -1826,7 +2546,7 @@ pub fn statNoFollow(path_z: [*:0]const u8) StatError!PathStat {
         .size = @intCast(st.size),
         .modified_ns = @as(i128, st.mtime().sec) * std.time.ns_per_s + st.mtime().nsec,
         .changed_ns = @as(i128, st.ctime().sec) * std.time.ns_per_s + st.ctime().nsec,
-        .device = @intCast(st.dev),
+        .device = deviceNumber(st.dev),
         .inode = @intCast(st.ino),
     };
 }
@@ -1838,6 +2558,46 @@ fn posixKind(mode: u32) PathStat.Kind {
         S_IFLNK => .symlink,
         else => .other,
     };
+}
+
+extern "kernel32" fn GetHandleInformation(handle: *anyopaque, flags: *u32) callconv(.winapi) c_int;
+extern "c" fn _fileno(file: *std.c.FILE) c_int;
+
+fn expectNotInheritable(fd: Fd) !void {
+    const raw = _get_osfhandle(fd);
+    try std.testing.expect(raw != -1);
+    var flags: u32 = HANDLE_FLAG_INHERIT;
+    try std.testing.expect(GetHandleInformation(@ptrFromInt(@as(usize, @bitCast(raw))), &flags) != 0);
+    try std.testing.expectEqual(@as(u32, 0), flags & HANDLE_FLAG_INHERIT);
+}
+
+test "a file opened on Windows is not handed to programs started later, whichever way it is opened" {
+    if (!is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const path = try std.fs.path.joinZ(a, &.{ root, "opened.txt" });
+    defer a.free(path);
+    for ([_]O{
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        .{ .ACCMODE = .WRONLY, .APPEND = true },
+        .{ .ACCMODE = .RDWR, .NOFOLLOW = true },
+        .{ .ACCMODE = .RDONLY },
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+    }, 0..) |flags, index| {
+        errdefer std.debug.print("open {d}\n", .{index});
+        const fd = try openZ(path, flags, 0o600);
+        defer close(fd);
+        try expectNotInheritable(fd);
+    }
+    for ([_][*:0]const u8{ "w", "r", "rb", "a+" }) |mode| {
+        errdefer std.debug.print("fopen {s}\n", .{mode});
+        const file = fopen(path.ptr, mode) orelse return error.OpenFailed;
+        defer _ = std.c.fclose(file);
+        try expectNotInheritable(_fileno(file));
+    }
 }
 
 test "statNoFollow sees a rewrite and does not follow a symlink" {
@@ -1878,6 +2638,22 @@ test "statNoFollow sees a rewrite and does not follow a symlink" {
         defer allocator.free(link);
         if (std.c.symlink(file.ptr, link.ptr) != 0) return error.SymlinkFailed;
         try std.testing.expectEqual(PathStat.Kind.symlink, (try statNoFollow(link.ptr)).kind);
+    }
+}
+
+test "nothing is found below a regular file, whichever stat looks" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = "one" });
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    for ([_][]const u8{ "file/below", "file/below/deeper" }) |below| {
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, below }, 0);
+        defer allocator.free(path);
+        errdefer std.debug.print("path below a file: {s}\n", .{below});
+        try std.testing.expectError(error.NotFound, statNoFollow(path.ptr));
+        try std.testing.expectError(error.NotFound, statNoFollowByHandle(path.ptr));
     }
 }
 
@@ -2096,6 +2872,85 @@ test "open with NOFOLLOW refuses a symlink and reports ELOOP, not a stale errno"
     const fd = open(link.ptr, .{ .ACCMODE = .RDONLY }, 0);
     try std.testing.expect(fd >= 0);
     close(fd);
+}
+
+test "openWithoutLinks opens a plain path and refuses a link in any component" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/target.txt", .data = "keep" });
+    try @import("test_support.zig").symlinkOrSkip(tmp.dir, io, "real", "dir_link", .{ .is_directory = true });
+    try @import("test_support.zig").symlinkOrSkip(tmp.dir, io, "target.txt", "real/file_link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const sep = std.fs.path.sep_str;
+    const created = try std.mem.concat(a, u8, &.{ root, sep, "real", sep, "new.txt" });
+    defer a.free(created);
+    const through_dir = try std.mem.concat(a, u8, &.{ root, sep, "dir_link", sep, "target.txt" });
+    defer a.free(through_dir);
+    const through_file = try std.mem.concat(a, u8, &.{ root, sep, "real", sep, "file_link.txt" });
+    defer a.free(through_file);
+
+    const fd = try openWithoutLinks(created, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    try std.testing.expect(writeAll(fd, "new"));
+    close(fd);
+    try std.testing.expectError(error.PathChanged, openWithoutLinks(through_dir, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0));
+    try std.testing.expectError(error.PathChanged, openWithoutLinks(through_file, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0));
+    var keep_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(io, "real/target.txt", &keep_buf));
+}
+
+test "sameWindowsPath reads a trailing dot or space the way Win32 opens the name" {
+    try std.testing.expect(sameWindowsPath("C:\\some\\dir\\new.txt", "C:\\some\\dir\\new.txt."));
+    try std.testing.expect(sameWindowsPath("C:\\some\\dir\\new.txt", "c:/some/dir/NEW.TXT . "));
+    try std.testing.expect(sameWindowsPath("\\\\srv\\share\\a.txt", "\\\\srv\\share\\a.txt"));
+    try std.testing.expect(!sameWindowsPath("C:\\some\\dirnew.txt", "C:\\some\\dir\\new.txt"));
+    try std.testing.expect(!sameWindowsPath("C:\\other\\new.txt", "C:\\some\\new.txt"));
+}
+
+const FakeVolumeNames = struct {
+    fn fetch(_: FakeVolumeNames, form: VolumeNameForm, out: []u8) ?[]const u8 {
+        const reported: []const u8 = switch (form) {
+            .dos => "\\\\?\\C:\\work\\a.txt",
+            .guid => "\\\\?\\Volume{0a1b2c3d}\\work\\a.txt",
+            .nt => "\\Device\\HarddiskVolume3\\work\\a.txt",
+        };
+        if (out.len < reported.len) return null;
+        @memcpy(out[0..reported.len], reported);
+        return out[0..reported.len];
+    }
+};
+
+test "a final path falls back from the drive name to the volume GUID and then the device name" {
+    defer volume_name_failures_for_test = .initEmpty();
+    var out: [256]u8 = undefined;
+    volume_name_failures_for_test = .initEmpty();
+    try std.testing.expectEqualStrings("C:\\work\\a.txt", firstVolumeSpelling(FakeVolumeNames{}, &out).?);
+    volume_name_failures_for_test = .initMany(&.{.dos});
+    const guid = firstVolumeSpelling(FakeVolumeNames{}, &out).?;
+    try std.testing.expectEqualStrings("\\\\?\\Volume{0a1b2c3d}\\work\\a.txt", guid);
+    try std.testing.expectEqual(VolumeNameForm.guid, volumeNameForm(guid));
+    volume_name_failures_for_test = .initMany(&.{ .dos, .guid });
+    const device = firstVolumeSpelling(FakeVolumeNames{}, &out).?;
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\work\\a.txt", device);
+    try std.testing.expectEqual(VolumeNameForm.nt, volumeNameForm(device));
+    volume_name_failures_for_test = .initMany(&.{ .dos, .guid, .nt });
+    try std.testing.expect(firstVolumeSpelling(FakeVolumeNames{}, &out) == null);
+}
+
+test "a reported final path keeps its own spelling for each volume name form" {
+    var out: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("\\\\srv\\share\\a.txt", spellVolumeName(.dos, "\\\\?\\UNC\\srv\\share\\a.txt", &out).?);
+    try std.testing.expectEqualStrings("C:\\", spellVolumeName(.dos, "\\\\?\\C:\\", &out).?);
+    try std.testing.expect(spellVolumeName(.guid, "\\Device\\X\\a", &out) == null);
+    try std.testing.expect(spellVolumeName(.nt, "C:\\a", &out) == null);
+    try std.testing.expectEqual(VolumeNameForm.dos, volumeNameForm("C:\\work"));
+    var in_place: [64]u8 = undefined;
+    const reported = "\\Device\\HarddiskVolume3\\a";
+    @memcpy(in_place[0..reported.len], reported);
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\a", spellVolumeName(.nt, in_place[0..reported.len], &in_place).?);
 }
 
 test "plainWin32Path gives a verbatim drive or UNC path its plain spelling on every platform" {

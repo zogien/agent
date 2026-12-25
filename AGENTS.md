@@ -77,6 +77,22 @@ These rules apply to the entire repository.
   (`# shellcheck disable=...`, `# noqa`, `# type: ignore`) and shebangs. Leave
   existing comments alone unless the code they describe changes; then correct
   or delete them.
+- Every Run and every child agent loop takes the project rule gate by default.
+  A child loop passes the parent Run's `project_rule_gate`, `tool_observer`
+  and `execution_boundary`; one that cannot ever run under active rules is
+  listed with its reason in `scripts/tests/test_project_rules_gate_discipline.py`.
+  The Rust TUI asks every Run, whatever started it, for `project_rules` with
+  the durable journal (`zig build test:project-rules-gate` enforces both).
+- While the sandbox is on, a tool's file and process work runs inside it.
+  `packages/coding/src/tools/sandbox_routes.zig` says for every registered tool
+  where that work runs, and a tool without an entry does not compile. A
+  `confined` or `refused` entry needs a probe in
+  `tests/component/sandbox_routes_test.zig`. Build every host Git command with
+  `controller_git.argv`; one that walks a workspace goes through
+  `GitConfinement` (`packages/coding/src/sandbox/git_confinement.zig`). List a
+  new process start or direct file access in
+  `scripts/tests/test_sandbox_routes_discipline.py` with where it runs
+  (`zig build test:sandbox-routes` enforces it).
 - Preserve the kernel boundaries: plugins cannot replace the AgentLoop or bypass
   permission, sandbox, budget, formal verdicts, TinyKG admission, or artifact CAS.
 - Packages depend downward only. `layers.zon` declares the packages from the

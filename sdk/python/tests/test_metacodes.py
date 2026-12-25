@@ -547,8 +547,21 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(library.api.struct_size, 144)
 
     def test_revision_32_layouts_and_permission_mode_names(self) -> None:
-        self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
+        self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 88)
         self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
+        self.assertEqual(_native.SessionCreateConfig.auto_title_code.offset, 80)
+        self.assertEqual(_native.SessionCreateConfig.sync_gate_code.offset, 84)
+        self.assertEqual(ctypes.sizeof(_native.SessionControlApi), 192)
+        self.assertEqual(_native.SessionControlApi.rename_session.offset, 176)
+        self.assertEqual(_native.SessionControlApi.handoff.offset, 184)
+        self.assertEqual(ctypes.sizeof(_native.TranscriptApi), 104)
+        self.assertEqual(_native.TranscriptApi.rename_session.offset, 56)
+        self.assertEqual(_native.TranscriptApi.set_archived.offset, 64)
+        self.assertEqual(_native.TranscriptApi.migrate_sessions.offset, 72)
+        self.assertEqual(_native.TranscriptApi.session_occupancy.offset, 80)
+        self.assertEqual(_native.TranscriptApi.request_handoff.offset, 88)
+        self.assertEqual(_native.TranscriptApi.import_progress.offset, 96)
+        self.assertEqual(_native.RuntimeApi.describe_directories.offset, 40)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
@@ -559,7 +572,7 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(_native.RuntimeSettings.writer_product.offset, 104)
         self.assertEqual(_native.RuntimeSettings.sessions_dir.offset, 120)
         self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
-        self.assertEqual(_native.PREVIEW_ALL, 0x1F)
+        self.assertEqual(_native.PREVIEW_ALL, 0x7F)
         self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)
         self.assertEqual(metacodes.permission_mode_code("bypass"), 5)
         self.assertEqual(metacodes.permission_mode_code("prompt"), 1)
@@ -768,6 +781,53 @@ print(json.dumps(requests))
                 self.assertEqual(session.describe()["last_run_id"], 0)
                 self.assertEqual(provider.requests, [])
                 self.assertEqual(session.run("ordinary").text, "still usable")
+
+    def test_a_96_byte_transcript_table_has_no_import_progress_and_is_not_read_past_its_end(self):
+        library = _native.load()
+        self.assertEqual(library.api.transcript.contents.struct_size, 104)
+        self.assertIsNotNone(_native.optional_slot(library.api.transcript.contents, "import_progress"))
+
+        def tables(size):
+            api = _native.ApiV1.from_buffer_copy(library.api)
+            storage = ctypes.create_string_buffer(b"\xa5" * ctypes.sizeof(_native.TranscriptApi), ctypes.sizeof(_native.TranscriptApi))
+            ctypes.memmove(storage, library.api.transcript, 96)
+            table = _native.TranscriptApi.from_buffer(storage)
+            table.struct_size = size
+            api.transcript = ctypes.pointer(table)
+            return api
+
+        probe = _native.Library.__new__(_native.Library)
+        probe.path = library.path
+        probe.api = tables(96)
+        probe._validate()
+        self.assertIsNotNone(_native.optional_slot(probe.api.transcript.contents, "request_handoff"))
+        with metacodes.Runtime(tools=()) as runtime:
+            self.assertEqual(runtime.import_progress("nobody"), {"state": "none"})
+            with mock.patch.object(runtime._lib, "api", probe.api):
+                with self.assertRaisesRegex(RuntimeError, "import_progress is unavailable"):
+                    runtime.import_progress("nobody")
+        probe.api = tables(88)
+        with self.assertRaises(Exception):
+            probe._validate()
+
+    def test_a_refusal_that_is_not_json_does_not_hide_the_error(self):
+        library = _native.load()
+        for refusal, expected in ((b'{"error":"content_changed"}', {"error": "content_changed"}), (b"not json", None), (b"\xff", None), (b"", None)):
+            with self.subTest(refusal=refusal):
+                with self.assertRaises(metacodes.AgentCoreError) as raised:
+                    library.check("transcript.delete_session", 23, _native.OwnedBytes(), refusal)
+                self.assertEqual(raised.exception.status_name, "LOGICAL_SESSION_CONFLICT")
+                self.assertEqual(raised.exception.refusal, expected)
+
+    def test_directories_are_described_in_the_shape_of_the_fixture(self):
+        fixture = Path(__file__).resolve().parents[3] / "sdk/fixtures/agentcore-json-tables-v1.json"
+        expected = json.loads(fixture.read_text(encoding="utf-8"))["runtime_describe_directories"]
+        with metacodes.Runtime(tools=()) as runtime:
+            described = runtime.describe_directories()
+        self.assertEqual(described.keys(), expected.keys())
+        for name in ("shared_sessions_root", "metacodes_sessions_root", "metacodes_sessions_in_use"):
+            self.assertEqual(described[name].keys(), expected[name].keys())
+        self.assertIn(described["unmoved_legacy_sessions"], ("some", "none", "unknown"))
 
     def test_each_optional_session_tail_is_read_at_its_own_end_offset(self):
         library = _native.load()
@@ -990,17 +1050,22 @@ print(json.dumps(requests))
                 with self.subTest(fields=fields), self.assertRaises(ValueError):
                     self.session(runtime, provider, model_capabilities=[dict(model="mock-model", **fields)])
 
-    def test_local_context_window_block_reaches_the_host_without_a_request(self) -> None:
-        with MockProvider([]) as provider, metacodes.Runtime(tools=()) as runtime:
-            result = self.session(runtime, provider).run("x" * (800 * 1024))
-        self.assertEqual(provider.requests, [])
-        self.assertEqual(result.stop_reason, "api_error")
-        detail = result.model_error
-        self.assertIsInstance(detail, metacodes.ModelError)
+    def test_a_message_too_large_for_the_window_is_left_out_with_zero_attempts(self) -> None:
+        with MockProvider([("text", "small answer")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                left_out = session.run("h" * (1024 * 1024))
+                answered = session.run("small")
+        self.assertEqual(left_out.stop_reason, "api_error")
+        detail = left_out.model_error
         self.assertEqual(detail.category, "context_window")
-        self.assertEqual(detail.attempts, 1)
+        self.assertEqual(detail.code, "message_exceeds_context_window")
+        self.assertEqual(detail.attempts, 0)
         self.assertIsNone(detail.http_status)
-        self.assertIsNone(detail.request_id)
+        self.assertEqual(detail.retry, "not_retryable")
+        self.assertIn("K tokens", detail.message)
+        self.assertEqual(answered.stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 1)
 
     def test_a_stream_cut_after_thinking_is_sent_again_under_the_budget(self) -> None:
         # Issue #452: thinking, then the body ends with no stop reason.
@@ -1133,6 +1198,37 @@ print(json.dumps(requests))
         self.assertEqual(agents[0]["status"], "done")
         self.assertIn("host-ok", json.dumps(provider.requests[2]))
 
+    def test_close_waits_for_a_background_stream_tool_whose_write_is_aborted(self) -> None:
+        entered, release, seen = threading.Event(), threading.Event(), []
+
+        def spool(_arguments, sink):
+            context = metacodes.current_tool_context()
+            entered.set()
+            release.wait(10)
+            try:
+                sink.write("late")
+            except RuntimeError as error:
+                seen.append((context.job_id, str(error)))
+                raise
+
+        tool = metacodes.stream_tool("spool", "Write once released", {"type": "object"}, "text_utf8", spool)
+        script = [
+            ("tool", "Task", {"description": "spool", "prompt": "Spool", "run_in_background": True}),
+            ("tool", "spool", {}),
+            ("text", "done"),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=("Task",), host_tools=[tool]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                session.run("PARENT delegate", max_turns=1)
+                self.assertTrue(entered.wait(10))
+                job, = session.list_jobs()["agent"]
+                releaser = threading.Timer(0.3, release.set)
+                releaser.start()
+                session.close(timeout=10)
+                releaser.join()
+        self.assertEqual(seen, [(job["id"], "host sink aborted")])
+
     def test_background_host_tools_flag_off_hides_the_host_tool_from_the_sub_agent(self) -> None:
         @metacodes.tool(description="Echo a value.")
         def echo(_arguments):
@@ -1181,6 +1277,502 @@ print(json.dumps(requests))
                 session.close(timeout=10)
                 releaser.join()
                 self.assertTrue(release.is_set())
+
+    def run_child(self, body: str, timeout: float = 60) -> subprocess.CompletedProcess:
+        tests_dir = Path(__file__).resolve().parent
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+        source_path = "" if os.environ.get("METACODES_PY_SDK_TEST_INSTALLED") == "1" else f"sys.path.insert(0, {str(src_dir)!r})"
+        script = "\n".join([
+            "import gc, json, sys, threading, weakref",
+            source_path,
+            f"sys.path.insert(0, {str(tests_dir)!r})",
+            "import metacodes",
+            "from metacodes import _native",
+            "from mock_provider import MockProvider",
+            f"root = {str(self.root)!r}",
+            body,
+        ])
+        try:
+            return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as expired:
+            self.fail("the child did not finish within %ss (deadlock)\nstdout:\n%s\nstderr:\n%s" % (timeout, expired.stdout, expired.stderr))
+
+    CALLBACKS_CALL_BACK_DURING = """
+entered = threading.Event()
+noticed = threading.Event()
+returned = threading.Event()
+tool_done = threading.Event()
+box = {"listener": [], "tool": []}
+original_event = metacodes.Session._event
+
+def watched_event(self, ctx, run, view):
+    if not run and b"background_host_calls_closing" in _native.view_bytes(view):
+        noticed.set()
+    return original_event(self, ctx, run, view)
+
+metacodes.Session._event = watched_event
+
+def list_jobs(record):
+    try:
+        box["session"].list_jobs()
+        record.append("listed")
+    except RuntimeError as error:
+        record.append(str(error))
+
+def on_event(event):
+    tag = next(iter(event))
+    if tag == "background_host_calls_closing":
+        box["listener"].append(tag)
+    if not noticed.is_set():
+        return
+    list_jobs(box["listener"])
+
+@metacodes.tool(description="Waits until the call that stops it has returned, then lists the jobs.")
+def hold(_arguments):
+    entered.set()
+    noticed.wait(30)
+    returned.wait(120)
+    list_jobs(box["tool"])
+    tool_done.set()
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+with MockProvider(script) as provider:
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto", on_event=on_event)
+    box["session"] = session
+    session.run("PARENT delegate", max_turns=1)
+    assert entered.wait(30)
+    %s
+    returned.set()
+    assert tool_done.wait(30)
+    noticed_once = noticed.is_set()
+    runtime.close()
+print(json.dumps({"noticed": noticed_once, "listener": box["listener"], "tool": box["tool"]}))
+"""
+
+    def test_close_while_a_background_host_tool_and_the_listener_call_the_session(self) -> None:
+        child = self.run_child(self.CALLBACKS_CALL_BACK_DURING % "session.close()")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        outcome = json.loads(child.stdout.strip().splitlines()[-1])
+        self.assertTrue(outcome["noticed"])
+        self.assertNotIn("background_host_calls_closing", outcome["listener"])
+        self.assertEqual(outcome["tool"], ["the Session is closed"])
+
+    def test_stop_background_work_while_a_background_host_tool_and_the_listener_call_the_session(self) -> None:
+        child = self.run_child(self.CALLBACKS_CALL_BACK_DURING % "session.stop_background_work()")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        outcome = json.loads(child.stdout.strip().splitlines()[-1])
+        self.assertTrue(outcome["noticed"])
+        self.assertNotIn("background_host_calls_closing", outcome["listener"])
+        self.assertEqual(outcome["tool"], ["listed"])
+
+    def test_a_dropped_runtime_keeps_the_host_tool_a_background_job_calls_later(self) -> None:
+        child = self.run_child("""
+collected = threading.Event()
+called = threading.Event()
+
+@metacodes.tool(description="Echo a value.")
+def echo(_arguments):
+    called.set()
+    return "host-ok"
+
+def start(provider):
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[echo])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+    session.run("PARENT delegate", max_turns=1)
+
+script = [
+    ("tool", "Task", {"description": "echo", "prompt": "Echo one", "run_in_background": True}),
+    ("wait", collected, ("tool", "echo", {})),
+    ("echo",),
+]
+with MockProvider(script) as provider:
+    start(provider)
+    gc.collect()
+    collected.set()
+    print(json.dumps({"called": called.wait(30)}), flush=True)
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"called": True})
+
+    BLOCKED_BACKGROUND_TOOL = """
+entered = threading.Event()
+never = threading.Event()
+
+@metacodes.tool(description="Never returns.")
+def hold(_arguments):
+    entered.set()
+    never.wait(120)
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+provider = MockProvider(script).__enter__()
+runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+session.run("PARENT delegate", max_turns=1)
+assert entered.wait(30)
+"""
+
+    def test_exit_answers_a_blocked_background_host_tool_instead_of_waiting_for_it(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + 'print("exiting", flush=True)\n')
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(child.stdout.strip().splitlines()[-1], "exiting")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs os.fork")
+    def test_a_forked_child_exits_without_touching_the_parents_runtime(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + """
+import os
+sys.stdout.flush()
+pid = os.fork()
+if pid == 0:
+    sys.exit(0)
+_, status = os.waitpid(pid, 0)
+print(json.dumps({"child": status}), flush=True)
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"child": 0})
+
+    def test_close_waiting_for_a_call_restores_the_session_on_timeout_and_interrupt(self) -> None:
+        for interruption in ("timeout", "interrupt"):
+            with self.subTest(interruption=interruption):
+                self.close_waiting_for_a_call(interruption)
+
+    def close_waiting_for_a_call(self, interruption: str) -> None:
+        entered = threading.Event()
+        go = threading.Event()
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                library = session._lib
+                table = library.api.session_control.contents
+                caller = {}
+
+                def describe(*args):
+                    if threading.current_thread() is caller.get("thread"):
+                        entered.set()
+                        go.wait(30)
+                    return table.describe(*args)
+
+                class Interrupted(threading.Condition):
+                    def wait(self, timeout=None):
+                        raise KeyboardInterrupt
+
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+                session._lib.api.session_control.contents = mock.Mock(wraps=table, describe=describe)
+                caller["thread"] = threading.Thread(target=session.describe)
+                caller["thread"].start()
+                self.assertTrue(entered.wait(30))
+                if interruption == "timeout":
+                    with self.assertRaises(TimeoutError):
+                        session.close(timeout=0.2)
+                else:
+                    waiting = session._handle_idle
+                    session._handle_idle = Interrupted(session._handle_lock)
+                    with self.assertRaises(KeyboardInterrupt):
+                        session.close()
+                    session._handle_idle = waiting
+                self.assertEqual(session.describe()["last_run_id"], 0)
+                go.set()
+                caller["thread"].join(30)
+                session.close()
+                self.assertFalse(session._handle)
+
+    def test_handoff_calls_on_another_thread_return_before_close_destroys(self) -> None:
+        self.assertEqual(self.handoff_racing_close("session"), ["handoff", "session.destroy", "runtime.destroy"])
+        self.assertEqual(self.handoff_racing_close("runtime"), ["session.destroy", "request_handoff", "runtime.destroy"])
+
+    def handoff_racing_close(self, owner: str) -> list:
+        entered = threading.Event()
+        go = threading.Event()
+        closing = threading.Event()
+        order = []
+        answers = []
+
+        def held(name, real, handle_owner):
+            def call(*args):
+                entered.set()
+                go.wait(30)
+                if handle_owner + ".destroy" in order:
+                    order.append(name + " after destroy")
+                    return _native.STATUS_INVALID_STATE
+                status = real(*args)
+                order.append(name)
+                return status
+            return call
+
+        def destroying(name, real):
+            def destroy(*args):
+                order.append(name)
+                if name.startswith(owner):
+                    closing.set()
+                    if not go.is_set():
+                        go.wait(30)
+                        return _native.STATUS_BUSY
+                return real(*args)
+            return destroy
+
+        class Watched(threading.Condition):
+            def wait(self, timeout=None):
+                closing.set()
+                return super().wait(timeout)
+
+        with MockProvider([]) as provider:
+            runtime = metacodes.Runtime(tools=())
+            session = self.session(runtime, provider)
+            library = runtime._lib
+            api = library.api
+            probe = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+            probe.api.session.contents = mock.Mock(wraps=api.session.contents, destroy=destroying("session.destroy", api.session.contents.destroy))
+            probe.api.runtime.contents = mock.Mock(wraps=api.runtime.contents, destroy=destroying("runtime.destroy", api.runtime.contents.destroy))
+            request = {"cwd": str(self.root), "session_id": "11111111-1111-4111-8111-111111111111", "action": "request"}
+            if owner == "session":
+                target, call = session, lambda: session.handoff({"action": "poll"})
+                probe.api.session_control.contents = mock.Mock(
+                    wraps=api.session_control.contents, handoff=held("handoff", api.session_control.contents.handoff, owner),
+                )
+            else:
+                target, call = runtime, lambda: runtime.request_handoff(**request)
+                probe.api.transcript.contents = mock.Mock(
+                    wraps=api.transcript.contents, request_handoff=held("request_handoff", api.transcript.contents.request_handoff, owner),
+                )
+
+            def ask():
+                try:
+                    answers.append(call())
+                except RuntimeError as error:
+                    answers.append(error)
+
+            with mock.patch.object(_native, "optional_slot", getattr):
+                runtime._lib = session._lib = probe
+                if hasattr(target, "_handle_lock"):
+                    target._handle_idle = Watched(target._handle_lock)
+                caller = threading.Thread(target=ask)
+                caller.start()
+                self.assertTrue(entered.wait(30))
+                closer = threading.Thread(target=runtime.close, daemon=True)
+                closer.start()
+                self.assertTrue(closing.wait(30))
+                with self.assertRaisesRegex(RuntimeError, "is closing"):
+                    call()
+                go.set()
+                caller.join(30)
+                closer.join(30)
+                self.assertFalse(closer.is_alive())
+            self.assertEqual(len(answers), 1)
+            self.assertFalse(runtime._handle)
+        return order
+
+    def test_runtime_close_restores_the_runtime_when_a_call_outlasts_the_timeout(self) -> None:
+        entered = threading.Event()
+        go = threading.Event()
+        runtime = metacodes.Runtime(tools=())
+        library = runtime._lib
+        table = library.api.transcript.contents
+        caller = threading.Thread(target=lambda: runtime.list_sessions(**{"cwd": str(self.root)}))
+
+        def list_sessions(*args):
+            if threading.current_thread() is caller:
+                entered.set()
+                go.wait(30)
+            return table.list_sessions(*args)
+
+        runtime._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+        runtime._lib.api.transcript.contents = mock.Mock(wraps=table, list_sessions=list_sessions)
+        caller.start()
+        self.assertTrue(entered.wait(30))
+        with self.assertRaisesRegex(TimeoutError, "the Runtime stays open"):
+            runtime.close(timeout=0.2)
+        runtime.list_sessions(**{"cwd": str(self.root)})
+        with runtime._borrow_handle(), self.assertRaisesRegex(RuntimeError, "inside another call"):
+            runtime.close()
+        go.set()
+        caller.join(30)
+        runtime.close()
+        self.assertFalse(runtime._handle)
+
+    def test_a_refused_stop_background_work_leaves_the_closing_notice_of_the_admitted_one(self) -> None:
+        child = self.run_child("""
+import ctypes, os
+entered = threading.Event()
+noticed = threading.Event()
+release = threading.Event()
+answers = []
+ran = []
+make_execute = metacodes.Runtime._make_execute
+original_event = metacodes.Session._event
+
+def gated_make_execute(self, host_tool):
+    execute = make_execute(self, host_tool)
+
+    def gated(ctx, run, arguments, out):
+        entered.set()
+        release.wait(60)
+        status = execute(ctx, run, arguments, out)
+        answers.append([status, ctypes.string_at(out.contents.ptr, out.contents.len).decode("utf-8")])
+        return status
+    return gated
+
+def watched_event(self, ctx, run, view):
+    closing = not run and b"background_host_calls_closing" in _native.view_bytes(view)
+    status = original_event(self, ctx, run, view)
+    if closing:
+        noticed.set()
+    return status
+
+metacodes.Runtime._make_execute = gated_make_execute
+metacodes.Session._event = watched_event
+
+@metacodes.tool(description="Never returns.")
+def hold(_arguments):
+    ran.append(True)
+    threading.Event().wait(120)
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+with MockProvider(script) as provider:
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+    session.run("PARENT delegate", max_turns=1)
+    assert entered.wait(30)
+    stopper = threading.Thread(target=session.stop_background_work, daemon=True)
+    stopper.start()
+    assert noticed.wait(30)
+    try:
+        session.stop_background_work()
+        refused = None
+    except metacodes.AgentCoreError as error:
+        refused = error.status_name
+    release.set()
+    stopper.join(20)
+    print(json.dumps({"refused": refused, "answers": answers, "ran": ran, "stopped": not stopper.is_alive(), "left": len(runtime._closing_sessions)}), flush=True)
+    if stopper.is_alive():
+        os._exit(0)
+    runtime.close()
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(
+            json.loads(child.stdout.strip().splitlines()[-1]),
+            {"refused": "BUSY", "answers": [[_native.HOST_FAILED, "background jobs stopped"]], "ran": [], "stopped": True, "left": 0},
+        )
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_an_interrupt_during_destroy_does_not_destroy_the_session_twice(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + """
+import os, signal, time
+answer = metacodes.Runtime._close_host_calls
+
+def interrupt_then_answer(*args):
+    def later():
+        time.sleep(1)
+        os.kill(os.getpid(), signal.SIGINT)
+        answer(*args)
+    threading.Thread(target=later).start()
+
+metacodes.Runtime._close_host_calls = interrupt_then_answer
+interrupted = False
+try:
+    session.close()
+except KeyboardInterrupt:
+    interrupted = True
+print(json.dumps({"interrupted": interrupted, "open": bool(session._handle)}), flush=True)
+if session._handle:
+    os._exit(0)
+runtime.close()
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"interrupted": True, "open": False})
+
+    def test_submit_and_abort_on_another_thread_return_before_close_destroys(self) -> None:
+        for operation in ("submit", "abort"):
+            with self.subTest(operation=operation):
+                self.assertEqual(self.call_racing_close(operation), [operation, "destroy"])
+
+    def call_racing_close(self, operation: str) -> list:
+        in_tool = threading.Event()
+        entered = threading.Event()
+        go = threading.Event()
+        closing = threading.Event()
+        order = []
+        caller = {}
+
+        @metacodes.tool(description="Waits for the other thread's call.")
+        def hold(_arguments):
+            in_tool.set()
+            entered.wait(30)
+            return "held"
+
+        with MockProvider([("tool", "hold", {}), ("text", "done")]) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[hold]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                library = session._lib
+                table = library.api.session.contents
+
+                def held(name, real):
+                    def call(*args):
+                        if threading.current_thread() is not caller.get("thread"):
+                            return real(*args)
+                        entered.set()
+                        go.wait(30)
+                        if "destroy" in order:
+                            order.append(operation + " after destroy")
+                            return _native.STATUS_INVALID_STATE
+                        status = real(*args)
+                        order.append(operation)
+                        return status
+                    return call
+
+                def destroy(*args):
+                    order.append("destroy")
+                    closing.set()
+                    return table.destroy(*args)
+
+                class Watched(threading.Condition):
+                    def wait(self, timeout=None):
+                        closing.set()
+                        return super().wait(timeout)
+
+                session._handle_idle = Watched(session._handle_lock)
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check)
+                session._lib.api.session.contents = mock.Mock(
+                    wraps=table, submit_input=held("submit", table.submit_input), abort=held("abort", table.abort), destroy=destroy,
+                )
+                runner = threading.Thread(target=session.run, args=("go",))
+                runner.start()
+                self.assertTrue(in_tool.wait(30))
+
+                def call():
+                    try:
+                        if operation == "submit":
+                            session.submit("more")
+                        else:
+                            session.abort()
+                    except (RuntimeError, metacodes.AgentCoreError):
+                        pass
+
+                caller["thread"] = threading.Thread(target=call)
+                caller["thread"].start()
+                runner.join(30)
+                closer = threading.Thread(target=session.close)
+                closer.start()
+                self.assertTrue(closing.wait(30))
+                go.set()
+                caller["thread"].join(30)
+                closer.join(30)
+                self.assertFalse(closer.is_alive())
+        return order
 
     def test_builtin_read_tool_reads_the_workspace(self) -> None:
         (self.root / "notes.txt").write_text("the secret is 42\n", encoding="utf-8")
@@ -2104,7 +2696,8 @@ print(json.dumps(requests))
                 session = self.session(runtime, provider, on_ui_request=on_ui_request)
                 session.run("write three times")
         # AgentCore names Windows paths with forward slashes; compare as paths.
-        self.assertEqual([Path(target) for target in asked], [self.root / "a.txt", self.root / "b.txt"])
+        physical_root = Path(os.path.realpath(self.root))
+        self.assertEqual([Path(target) for target in asked], [physical_root / "a.txt", physical_root / "b.txt"])
         self.assertTrue((self.root / "a.txt").exists())
         self.assertTrue((self.root / "b.txt").exists())
 
@@ -2352,6 +2945,116 @@ print(json.dumps(requests))
             self.assertEqual(len(transcripts), 1)
             self.assertFalse((env_sessions / "projects").exists())
             self.assertFalse((state_dir / "projects").exists())
+
+    def test_rev37_transcript_and_session_rename_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="metacodes-py-rev37-") as raw_tmp:
+            tmp = Path(raw_tmp).resolve()
+            state_dir = tmp / "state"
+            sessions_dir = tmp / "sessions"
+            migrate_src = tmp / "legacy-src"
+            workspace = tmp / "workspace"
+            workspace.mkdir()
+            migrate_src.mkdir()
+
+            script = "\n".join([
+                "import os, sys",
+                "from pathlib import Path",
+                "if os.environ.get('METACODES_PY_SDK_TEST_INSTALLED') != '1':",
+                f"    sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})",
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+                "import metacodes",
+                "from mock_provider import MockProvider",
+                "assert metacodes.ABI_REVISION == 39",
+                "sessions_dir = Path(os.environ['TEST_SESSIONS'])",
+                "migrate_src = os.environ['TEST_MIGRATE_SRC']",
+                "workspace = os.environ['TEST_WORKSPACE']",
+                "events = []",
+                "with MockProvider([('text', 'hello persisted')]) as provider:",
+                "    with metacodes.Runtime(tools=(), sessions_dir=sessions_dir) as runtime:",
+                "        session = runtime.session(",
+                "            'mock-model',",
+                "            base_url=provider.base_url,",
+                "            api_key='test-key',",
+                "            workspace=workspace,",
+                "            persist_transcript=True,",
+                "            auto_title=False,",
+                "            extended_events=True,",
+                "            on_event=events.append,",
+                "        )",
+                "        result = session.run('initial user prompt')",
+                "        assert result.transcript_outcome == 'written'",
+                "        sid = session.describe()['session_id']",
+                "        renamed = session.rename_session('Active Renamed Title')",
+                "        assert renamed['session_id'] == sid",
+                "        assert renamed['title'] == 'Active Renamed Title'",
+                "        assert renamed['custom_title'] == 'Active Renamed Title'",
+                "        assert renamed['title_source'] == 'user'",
+                "        assert renamed['display_label'] == 'Active Renamed Title'",
+                "        session.poll_events()",
+                "        title_events = [e['session_title_updated'] for e in events if 'session_title_updated' in e]",
+                "        assert len(title_events) == 1",
+                "        assert title_events[0]['session_id'] == sid",
+                "        assert title_events[0]['title'] == 'Active Renamed Title'",
+                "        assert title_events[0]['title_source'] == 'user'",
+                "        assert 'usage' not in title_events[0]",
+                "        try:",
+                "            runtime.rename_session(**{'cwd': workspace, 'session_id': sid, 'custom_title': 'Conflict'})",
+                "            raise AssertionError('inactive rename of active session must conflict')",
+                "        except metacodes.AgentCoreError as err:",
+                "            assert err.status_name == 'LOGICAL_SESSION_CONFLICT', err",
+                "            assert err.refusal['error'] == 'session_open', err.refusal",
+                "        version = session.describe()['transcript']",
+                "        session.close()",
+                "        listed = runtime.list_sessions(**{'cwd': workspace, 'query': 'Active Renamed'})",
+                "        assert len(listed['sessions']) == 1",
+                "        entry = listed['sessions'][0]",
+                "        assert entry['session_id'] == sid",
+                "        assert entry['display_label'] == 'Active Renamed Title'",
+                "        assert entry['title_source'] == 'user'",
+                "        assert entry['archived'] is False",
+                "        resolved = runtime.resolve_session_id(**{'cwd': workspace, 'latest': True})",
+                "        assert resolved['session_id'] == sid",
+                "        cleared = runtime.rename_session(**{'cwd': workspace, 'session_id': sid, 'custom_title': ''})",
+                "        assert cleared['custom_title'] == ''",
+                "        assert cleared['title'] == 'initial user prompt'",
+                "        assert cleared['title_source'] == 'guess'",
+                "        arch = runtime.set_archived(**{'cwd': workspace, 'session_id': sid, 'archived': True})",
+                "        assert arch == {'session_id': sid, 'archived': True}",
+                "        assert runtime.list_sessions(**{'cwd': workspace})['sessions'] == []",
+                "        assert len(runtime.list_sessions(**{'cwd': workspace, 'include_archived': True})['sessions']) == 1",
+                "        unarch = runtime.set_archived(**{'cwd': workspace, 'session_id': sid, 'archived': False})",
+                "        assert unarch['archived'] is False",
+                "        migrated = runtime.migrate_sessions(**{'source_state_dir': migrate_src, 'dry_run': True})",
+                "        assert migrated['outcome'] == 'completed'",
+                "        assert migrated['migrated'] == []",
+                "        assert migrated['failed'] == []",
+                "        content_id = version['content_id']",
+                "        named = {'cwd': workspace, 'session_id': sid}",
+                "        def refused(expected):",
+                "            try:",
+                "                runtime.delete_session(**{**named, 'expected_content_id': expected})",
+                "            except metacodes.AgentCoreError as err:",
+                "                return err.status_name, err.refusal['error']",
+                "            raise AssertionError('the delete must be refused')",
+                "        assert refused('none') == ('LOGICAL_SESSION_CONFLICT', 'content_changed'), refused('none')",
+                "        assert refused('newest') == ('INVALID_ARGUMENT', 'invalid_content_id'), refused('newest')",
+                "        assert runtime.delete_session(**{**named, 'expected_content_id': content_id}) == {'session_id': sid, 'deleted': True}",
+                "        assert runtime.list_sessions(**{'cwd': workspace})['sessions'] == []",
+            ])
+            env = os.environ.copy()
+            env["METACODES_HOME"] = str(state_dir)
+            env["TEST_SESSIONS"] = str(sessions_dir)
+            env["TEST_MIGRATE_SRC"] = str(migrate_src)
+            env["TEST_WORKSPACE"] = str(workspace)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

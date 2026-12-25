@@ -71,7 +71,7 @@ pub const DEFAULT_BEDROCK_BASE = "https://bedrock-runtime.us-east-1.amazonaws.co
 /// How a replayable reasoning block starts: the Converse content block, as the
 /// stream wrote it into a `reasoning_item`. Anything else in a `reasoning_item`
 /// (an OpenAI Responses item, say) is not this wire's and is never sent.
-pub const REASONING_ITEM_PREFIX = "{\"reasoningContent\":";
+pub const REASONING_ITEM_PREFIX = @import("request.zig").reasoning_item.BEDROCK_PREFIX;
 
 pub const BedrockClient = struct {
     allocator: std.mem.Allocator,
@@ -282,9 +282,12 @@ pub const BedrockClient = struct {
         // for the next one.
         const placeholder_ids = try report.placeholder_ids.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(placeholder_ids);
+        model_error.noteReplayed(report.replayed());
         while (true) {
             var retry_hint = client_mod.RetryHint{};
-            if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |handle| {
+            if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |opened| {
+                var handle = opened;
+                handle.signed_thinking_sent = report.signed_thinking_sent;
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -628,6 +631,7 @@ fn serializeContent(
             if (!std.mem.eql(u8, item.model, req.model)) continue;
             if (!std.mem.startsWith(u8, item.json, REASONING_ITEM_PREFIX)) continue;
             try out.appendSlice(allocator, item.json);
+            report.signed_thinking_sent = true;
             try out.append(allocator, ',');
         },
         .text => |t| {
@@ -928,8 +932,16 @@ const BedrockStream = struct {
                 break;
             };
         } else if (std.mem.eql(u8, event_type, "messageStop")) {
+            const raw_reason = stringField(payload, "stopReason") orelse "";
             self.stop_reported = true;
-            self.last_stop = mapStopReason(stringField(payload, "stopReason") orelse "");
+            self.last_stop = mapStopReason(raw_reason);
+            if (self.last_stop.isAbnormalTerminal()) {
+                model_error.noteAbnormalStop(
+                    if (self.last_stop == .context_window_exceeded) .context_window else .unknown,
+                    raw_reason,
+                    "",
+                );
+            }
         } else if (std.mem.eql(u8, event_type, "metadata")) {
             const usage = objectField(payload, "usage") orelse return;
             self.usage_reports.record(.{
@@ -1044,7 +1056,8 @@ fn intField(object: std.json.ObjectMap, name: []const u8) u64 {
 }
 
 /// Converse stop reasons. A guardrail or content filter stopped the answer on
-/// purpose: that is a refusal, not a truncation.
+/// purpose: that is a refusal/filter, not a truncation; context-window exhaustion
+/// is a window limit, not `inferenceConfig.maxTokens`.
 pub fn mapStopReason(reason: []const u8) StopReason {
     const table = [_]struct { []const u8, StopReason }{
         .{ "end_turn", .end_turn },
@@ -1052,8 +1065,10 @@ pub fn mapStopReason(reason: []const u8) StopReason {
         .{ "max_tokens", .max_tokens },
         .{ "stop_sequence", .stop_sequence },
         .{ "guardrail_intervened", .refusal },
-        .{ "content_filtered", .refusal },
-        .{ "model_context_window_exceeded", .max_tokens },
+        .{ "content_filtered", .content_filtered },
+        .{ "malformed_tool_use", .malformed_tool_call },
+        .{ "malformed_model_output", .malformed_output },
+        .{ "model_context_window_exceeded", .context_window_exceeded },
     };
     for (table) |row| if (std.mem.eql(u8, reason, row[0])) return row[1];
     return .unknown;
@@ -1254,7 +1269,10 @@ test "Converse body: a non-vision tool image becomes a placeholder and is report
 test "Converse stop reasons map onto the neutral set" {
     try testing.expectEqual(StopReason.tool_use, mapStopReason("tool_use"));
     try testing.expectEqual(StopReason.refusal, mapStopReason("guardrail_intervened"));
-    try testing.expectEqual(StopReason.max_tokens, mapStopReason("model_context_window_exceeded"));
+    try testing.expectEqual(StopReason.content_filtered, mapStopReason("content_filtered"));
+    try testing.expectEqual(StopReason.context_window_exceeded, mapStopReason("model_context_window_exceeded"));
+    try testing.expectEqual(StopReason.malformed_tool_call, mapStopReason("malformed_tool_use"));
+    try testing.expectEqual(StopReason.malformed_output, mapStopReason("malformed_model_output"));
     try testing.expectEqual(StopReason.unknown, mapStopReason("something_new"));
 }
 

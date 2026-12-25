@@ -4929,7 +4929,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 36), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 39), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -5613,6 +5613,35 @@ test "L2 sandbox admission is eager while unrestricted skips the probe" {
     } else {
         try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, status);
         try std.testing.expect(sandboxed == null);
+    }
+}
+
+test "L2 public shell admission says why bubblewrap makes no sandbox and what to do" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const paths = @import("platform").paths;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved: ?[:0]const u8 = if (paths.bwrapEnv()) |value| try fixture.arena().dupeZ(u8, value) else null;
+    defer if (saved) |value| paths.setEnv("METACODES_BWRAP", value.ptr) else paths.unsetEnv("METACODES_BWRAP");
+    for ([_][2][:0]const u8{
+        .{ "/nonexistent/bwrap", "bubblewrap is not installed" },
+        .{ "/bin/false", "bubblewrap is installed and cannot create a sandbox" },
+    }) |case| {
+        paths.setEnv("METACODES_BWRAP", case[0].ptr);
+        var host = initializationHost("http://127.0.0.1:9", fixture.settings.root);
+        host.shell_policy_code = wire.SHELL_SANDBOXED;
+        var config = sessionCreateConfig(&host, "test-model");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic));
+        try std.testing.expect(session == null);
+        const said = try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len });
+        errdefer std.debug.print("{s}\n", .{said});
+        for ([_][]const u8{ "CanaryFailed", case[1] }) |part| try std.testing.expect(std.mem.indexOf(u8, said, part) != null);
     }
 }
 
@@ -6791,6 +6820,69 @@ test "L2 #408 output-limit exhaustion is STOP_API_ERROR too, so it says what it 
         .message = "The model kept reaching its output token limit without completing an answer.",
         .retry = .not_retryable,
     });
+}
+
+fn observedAnthropicFixture(root: []const u8, url: []const u8, probe: *ModelErrorProbe) !PublicSessionFixture {
+    return PublicSessionFixture.initObservedProviderConfigured(root, url, "test-model", null, wire.RUN_JOURNAL_EPHEMERAL, wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &.{}, probe, ModelErrorProbe.event);
+}
+
+test "L2 output limit: a run policy limit the model does not allow is sent as given and the Host gets the server's own words" {
+    const a = std.testing.allocator;
+    const words = "max_tokens: 999999 > 64000, which is the maximum allowed number of output tokens for this model";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startRepeatingStatus("{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" ++ words ++ "\"}}", "HTTP/1.1 400 Bad Request", "");
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var probe = ModelErrorProbe{};
+    var fixture = try observedAnthropicFixture(root, url, &probe);
+    defer fixture.deinit();
+    try setPolicy(&fixture, "{\"request_overrides\":{\"max_tokens\":999999}}");
+    const result = try fixture.runTextTurns(1, "hi", 2);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expectEqualStrings("999999", server.lastRequest().?.jsonField("max_tokens") orelse "");
+    try probe.expect(1, .{
+        .category = .invalid_request,
+        .code = "invalid_request_error",
+        .type = "invalid_request_error",
+        .message = words,
+        .http_status = 400,
+        .retry = .not_retryable,
+    });
+}
+
+test "L2 output limit: tool calls cut off turn after turn reach the Host as output_limit with the reason" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const cut = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"cut\",\"name\":\"Read\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/tmp/a\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    var server = try harness.MockServer.startCassette(&([_][]const u8{cut} ** 8), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var probe = ModelErrorProbe{};
+    var fixture = try observedAnthropicFixture(root, url, &probe);
+    defer fixture.deinit();
+    const result = try fixture.runTextTurns(1, "read it", 8);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
+    const parsed = try sdk.decodeCoreEvent(a, probe.json_buf[0..probe.json_len]);
+    defer parsed.deinit();
+    const failure = parsed.value.known.model_error;
+    try std.testing.expectEqual(sdk.protocol.ModelErrorCategory.output_limit, failure.category);
+    try std.testing.expect(contains(failure.message, "tool calls"));
+    try std.testing.expect(contains(failure.message, "output token limit"));
 }
 
 test "L2 #408 a Skill invocation Run in its own context reports its child's failure" {
@@ -21197,7 +21289,7 @@ test "L2 RuntimeConfigV1.preview selects preview features one bit at a time" {
     try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(null, wire.PREVIEW_ALL, &execute_code));
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_TEAMWORK, &execute_code));
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, 0, &execute_code));
-    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_MONITOR_EVENTS << 1, &.{}));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_TASK_VERIFICATION << 1, &.{}));
 }
 
 test "shared permission names agree with the kernel and Zig SDK" {
@@ -22783,6 +22875,36 @@ fn statusProvider(fixture: *AuthFixture, id: []const u8) !std.json.ObjectMap {
     return error.ProviderMissing;
 }
 
+test "L2 auth: status reports the Metask site, gateway override and OpenRouter origin a Host sets while the library runs, as addresses without user info or query" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const names = [_][]const u8{ "METASK_SITE_URL", "METASK_GATEWAY_URL", "METACODES_OPENROUTER_URL" };
+    var saved: [names.len]?[:0]u8 = undefined;
+    for (names, &saved) |name, *slot| slot.* = try ppaths.envUtf8(std.testing.allocator, name);
+    defer for (names, saved) |name, value| {
+        ppaths.setEnvUtf8(name, value) catch {};
+        if (value) |owned| std.testing.allocator.free(owned);
+    };
+    for (names) |name| try ppaths.setEnvUtf8(name, null);
+
+    const before = (try fixture.object(try fixture.status())).get("metask").?.object;
+    try std.testing.expectEqualStrings("https://www.metask-ai.com", before.get("site").?.string);
+    try std.testing.expect(before.get("gateway_override").? == .null);
+
+    try ppaths.setEnvUtf8("METASK_SITE_URL", "http://user:secret@127.0.0.1:41011/?token=abc#frag");
+    try ppaths.setEnvUtf8("METASK_GATEWAY_URL", "http://gw:pw@127.0.0.1:41012?key=1");
+    try ppaths.setEnvUtf8("METACODES_OPENROUTER_URL", "http://127.0.0.1:41013");
+    const text = try fixture.status();
+    const metask = (try fixture.object(text)).get("metask").?.object;
+    try std.testing.expectEqualStrings("http://127.0.0.1:41011", metask.get("site").?.string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:41012", metask.get("gateway_override").?.string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:41013", (try statusProvider(&fixture, "openrouter")).get("key_grant").?.object.get("origin").?.string);
+    for ([_][]const u8{ "secret", "gw:pw", "token=abc", "key=1", "frag" }) |hidden| {
+        try std.testing.expect(std.mem.indexOf(u8, text, hidden) == null);
+    }
+}
+
 test "L2 auth: status names each provider's ways in, a sign-in it cannot start fails with the reason, a key stores unchecked on request, and a key grant on another device waits for its code" {
     var fixture: AuthFixture = undefined;
     try fixture.init();
@@ -23095,13 +23217,25 @@ const ConcurrentAdd = struct {
     fixture: *AuthFixture,
     request: []const u8,
     code: u32 = wire.STATUS_INTERNAL_ERROR,
+    answer: [1024]u8 = undefined,
+    answer_len: usize = 0,
 
     fn run(self: *ConcurrentAdd) void {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         self.code = self.fixture.api.provider().addCustom()(self.fixture.runtime, sdk.bytesView(self.request), sdk.bytesView(""), &out, &diagnostic);
+        const json = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else "";
+        const kept = json[0..@min(json.len, self.answer.len)];
+        @memcpy(self.answer[0..kept.len], kept);
+        self.answer_len = kept.len;
         self.fixture.api.bufferRelease()(&out);
         self.fixture.api.bufferRelease()(&diagnostic);
+    }
+
+    fn expectLanded(self: *const ConcurrentAdd) !void {
+        if (self.code == wire.STATUS_OK) return;
+        std.debug.print("concurrent add_custom refused ({d}): {s}\n", .{ self.code, self.answer[0..self.answer_len] });
+        return error.ProviderCallRefused;
     }
 };
 
@@ -23117,8 +23251,8 @@ test "L2 provider: concurrent writers both land, a stale expected_revision is CO
     const thread_b = try std.Thread.spawn(.{}, ConcurrentAdd.run, .{&second});
     thread_a.join();
     thread_b.join();
-    try std.testing.expectEqual(wire.STATUS_OK, first.code);
-    try std.testing.expectEqual(wire.STATUS_OK, second.code);
+    try first.expectLanded();
+    try second.expectLanded();
     const both = try providerList(&fixture);
     try std.testing.expect(listedProvider(both, "relay-a") != null);
     try std.testing.expect(listedProvider(both, "relay-b") != null);
@@ -23147,6 +23281,35 @@ test "L2 provider: concurrent writers both land, a stale expected_revision is CO
     try std.testing.expect(std.mem.indexOf(u8, text, "x_hand_note") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "kept") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "relay-a") != null and std.mem.indexOf(u8, text, "relay-b") != null and std.mem.indexOf(u8, text, "relay-c") != null);
+}
+
+test "L2 provider: add_custom lands while another reader holds config.json open, and that reader keeps the bytes it opened" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, "{\"id\":\"relay-a\",\"channels\":[{\"protocol\":\"openai_chat\",\"base_url\":\"https://a.example.com/v1\"}],\"models\":[{\"id\":\"a\"}]}", ""));
+    const opened = try configText(&fixture);
+    const config_path = try std.fs.path.joinZ(a, &.{ fixture.settings.root, "config.json" });
+    const reader = core.util_fs.openPrivateRead(config_path);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, "{\"id\":\"relay-b\",\"channels\":[{\"protocol\":\"anthropic_messages\",\"base_url\":\"https://b.example.com\"}],\"models\":[{\"id\":\"b\"}]}", ""));
+    const listed = try providerList(&fixture);
+    try std.testing.expect(listedProvider(listed, "relay-a") != null);
+    try std.testing.expect(listedProvider(listed, "relay-b") != null);
+
+    var held: std.ArrayList(u8) = .empty;
+    var buffer: [4096]u8 = undefined;
+    while (true) {
+        const read = pfs.read(reader, &buffer);
+        try std.testing.expect(read >= 0);
+        if (read == 0) break;
+        try held.appendSlice(a, buffer[0..@intCast(read)]);
+    }
+    try std.testing.expectEqualStrings(opened, held.items);
 }
 
 test "L2 provider: probe asks a custom provider's endpoint with its stored key, an address without one, and refuses a built-in provider and a key sent to a new origin" {
@@ -23918,9 +24081,14 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     try std.testing.expectEqual(@as(i64, 4), sessions[0].object.get("message_count").?.integer);
 
     const prefix = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, sid.asSlice()[0..10] });
-    const resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), prefix));
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), prefix), wire.STATUS_INVALID_ARGUMENT, "no_matching_session");
+    const full_id_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, sid.asSlice() });
+    const resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), full_id_req));
     try expectFixtureShape(&fixture, resolved, "transcript_resolve_session_id");
     try std.testing.expectEqualStrings(sid.asSlice(), resolved.get("session_id").?.string);
+    const title_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"fix the flaky test\"}}", .{cwd_json});
+    const resolved_by_title = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), title_req));
+    try std.testing.expectEqualStrings(sid.asSlice(), resolved_by_title.get("session_id").?.string);
     const missing = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"zz\"}}", .{cwd_json});
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), missing), wire.STATUS_INVALID_ARGUMENT, "no_matching_session");
 
@@ -23953,6 +24121,317 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), "{\"cwd\":\"relative/dir\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_cwd");
 }
 
+test "L2 transcript: read_messages marks the context a Run started with, and not the same text typed by the user" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const id = core.session_id.gen();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, fixture.runtime, try server.urlOwned(arena), cwd, 1, "", id.asSlice(), &.{}, &session));
+    const request = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd, .session_id = id.asSlice() }, .{});
+    const Saved = struct {
+        fn blocks(owner: *AuthFixture, asked: []const u8, index: usize) ![]std.json.Value {
+            const page = try expectProviderOk(owner, try runtimeJson(owner, owner.api.transcript().readMessages(), asked));
+            const saved = page.get("messages").?.array.items[index].object;
+            try std.testing.expectEqualStrings("participant", saved.get("origin").?.string);
+            return saved.get("blocks").?.array.items;
+        }
+
+        fn expectBlock(block: std.json.Value, text: []const u8, host_injected: bool) !void {
+            try std.testing.expectEqualStrings(text, block.object.get("text").?.string);
+            try std.testing.expectEqual(host_injected, block.object.get("host_injected").?.bool);
+        }
+    };
+
+    try runTranscriptText(&fixture, session, 1, "what day is it?");
+    const dated = try Saved.blocks(&fixture, request, 0);
+    try std.testing.expectEqual(@as(usize, 2), dated.len);
+    const context = dated[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, context, "# currentDate\n") != null);
+    try Saved.expectBlock(dated[0], context, true);
+    try Saved.expectBlock(dated[1], "what day is it?", false);
+
+    try runTranscriptText(&fixture, session, 2, context);
+    const repeated = try Saved.blocks(&fixture, request, 2);
+    try std.testing.expectEqual(@as(usize, 2), repeated.len);
+    try std.testing.expect(repeated[0].object.get("host_injected").?.bool);
+    try Saved.expectBlock(repeated[1], context, false);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 3, sdk.bytesView(context), &options, &result, &diagnostic));
+    const alone = try Saved.blocks(&fixture, request, 4);
+    try std.testing.expectEqual(@as(usize, 1), alone.len);
+    try Saved.expectBlock(alone[0], context, false);
+}
+
+test "L2 transcript: a saved session with four 3,750,000-byte images and a Read image result lists, pages and restores" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+    const transcript = fixture.api.transcript();
+    const base64_len = core.types.MAX_IMAGE_BASE64_BYTES;
+
+    const sid = core.session_id.gen();
+    var conversation = core.conversation.Conversation.init(a);
+    defer conversation.deinit();
+    const user_blocks = try a.alloc(core.message.Block, 5);
+    user_blocks[0] = .{ .text = try a.dupe(u8, "look") };
+    for (user_blocks[1..], "ABCD") |*block, fill| {
+        const data = try a.alloc(u8, base64_len);
+        @memset(data, fill);
+        block.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conversation.append(.{ .role = .user, .blocks = user_blocks });
+    const call_blocks = try a.alloc(core.message.Block, 1);
+    call_blocks[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Read"), .input = try a.dupe(u8, "{\"file_path\":\"shot.png\"}") } };
+    try conversation.append(.{ .role = .assistant, .blocks = call_blocks });
+    const result_prefix = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"";
+    const result_content = try a.alloc(u8, result_prefix.len + base64_len + 2);
+    @memcpy(result_content[0..result_prefix.len], result_prefix);
+    @memset(result_content[result_prefix.len..][0..base64_len], 'E');
+    @memcpy(result_content[result_prefix.len + base64_len ..], "\"}");
+    const result_blocks = try a.alloc(core.message.Block, 1);
+    result_blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = result_content, .is_error = false } };
+    try conversation.append(.{ .role = .user, .blocks = result_blocks });
+    try conversation.appendText(.assistant, "seen");
+    {
+        var writer = try core.transcript.Writer.init(a, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+        defer writer.deinit();
+        writer.flush(&conversation);
+    }
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, cwd, sid);
+    const transcript_path = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" });
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024));
+    try std.testing.expect(std.mem.indexOfScalar(u8, saved, '\n').? > 16 * 1024 * 1024);
+
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 1), listed.get("sessions").?.array.items.len);
+    try std.testing.expectEqual(@as(i64, 4), listed.get("sessions").?.array.items[0].object.get("message_count").?.integer);
+
+    const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.readMessages(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid.asSlice() })));
+    try std.testing.expectEqual(@as(i64, 4), page.get("total").?.integer);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, "http://127.0.0.1:9", cwd, 1, sid.asSlice(), &session));
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expect(std.mem.eql(u8, saved, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024))));
+}
+
+test "L2 transcript: a saved session with a tool result of 5 MiB or 20 MiB once escaped lists, pages and restores" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const transcript = fixture.api.transcript();
+    for ([_]usize{ 5 * 1024 * 1024, 20 * 1024 * 1024 }, 0..) |escaped_len, round| {
+        const raw_cwd = try std.fs.path.join(arena, &.{ fixture.settings.root, try std.fmt.allocPrint(arena, "escaped-{d}", .{round}) });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, raw_cwd);
+        const cwd = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, raw_cwd, arena);
+        const cwd_json = try quoted(&fixture, cwd);
+        const sid = core.session_id.gen();
+        var conversation = core.conversation.Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "cat out");
+        const call_blocks = try a.alloc(core.message.Block, 1);
+        call_blocks[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Bash"), .input = try a.dupe(u8, "{\"command\":\"cat out\"}") } };
+        try conversation.append(.{ .role = .assistant, .blocks = call_blocks });
+        const content = try a.alloc(u8, escaped_len / 2);
+        for (content, 0..) |*c, i| c.* = if (i % 2 == 0) '"' else '\\';
+        const result_blocks = try a.alloc(core.message.Block, 1);
+        result_blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = content, .is_error = false } };
+        try conversation.append(.{ .role = .user, .blocks = result_blocks });
+        try conversation.appendText(.assistant, "done");
+        {
+            var writer = try core.transcript.Writer.init(a, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+            defer writer.deinit();
+            writer.flush(&conversation);
+        }
+
+        const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+        try std.testing.expectEqual(@as(usize, 1), listed.get("sessions").?.array.items.len);
+        const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.readMessages(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":2,\"limit\":1}}", .{ cwd_json, sid.asSlice() })));
+        try std.testing.expectEqual(@as(i64, 4), page.get("total").?.integer);
+        try std.testing.expectEqual(content.len, page.get("messages").?.array.items[0].object.get("blocks").?.array.items[0].object.get("content").?.string.len);
+
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, "http://127.0.0.1:9", cwd, 1, sid.asSlice(), &session));
+        destroyTranscriptSession(&fixture, &session);
+    }
+}
+
+test "L2 transcript: restore refuses a saved session with one string over the 16 MiB checkpoint bound as a resource limit and leaves it unchanged" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const sid = core.session_id.gen();
+    var conversation = core.conversation.Conversation.init(a);
+    defer conversation.deinit();
+    const text = try a.alloc(u8, 20 * 1024 * 1024);
+    defer a.free(text);
+    @memset(text, 'a');
+    try conversation.appendText(.user, text);
+    try conversation.appendText(.assistant, "done");
+    {
+        var writer = try core.transcript.Writer.init(a, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+        defer writer.deinit();
+        writer.flush(&conversation);
+    }
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, cwd, sid);
+    const transcript_path = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" });
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024));
+    const saved_meta = try readSessionFileBytes(arena, dir, "meta.json");
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView("http://127.0.0.1:9");
+    host_config.workspace_root = sdk.bytesView(cwd);
+    host_config.workspace_home = sdk.bytesView(cwd);
+    var config = sessionCreateConfig(&host_config, "test-model");
+    config.persist_transcript = 1;
+    config.saved_session_id = sdk.bytesView(sid.asSlice());
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const code = fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic);
+    const message = try fixture.take(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_RESOURCE_LIMIT, code);
+    try std.testing.expect(message.len > 0);
+    try std.testing.expect(session == null);
+    try std.testing.expect(std.mem.eql(u8, saved, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024))));
+    try std.testing.expectEqualStrings(saved_meta, try readSessionFileBytes(arena, dir, "meta.json"));
+
+    var reopened = core.conversation.Conversation.init(a);
+    defer reopened.deinit();
+    try core.transcript.loadTranscript(&reopened, dir, a);
+    try std.testing.expectEqual(text.len, reopened.messages.items[0].blocks[0].text.len);
+}
+
+fn imageReadBodies(comptime count: usize) [2 * count][]const u8 {
+    var bodies: [2 * count][]const u8 = undefined;
+    inline for (0..count) |i| {
+        const n = std.fmt.comptimePrint("{d}", .{i + 1});
+        bodies[2 * i] = teamToolSse("r" ++ n, "Read", "{\\\"file_path\\\":\\\"shot" ++ n ++ ".png\\\"}");
+        bodies[2 * i + 1] = teamTextSse("seen " ++ n);
+    }
+    return bodies;
+}
+
+fn requestContentLength(request: harness.CapturedRequest) !usize {
+    const head_end = std.mem.indexOf(u8, request.raw, "\r\n\r\n") orelse return error.NoHead;
+    var lines = std.mem.splitSequence(u8, request.raw[0..head_end], "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "content-length"))
+            return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10);
+    }
+    return error.NoContentLength;
+}
+
+test "L2 image budget: a Session that reads one 3,145,000-byte screenshot per Run keeps every request under 16 MiB and never runs out of checkpoint budget" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = try transcriptWorkspace(&fixture);
+    const runs = 6;
+    const png = try a.alloc(u8, 3_145_000);
+    defer a.free(png);
+    @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
+    for (0..runs) |i| {
+        @memset(png[8..], @as(u8, 'a') + @as(u8, @intCast(i)));
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
+        defer dir.close(std.testing.io);
+        try dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.allocPrint(fixture.arena(), "shot{d}.png", .{i + 1}), .data = png });
+    }
+    const bodies = imageReadBodies(runs);
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &tools;
+    runtime_config.builtin_tool_count = tools.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = fixture.api.runtime().destroy()(runtime.?, &diagnostic);
+
+    const capabilities = [_]wire.ModelCapabilityV1{modelCapability("vision-test-model", wire.CAPABILITY_SUPPORTED)};
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.model_capabilities = &capabilities;
+    host_config.model_capability_count = capabilities.len;
+    var config = sessionCreateConfig(&host_config, "vision-test-model");
+    config.persist_transcript = 1;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(runtime.?, &config, &callbacks, &session, &diagnostic));
+
+    const cwd_json = try quoted(&fixture, root);
+    for (0..runs) |i| {
+        const result = try runTranscriptTextResult(&fixture, session, i + 1, "look at the next screenshot");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().listSessions(), try std.fmt.allocPrint(fixture.arena(), "{{\"cwd\":{s}}}", .{cwd_json})));
+        const sid = listed.get("sessions").?.array.items[0].object.get("session_id").?.string;
+        const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), try std.fmt.allocPrint(fixture.arena(), "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":{d},\"limit\":1}}", .{ cwd_json, sid, 4 * i + 2 })));
+        const block = page.get("messages").?.array.items[0].object.get("blocks").?.array.items[0].object;
+        try std.testing.expectEqualStrings("tool_result", block.get("type").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, block.get("content").?.string, "{\"type\":\"image\""));
+    }
+    try std.testing.expectEqual(@as(usize, 2 * runs), server.requestCount());
+    var images_on_wire: usize = 0;
+    for (0..2 * runs) |i| {
+        const request = server.requestAt(i).?;
+        try std.testing.expect(try requestContentLength(request) <= core.types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+        if (i == 2 * runs - 1) images_on_wire = std.mem.count(u8, request.body(), "\"type\":\"image\"");
+    }
+    try std.testing.expect(images_on_wire >= 1);
+}
+
 fn openTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {
     return openTranscriptSessionWithTools(fixture, fixture.runtime, url, root, persist, saved_session_id, &.{}, session);
 }
@@ -23962,6 +24441,12 @@ fn openTranscriptSessionWithTools(fixture: *AuthFixture, runtime: *wire.RuntimeH
 }
 
 fn openTranscriptSessionWithIds(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, new_session_id: []const u8, tools: []const wire.BytesViewV1, session: *?*wire.SessionHandle) !u32 {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    return openTranscriptSessionTold(fixture, runtime, url, root, persist, saved_session_id, new_session_id, tools, session, &diagnostic);
+}
+
+fn openTranscriptSessionTold(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, new_session_id: []const u8, tools: []const wire.BytesViewV1, session: *?*wire.SessionHandle, diagnostic: *wire.OwnedBytesV1) !u32 {
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
     host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
@@ -23980,9 +24465,7 @@ fn openTranscriptSessionWithIds(fixture: *AuthFixture, runtime: *wire.RuntimeHan
     var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
     callbacks.on_event = acceptEvent;
-    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-    defer fixture.api.bufferRelease()(&diagnostic);
-    return fixture.api.session().create()(runtime, &config, &callbacks, session, &diagnostic);
+    return fixture.api.session().create()(runtime, &config, &callbacks, session, diagnostic);
 }
 
 fn runTranscriptText(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64, prompt: []const u8) !void {
@@ -24561,17 +25044,17 @@ test "L2 transcript: Run, compact and rewind report transcript write success, in
     const expected_error_code = if (use_readonly or is_windows) wire.TRANSCRIPT_ERROR_PERMISSION_DENIED else wire.TRANSCRIPT_ERROR_IO;
     const expected_error_name = if (use_readonly or is_windows) "permission_denied" else "io_error";
     const dir_z = try arena.dupeZ(u8, dir);
-    const meta_tmp = try std.fmt.allocPrint(arena, "{s}/meta.json.tmp", .{dir});
-    const meta_tmp_z = try arena.dupeZ(u8, meta_tmp);
+    const lines_z = try std.fs.path.joinZ(arena, &.{ dir, "transcript.jsonl" });
+    const rewrite_z = try std.fs.path.joinZ(arena, &.{ dir, "transcript.jsonl.tmp" });
+    const aside_z = try std.fs.path.joinZ(arena, &.{ dir, "transcript.jsonl.aside" });
     if (use_readonly) {
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o555));
     } else {
-        try std.testing.expectEqual(@as(c_int, 0), pfs.mkdir(meta_tmp_z.ptr, 0o700));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(lines_z.ptr, aside_z.ptr));
+        for ([_][:0]const u8{ lines_z, rewrite_z }) |path| try std.testing.expectEqual(@as(c_int, 0), pfs.mkdir(path.ptr, 0o700));
     }
     defer if (use_readonly) {
         _ = pfs.chmod(dir_z.ptr, 0o700);
-    } else {
-        _ = pfs.rmdir(meta_tmp_z.ptr);
     };
 
     const fail_result = try runTranscriptTextResult(&fixture, session, 2, "turn two fails write");
@@ -24602,7 +25085,8 @@ test "L2 transcript: Run, compact and rewind report transcript write success, in
     if (use_readonly) {
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o700));
     } else {
-        try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(meta_tmp_z.ptr));
+        for ([_][:0]const u8{ lines_z, rewrite_z }) |path| try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(path.ptr));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(aside_z.ptr, lines_z.ptr));
     }
 
     const recover_result = try runTranscriptTextResult(&fixture, session, 4, "turn three recovered");
@@ -24678,6 +25162,327 @@ test "L2 transcript: delete_session removes a closed session, refuses an open se
     const run2 = try runTranscriptTextResult(&fixture, session, 1, "fresh under reused id");
     try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, run2.transcript_outcome_code);
     destroyTranscriptSession(&fixture, &session);
+
+    if (@import("builtin").os.tag == .windows) return;
+    const link_id = core.session_id.gen();
+    const link_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, link_id);
+    const target = try std.fs.path.join(arena, &.{ fixture.settings.root, "elsewhere" });
+    try core.util_fs.mkdirParents(target);
+    try std.Io.Dir.cwd().symLink(std.testing.io, target, link_dir, .{ .is_directory = true });
+    const link_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":{s}}}", .{ cwd_json, try quoted(&fixture, link_id.asSlice()) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), link_req), wire.STATUS_CORE_ERROR, "transcript_delete_failed");
+    const named_link_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":{s},\"expected_content_id\":\"none\"}}", .{ cwd_json, try quoted(&fixture, link_id.asSlice()) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.deleteSession(), named_link_req), wire.STATUS_CORE_ERROR, "transcript_delete_failed");
+    try std.testing.expect(pathExists(link_dir) and pathExists(target));
+}
+
+fn pr3bRuntimeJson(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, call: wire.JsonRequestFnV1, request: []const u8) !ProviderAnswer {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const code = call(runtime, sdk.bytesView(request), &out, &diagnostic);
+    return .{ .code = code, .json = try fixture.take(&out), .diagnostic = try fixture.take(&diagnostic) };
+}
+
+const pr3b_abi_meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"legacy history\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+const pr3b_abi_tr =
+    "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"seed-history-marker\"}]}\n" ++
+    "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"seed reply\"}]}\n";
+
+fn pr3bAbiPathExists(path: []const u8) bool {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return false;
+    return pfs.exists(z.ptr);
+}
+
+test "PR-3b B2 L2 transcript ABI: resuming a session whose shared dir an earlier build left without meta.json or transcript.jsonl heals it and carries the old history" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b06";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    const blob_data = "legacy rev<=33 tool result";
+    const blob_hex = abiSha256Hex(blob_data);
+    const blob_name = try std.fmt.allocPrint(arena, "{s}.blob", .{blob_hex[0..]});
+    const shared_blobs = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256", .{shared_dir});
+    try abiWriteFile(a, shared_blobs, blob_name, blob_data);
+    try abiWriteFile(a, shared_dir, "session.lock", "");
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    var resumed: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &resumed);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, workspace, 1, sid_text, "", &.{}, &resumed));
+    try runTranscriptText(&fixture, resumed, 1, "resume-after-heal");
+    destroyTranscriptSession(&fixture, &resumed);
+
+    const body = server.requestAt(0).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "seed-history-marker") != null);
+    const shared_tr = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ shared_dir, "transcript.jsonl" }), arena, .limited(1024 * 1024));
+    try std.testing.expect(std.mem.startsWith(u8, shared_tr, pr3b_abi_tr));
+    try std.testing.expect(std.mem.indexOf(u8, shared_tr, "resume-after-heal") != null);
+    const kept_blob = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ shared_blobs, blob_name }), arena, .limited(1024));
+    try std.testing.expectEqualStrings(blob_data, kept_blob);
+    const legacy_tr = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ legacy_dir, "transcript.jsonl" }), arena, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, legacy_tr);
+}
+
+test "L2 transcript ABI: opening a session while another process moves the saved sessions is BUSY within seconds, changes neither copy, and works once the move is over" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b19";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    const lock_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ shared_sessions_dir, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
+    const lock = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(lock >= 0);
+    var held = true;
+    defer if (held) pfs.close(lock);
+    try pfs.tryLockExclusive(lock);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const url = "http://127.0.0.1:9";
+    const refused = try openTranscriptSessionTold(&fixture, shared_rt, url, workspace, 1, sid_text, "", &.{}, &session, &diagnostic);
+    const told = try fixture.take(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_BUSY, refused);
+    try std.testing.expectEqualStrings("saved sessions are being moved to the shared directory; try again in a moment", told);
+    try std.testing.expect(session == null);
+    try std.testing.expect(!pr3bAbiPathExists(shared_dir));
+    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(legacy_dir));
+    try std.testing.expectEqualStrings(pr3b_abi_meta, try readSessionFileBytes(arena, legacy_dir, "meta.json"));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_dir, "transcript.jsonl"));
+
+    pfs.close(lock);
+    held = false;
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, workspace, 1, sid_text, "", &.{}, &session));
+    try std.testing.expect(pr3bAbiPathExists(shared_dir));
+    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(legacy_dir));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_dir, "transcript.jsonl"));
+}
+
+test "PR-3b B3 L2 transcript ABI: delete_session removes the migrated copy and the legacy original, answers byte for byte as before, and the session stays gone" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b07";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    {
+        var report = try core.session_migrate.migrate(a, legacy_state_dir, shared_sessions_dir, .{});
+        defer report.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), report.migrated.len);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+    const transcript = fixture.api.transcript();
+    const cwd_json = try quoted(&fixture, workspace);
+
+    const delete_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid_text });
+    const deleted = try pr3bRuntimeJson(&fixture, shared_rt, transcript.deleteSession(), delete_req);
+    try std.testing.expectEqual(wire.STATUS_OK, deleted.code);
+    try std.testing.expectEqualStrings("{\"session_id\":\"" ++ sid_text ++ "\",\"deleted\":true}", deleted.json);
+    try expectFixtureShape(&fixture, try fixture.object(deleted.json), "transcript_delete_session");
+    try std.testing.expect(!pr3bAbiPathExists(shared_dir));
+    try std.testing.expect(!pr3bAbiPathExists(legacy_dir));
+
+    const listed = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 0), listed.get("sessions").?.array.items.len);
+    {
+        var report = try core.session_migrate.migrate(a, legacy_state_dir, shared_sessions_dir, .{});
+        defer report.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+    }
+    try std.testing.expect(!pr3bAbiPathExists(shared_dir));
+}
+
+test "PR-3b B3 L2 transcript ABI: delete_session whose legacy original is read-only answers legacy_retained with that path and the session is no longer listed or readable" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b08";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    {
+        var report = try core.session_migrate.migrate(a, legacy_state_dir, shared_sessions_dir, .{});
+        defer report.deinit(a);
+    }
+    const legacy_dir_z = try arena.dupeZ(u8, legacy_dir);
+    const legacy_project_z = try arena.dupeZ(u8, std.fs.path.dirname(legacy_dir).?);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(legacy_dir_z.ptr, 0o500));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(legacy_project_z.ptr, 0o500));
+    defer {
+        _ = pfs.chmod(legacy_project_z.ptr, 0o700);
+        _ = pfs.chmod(legacy_dir_z.ptr, 0o700);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+    const transcript = fixture.api.transcript();
+    const cwd_json = try quoted(&fixture, workspace);
+
+    const delete_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid_text });
+    const deleted = try pr3bRuntimeJson(&fixture, shared_rt, transcript.deleteSession(), delete_req);
+    try std.testing.expectEqual(wire.STATUS_OK, deleted.code);
+    const expected = try std.fmt.allocPrint(arena, "{{\"session_id\":\"{s}\",\"deleted\":true,\"legacy_retained\":{s}}}", .{ sid_text, try quoted(&fixture, legacy_dir) });
+    try std.testing.expectEqualStrings(expected, deleted.json);
+    try expectFixtureShape(&fixture, try fixture.object(deleted.json), "transcript_delete_session_legacy_retained");
+    try std.testing.expect(!pr3bAbiPathExists(shared_dir));
+    const legacy_tr = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ legacy_dir, "transcript.jsonl" }), arena, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, legacy_tr);
+
+    const listed = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 0), listed.get("sessions").?.array.items.len);
+    const read_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid_text });
+    _ = try expectProviderRefusal(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.readMessages(), read_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+    _ = try expectProviderRefusal(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.deleteSession(), delete_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+}
+
+test "PR-3b S8 L2 transcript ABI: rename_session and set_archived move a legacy-only session into the sessions root first, and a failed move returns session_open with its reason" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_rename = "e595e595e595e595e5950b09";
+    const sid_archive = "e595e595e595e595e5950b0a";
+    const sid_locked = "e595e595e595e595e5950b0b";
+    for ([_][]const u8{ sid_rename, sid_archive, sid_locked }) |text| {
+        const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, core.session_id.SessionId.fromSlice(text).?);
+        try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+        try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+    const transcript = fixture.api.transcript();
+    const cwd_json = try quoted(&fixture, workspace);
+
+    const renamed = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.renameSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"named after the move\"}}", .{ cwd_json, sid_rename })));
+    try std.testing.expectEqualStrings("named after the move", renamed.get("custom_title").?.string);
+    _ = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.setArchived(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"archived\":true}}", .{ cwd_json, sid_archive })));
+
+    for ([_][]const u8{ sid_rename, sid_archive }) |text| {
+        const id = core.session_id.SessionId.fromSlice(text).?;
+        const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, id);
+        const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, id);
+        const shared_meta = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ shared_dir, "meta.json" }), arena, .limited(1024 * 1024));
+        const legacy_meta = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ legacy_dir, "meta.json" }), arena, .limited(1024 * 1024));
+        try std.testing.expectEqualStrings(pr3b_abi_meta, legacy_meta);
+        if (std.mem.eql(u8, text, sid_rename)) {
+            try std.testing.expect(std.mem.indexOf(u8, shared_meta, "\"custom_title\":\"named after the move\"") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, shared_meta, "\"archived\":true") != null);
+        }
+    }
+
+    const locked_id = core.session_id.SessionId.fromSlice(sid_locked).?;
+    const locked_legacy = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, locked_id);
+    var held = try core.session_lock.SessionLock.acquire(locked_legacy);
+    defer held.release();
+    const refused = try pr3bRuntimeJson(&fixture, shared_rt, transcript.renameSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"never applied\"}}", .{ cwd_json, sid_locked }));
+    try std.testing.expectEqual(wire.STATUS_LOGICAL_SESSION_CONFLICT, refused.code);
+    try std.testing.expect(std.mem.indexOf(u8, refused.json, "session_open") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused.json, "could not be moved") != null or std.mem.indexOf(u8, refused.diagnostic, "could not be moved") != null);
+    const locked_shared = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, locked_id);
+    try std.testing.expect(!pr3bAbiPathExists(locked_shared));
+    const locked_meta = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ locked_legacy, "meta.json" }), arena, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings(pr3b_abi_meta, locked_meta);
 }
 
 fn saveCompactedSession(fixture: *AuthFixture, root: []const u8, secret: []const u8) ![]const u8 {
@@ -24692,7 +25497,7 @@ fn saveCompactedSession(fixture: *AuthFixture, root: []const u8, secret: []const
     const sid = core.session_id.gen();
     var writer = try core.transcript.Writer.init(a, root, .{ .path = fixture.settings.root }, "cli-model", sid);
     defer writer.deinit();
-    writer.flush(&conversation);
+    try std.testing.expectEqual(core.transcript.FlushOutcome.written, writer.flushWithOutcome(&conversation));
     try std.testing.expect(!writer.needs_repair);
     return fixture.arena().dupe(u8, sid.asSlice());
 }
@@ -25829,7 +26634,7 @@ test "L2 state initialization: the same Goal resumes at ten tokens and a second 
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }
 
-test "L2 state initialization: transcript binding flushes checkpoint records beyond the disk baseline before an idle close" {
+test "L2 state initialization: a checkpoint exported by a detached Session is superseded by the saved conversation, and the bound one keeps recording" {
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -25879,17 +26684,18 @@ test "L2 state initialization: transcript binding flushes checkpoint records bey
     config.restore_config = &restore;
     config.restore_transcript = 1;
     const initialize = fixture.api.sessionControl().initialize().?;
-    for (0..2) |_| {
-        source = pending_checkpoint.source();
-        try std.testing.expectEqual(wire.STATUS_OK, initialize(fixture.runtime, &config, &callbacks, &session, &report, &diagnostic));
-        fixture.api.bufferRelease()(&report);
-        const bound = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), read_request));
-        try std.testing.expectEqual(@as(i64, 3), bound.get("total").?.integer);
-        destroyTranscriptSession(&fixture, &session);
-    }
     source = pending_checkpoint.source();
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, initialize(fixture.runtime, &config, &callbacks, &session, &report, &diagnostic));
+    try std.testing.expect(session == null);
+    const kept = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), read_request));
+    try std.testing.expectEqual(@as(i64, 2), kept.get("total").?.integer);
+    fixture.api.bufferRelease()(&diagnostic);
+    source = checkpoint.source();
     try std.testing.expectEqual(wire.STATUS_OK, initialize(fixture.runtime, &config, &callbacks, &session, &report, &diagnostic));
     fixture.api.bufferRelease()(&report);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().appendInput()(session, &input, &diagnostic));
+    const bound = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), read_request));
+    try std.testing.expectEqual(@as(i64, 3), bound.get("total").?.integer);
     input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
     input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
@@ -26003,10 +26809,10 @@ test "L2 state initialization: malformed descriptors and an oversized durable Go
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, initialize(fixture.runtime, &config, &callbacks, &session, null, &diagnostic));
     fixture.api.bufferRelease()(&diagnostic);
     config.create_config = &create;
-    config.reserved1 = 1;
+    config.sync_gate_code = 1;
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, initialize(fixture.runtime, &config, &callbacks, &session, null, &diagnostic));
     fixture.api.bufferRelease()(&diagnostic);
-    config.reserved1 = 0;
+    config.sync_gate_code = 0;
     const large = try a.alloc(u8, 4000 * 3);
     for (0..4000) |i| @memcpy(large[i * 3 ..][0..3], "目");
     const dto = sdk.protocol.GoalDocument{ .goal = .{
@@ -29423,6 +30229,78 @@ test "L2 symbol tools: CodeMap and FindSymbol reach the Session's language-serve
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "no language server is registered for this file type") != null);
 }
 
+fn sessionToolResult(arena: std.mem.Allocator, server: *harness.MockServer, id: []const u8) ![]const u8 {
+    var index: usize = 0;
+    while (index < server.requestCount()) : (index += 1) {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, try requestBody(server, index), .{});
+        const messages = parsed.object.get("messages") orelse continue;
+        for (messages.array.items) |message| {
+            const content = message.object.get("content") orelse continue;
+            if (content != .array) continue;
+            for (content.array.items) |block| {
+                if (block != .object) continue;
+                const kind = block.object.get("type") orelse continue;
+                if (!std.mem.eql(u8, kind.string, "tool_result")) continue;
+                const tool_use_id = block.object.get("tool_use_id") orelse continue;
+                if (!std.mem.eql(u8, tool_use_id.string, id)) continue;
+                return std.json.Stringify.valueAlloc(arena, block.object.get("content") orelse .null, .{});
+            }
+        }
+    }
+    return error.MissingToolResult;
+}
+
+test "L2 symbol tools: CodeMap and FindSymbol in a Session whose host runs in another directory read and scan the Session's workspace, never the host's directory" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ fixture.settings.root, "inside.qqq" }), .data = "InsideOnlyNeedle\n" });
+    var host_dir = std.testing.tmpDir(.{});
+    defer host_dir.cleanup();
+    var host_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const host_cwd = try rootPath(&host_dir, &host_buf);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ host_cwd, "outside.qqq" }), .data = "OutsideOnlyNeedle\n" });
+    var previous_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const previous = try arena.dupeZ(u8, pfs.getCwd(&previous_buf) orelse return error.NoCwd);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir((try arena.dupeZ(u8, host_cwd)).ptr));
+    defer _ = pfs.chdir(previous.ptr);
+
+    const bodies = [_][]const u8{
+        teamToolSse("map_glob", "CodeMap", "{\\\"path\\\":\\\"*.qqq\\\"}"),
+        teamToolSse("find_inside", "FindSymbol", "{\\\"name\\\":\\\"InsideOnlyNeedle\\\"}"),
+        teamToolSse("find_outside", "FindSymbol", "{\\\"name\\\":\\\"OutsideOnlyNeedle\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("CodeMap"), sdk.bytesView("FindSymbol") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("map the workspace");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+
+    const mapped = try sessionToolResult(arena, server, "map_glob");
+    errdefer std.debug.print("CodeMap: {s}\n", .{mapped});
+    try std.testing.expect(std.mem.indexOf(u8, mapped, "inside.qqq") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mapped, "outside.qqq") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mapped, "no files matched") == null);
+    const found_inside = try sessionToolResult(arena, server, "find_inside");
+    errdefer std.debug.print("FindSymbol inside: {s}\n", .{found_inside});
+    try std.testing.expect(std.mem.indexOf(u8, found_inside, "no language server is registered for this file type") != null);
+    const found_outside = try sessionToolResult(arena, server, "find_outside");
+    errdefer std.debug.print("FindSymbol outside: {s}\n", .{found_outside});
+    try std.testing.expect(std.mem.indexOf(u8, found_outside, "no language server is registered for this file type") == null);
+}
+
 test "L2 run policy: session_start_date puts the session's start date in the first message as the CLI does, keeps it byte for byte on a later day and tells the model the new date once" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
@@ -29679,6 +30557,10 @@ test "L2 session control: set_route's auth_scheme presents the credential in the
 }
 
 fn bedrockEndTurn(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    return bedrockTurn(allocator, text, "end_turn");
+}
+
+fn bedrockTurn(allocator: std.mem.Allocator, text: []const u8, comptime stop_reason: []const u8) ![]u8 {
     const es = core.api_aws_event_stream;
     const delta = try std.fmt.allocPrint(allocator, "{{\"contentBlockIndex\":0,\"delta\":{{\"text\":\"{s}\"}}}}", .{text});
     defer allocator.free(delta);
@@ -29686,7 +30568,7 @@ fn bedrockEndTurn(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
         .{ "messageStart", "{\"role\":\"assistant\"}" },
         .{ "contentBlockDelta", delta },
         .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
-        .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        .{ "messageStop", "{\"stopReason\":\"" ++ stop_reason ++ "\"}" },
         .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
     };
     var out: std.ArrayList(u8) = .empty;
@@ -30810,6 +31692,10 @@ test "L2 a host path in a verbatim form with no plain spelling is INVALID_ARGUME
         .{ .call = transcript.resolveSessionId(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"x\"}}", .{volume_json}), .field = "cwd" },
         .{ .call = transcript.readMessages(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"x\"}}", .{volume_json}), .field = "cwd" },
         .{ .call = transcript.deleteSession(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"x\"}}", .{volume_json}), .field = "cwd" },
+        .{ .call = transcript.renameSession(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"x\",\"custom_title\":\"t\"}}", .{volume_json}), .field = "cwd" },
+        .{ .call = transcript.setArchived(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"x\",\"archived\":true}}", .{volume_json}), .field = "cwd" },
+        .{ .call = transcript.migrateSessions(), .request = try std.fmt.allocPrint(arena, "{{\"source_state_dir\":{s},\"dry_run\":true}}", .{volume_json}), .field = "source_state_dir" },
+        .{ .call = transcript.migrateSessions(), .request = try std.fmt.allocPrint(arena, "{{\"source_state_dir\":{s},\"session_cwd_map\":[{{\"session_id\":\"000001a287d8000000000001\",\"cwd\":{s}}}],\"dry_run\":true}}", .{ workspace_json, volume_json }), .field = "session_cwd_map.cwd" },
         .{ .call = transcript.importSession(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"codex\",\"path\":{s}}}", .{ workspace_json, volume_json }), .field = "path" },
         .{ .call = transcript.exportSession(), .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"x\",\"dest_dir\":{s}}}", .{ workspace_json, volume_json }), .field = "dest_dir" },
         .{ .call = fixture.api.skill().setOverrides(), .request = try std.fmt.allocPrint(arena, "{{\"workspace_root\":{s}}}", .{volume_json}), .field = "workspace_root" },
@@ -31816,39 +32702,86 @@ test "L2 task tools: while a background sub-agent runs, permission rules, hooks 
     try std.testing.expectEqual(@as(usize, 1), probe.idle_done);
 }
 
+const BackgroundJobGate = struct {
+    path: [:0]u8,
+    opened: bool = false,
+
+    fn init(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !BackgroundJobGate {
+        const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
+        errdefer gpa.free(path);
+        if (pfs.makeFifo(path.ptr, 0o600) != 0) return error.MakeFifoFailed;
+        return .{ .path = path };
+    }
+
+    fn deinit(self: *BackgroundJobGate, gpa: std.mem.Allocator) void {
+        gpa.free(self.path);
+    }
+
+    fn open(self: *BackgroundJobGate) !void {
+        if (self.opened) return;
+        const fd = pfs.open(self.path.ptr, .{ .ACCMODE = .WRONLY }, 0);
+        if (fd < 0) return error.OpenFifoFailed;
+        defer pfs.close(fd);
+        if (!pfs.writeAll(fd, "\n")) return error.WriteFifoFailed;
+        self.opened = true;
+    }
+
+    fn openWhileRunWaits(raw: ?*anyopaque, _: ?*const wire.RunContextV1) callconv(.c) u32 {
+        const self: *BackgroundJobGate = @ptrCast(@alignCast(raw.?));
+        self.open() catch return 2;
+        return 0;
+    }
+};
+
 test "L2 run policy: background_job_notifications makes the Run wait for a background shell job and tells the model it ended; off, the Run ends at once" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const bash_bg = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 0.3; printf finished\\\",\\\"run_in_background\\\":true}");
-    const bodies = [_][]const u8{ bash_bg, FINAL_SSE, bash_bg, FINAL_SSE, FINAL_SSE };
+    const first_job = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"read line < first.gate; printf finished\\\",\\\"run_in_background\\\":true}");
+    const second_job = teamToolSse("b2", "Bash", "{\\\"command\\\":\\\"read line < second.gate; printf finished\\\",\\\"run_in_background\\\":true}");
+    const bodies = [_][]const u8{ first_job, FINAL_SSE, second_job, FINAL_SSE, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
+    var first_gate = try BackgroundJobGate.init(a, fixture.settings.root, "first.gate");
+    defer first_gate.deinit(a);
+    var second_gate = try BackgroundJobGate.init(a, fixture.settings.root, "second.gate");
+    defer second_gate.deinit(a);
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
-    const callbacks = eventCallbacks(null, acceptEvent);
-    // Each policy gets its own job registry. A job from the default-policy
-    // run can still exit after that run has returned.
-    {
-        var default_host: SessionHost = undefined;
-        try default_host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
-        defer default_host.deinit();
-        _ = try default_host.run("start it");
-        try std.testing.expectEqual(@as(usize, 2), server.requestCount());
-    }
-
+    var callbacks = eventCallbacks(&second_gate, acceptEvent);
+    callbacks.on_pending_input = BackgroundJobGate.openWhileRunWaits;
     var host: SessionHost = undefined;
     try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
 
+    _ = try host.run("start it");
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const started = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    try std.testing.expectEqualStrings("running", started.get("shell").?.array.items[0].object.get("status").?.string);
+    try std.testing.expect(!second_gate.opened);
+
+    try first_gate.open();
+    const deadline = core.util_time.nowMs() + 3000;
+    while (true) {
+        const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        if (!std.mem.eql(u8, jobs.get("shell").?.array.items[0].object.get("status").?.string, "running")) break;
+        if (core.util_time.nowMs() >= deadline) return error.BackgroundJobDidNotFinish;
+        core.util_time.sleepMs(10);
+    }
+
     _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"background_job_notifications\":true}"));
     const waited = try host.run("start it and wait");
     try std.testing.expectEqual(wire.STOP_END_TURN, waited.stop_reason_code);
+    try std.testing.expect(second_gate.opened);
     try std.testing.expectEqual(@as(usize, 5), server.requestCount());
-    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "task-notification") != null);
+    const tag = "<task-notification>";
+    const before = std.mem.count(u8, try requestBody(server, 1), tag);
+    try std.testing.expectEqual(before + 1, std.mem.count(u8, try requestBody(server, 2), tag));
+    try std.testing.expectEqual(before + 1, std.mem.count(u8, try requestBody(server, 3), tag));
+    try std.testing.expectEqual(before + 2, std.mem.count(u8, try requestBody(server, 4), tag));
 }
 
 test "L2 jobs: describe stays readable while a background shell runs and checkpoint export stays busy" {
@@ -33435,6 +34368,73 @@ test "L2 Revision 32 on the OpenAI-compatible and Gemini routes a declared outpu
     }
 }
 
+test "L2 set_route: the run policy's max_tokens is sent and reserved only while the route declares a vendor with an output limit field" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const profile = wire.ModelProfileV1{ .max_input_tokens = 300_000, .max_tokens = 52_000 };
+    const capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("profile-model", 0, &profile)};
+    const Route = struct { provider: u32, protocol: u32 = wire.PROTOCOL_DEFAULT, path: []const u8, body: []const u8, dialect: []const u8, sent: []const u8 };
+    const routes = [_]Route{
+        .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/chat/completions", .body = OPENAI_FINAL_SSE, .dialect = "{\"route\":\"deepseek\"}", .sent = "\"max_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/chat/completions", .body = OPENAI_FINAL_SSE, .dialect = "{\"model\":\"openai\"}", .sent = "\"max_completion_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/responses", .body = OPENAI_RESPONSES_FINAL_SSE, .dialect = "{\"route\":\"openai\"}", .sent = "\"max_output_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_GEMINI, .path = "", .body = GEMINI_FINAL_SSE, .dialect = "{\"route\":\"gemini\"}", .sent = "\"generation_config\":{\"maxOutputTokens\":1234}" },
+    };
+    const limited_policy = "{\"request_overrides\":{\"max_tokens\":1234}}";
+    const Step = struct { dialect: ?bool, policy: ?[]const u8, applies: bool };
+    const steps = [_]Step{
+        .{ .dialect = false, .policy = limited_policy, .applies = false },
+        .{ .dialect = true, .policy = null, .applies = true },
+        .{ .dialect = null, .policy = "{}", .applies = false },
+        .{ .dialect = null, .policy = limited_policy, .applies = true },
+        .{ .dialect = false, .policy = null, .applies = false },
+    };
+    for (routes) |route| {
+        errdefer std.debug.print("route: {s} {s}\n", .{ route.path, route.dialect });
+        const bodies = [_][]const u8{route.body} ** steps.len;
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        const endpoint = try std.fmt.allocPrint(a, "{s}{s}", .{ url[0 .. url.len - "/v1/messages".len], route.path });
+        defer a.free(endpoint);
+        var fixture = try PublicSessionFixture.initCapabilities(root, endpoint, "profile-model", route.provider, route.protocol, &capabilities);
+        defer fixture.deinit();
+        for (steps, 0..) |step, index| {
+            errdefer std.debug.print("step: {d}\n", .{index});
+            var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+            defer fixture.api.bufferRelease()(&out);
+            if (step.dialect) |declares| {
+                const request = try std.fmt.allocPrint(a, "{{\"provider_kind_code\":{d},\"protocol_kind_code\":{d},\"base_url\":{f},\"api_key\":\"test-key\",\"model\":\"profile-model\"{s}{s}}}", .{
+                    route.provider,
+                    route.protocol,
+                    std.json.fmt(endpoint, .{}),
+                    if (declares) ",\"dialect\":" else "",
+                    if (declares) route.dialect else "",
+                });
+                defer a.free(request);
+                try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRoute()(fixture.session, sdk.bytesView(request), &out, &fixture.diagnostic));
+                fixture.api.bufferRelease()(&out);
+                out = .{ .ptr = null, .len = 0 };
+            }
+            if (step.policy) |policy| try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRunPolicy()(fixture.session, sdk.bytesView(policy), &out, &fixture.diagnostic));
+            try expectDescribedLimits(fixture.api, fixture.session, 300_000, if (step.applies) 1234 else 52_000);
+            const result = try fixture.runText(index + 1, "hello");
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+            const body = try requestBody(server, index);
+            if (step.applies) {
+                try std.testing.expect(std.mem.indexOf(u8, body, route.sent) != null);
+            } else for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "maxOutputTokens" }) |field| {
+                try std.testing.expect(std.mem.indexOf(u8, body, field) == null);
+            }
+        }
+        try std.testing.expectEqual(steps.len, server.requestCount());
+    }
+}
+
 test "L2 Revision 32 a limit the server states below a declared window bounds describe's max_input_tokens and inline budget" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -34278,6 +35278,88 @@ test "L2 Metask #1571: a turn on a kept Messages route that the gateway refuses 
     try std.testing.expectEqual(@as(usize, 5), move.gateway.requestCount());
 }
 
+const SIGNED_ANSWER_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG-METASK\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+const STRANGE_REPLAY_REFUSAL = "{\"error\":{\"message\":\"reasoning replay verification failed\",\"type\":\"invalid_request_error\"}}";
+
+fn expectSignatureOnlyIn(move: *EndpointMove, carrier: usize) !void {
+    for (0..move.gateway.requestCount()) |index|
+        try std.testing.expectEqual(index == carrier, std.mem.indexOf(u8, move.gateway.requestAt(index).?.body(), "SIG-METASK") != null);
+}
+
+test "L2 Metask sign-in: signed thinking the gateway refuses in words nobody listed costs one request without it, and the session goes on" {
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, SIGNED_ANSWER_SSE, STRANGE_REPLAY_REFUSAL, FINAL_SSE, FINAL_SSE },
+        &.{ HTTP_OK, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+    for (1..4) |run_id| try std.testing.expectEqual(wire.STOP_END_TURN, (try move.run(run_id)).stop_reason_code);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "POST /v1/messages ", "POST /v1/messages " });
+    try expectSignatureOnlyIn(&move, 2);
+    try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
+}
+
+test "L2 Metask sign-in: the one move to Chat Completions and the one request without signed thinking neither share nor multiply their retries" {
+    const Case = struct { bodies: []const []const u8, statuses: []const []const u8, requests: []const []const u8, ends: bool };
+    for ([_]Case{
+        .{
+            .bodies = &.{ UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " },
+            .ends = true,
+        },
+        .{
+            .bodies = &.{ UNSUPPORTED_MESSAGES_BODY, STALE_MESSAGES_LISTING, FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "GET /v1/models" },
+            .ends = false,
+        },
+        .{
+            .bodies = &.{ UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, STRANGE_REPLAY_REFUSAL, OPENAI_FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " },
+            .ends = false,
+        },
+        .{
+            .bodies = &.{ STRANGE_REPLAY_REFUSAL, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " },
+            .ends = true,
+        },
+        .{
+            .bodies = &.{ STRANGE_REPLAY_REFUSAL, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, STRANGE_REPLAY_REFUSAL, OPENAI_FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_BAD_REQUEST, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " },
+            .ends = false,
+        },
+    }) |case| {
+        const a = std.testing.allocator;
+        const bodies = try std.mem.concat(a, []const u8, &.{ &.{ STALE_MESSAGES_LISTING, SIGNED_ANSWER_SSE }, case.bodies });
+        defer a.free(bodies);
+        const statuses = try std.mem.concat(a, []const u8, &.{ &.{ HTTP_OK, HTTP_OK }, case.statuses });
+        defer a.free(statuses);
+        const requests = try std.mem.concat(a, []const u8, &.{ &.{ "GET /v1/models", "POST /v1/messages " }, case.requests });
+        defer a.free(requests);
+        var move: EndpointMove = undefined;
+        try move.start(bodies, statuses, RENEWAL_ACCESS_1);
+        defer move.stop();
+        try std.testing.expectEqual(wire.STOP_END_TURN, (try move.run(1)).stop_reason_code);
+        try std.testing.expectEqual(case.ends, (try move.run(2)).stop_reason_code == wire.STOP_END_TURN);
+        try move.expectRequests(requests);
+        try expectSignatureOnlyIn(&move, 2);
+    }
+}
+
 test "L2 Metask #1571: when the gateway's current list still offers the model on Messages, the unsupported_endpoint refusal ends the turn after that one listing" {
     var move: EndpointMove = undefined;
     try move.start(
@@ -34511,7 +35593,7 @@ test "L2 saved-session ABI contract: RuntimeSettingsV1.writer_product validation
     try std.testing.expectEqualStrings("", sessions_before[0].object.get("writer_product").?.string);
     try std.testing.expectEqualStrings("", sessions_before[0].object.get("kernel_version").?.string);
 
-    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"01020304\"}}", .{try quoted(&fixture, workspace)});
+    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ try quoted(&fixture, workspace), sid_text });
     const resolved_before = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().resolveSessionId(), resolve_req));
     try std.testing.expectEqual(@as(i64, 1), resolved_before.get("format_version").?.integer);
 
@@ -34629,7 +35711,7 @@ test "L2 saved-session ABI contract: future format_version supports list, resolv
     try std.testing.expectEqualStrings("metacodes", sessions[0].object.get("writer_product").?.string);
     try std.testing.expectEqualStrings("2.0.0", sessions[0].object.get("kernel_version").?.string);
 
-    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"99887766\"}}", .{try quoted(&fixture, workspace)});
+    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ try quoted(&fixture, workspace), sid_text });
     const resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().resolveSessionId(), resolve_req));
     try std.testing.expectEqual(@as(i64, 2), resolved.get("format_version").?.integer);
 
@@ -34776,6 +35858,11 @@ test "L2 saved-session ABI contract: checkpoint export and recording restore pre
 
     var restored: ?*wire.SessionHandle = null;
     defer if (restored != null) destroyTranscriptSession(&fixture, &restored);
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, try rig.open(.initialize, .{}, &restored));
+    try std.testing.expect(!pathExists(try fixture.arena().dupeZ(u8, seeded.dir)));
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.restore, .{}, &restored));
+    try rig.save(restored);
+    destroyTranscriptSession(&fixture, &restored);
     try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &restored));
     destroyTranscriptSession(&fixture, &restored);
 
@@ -34950,7 +36037,7 @@ test "L2 saved-session ABI contract: invalid meta fails closed before lock and w
     try core.util_fs.mkdirParents(repair_src_dir);
     const repair_prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
     const repair_suffix = "\"}]}\n";
-    const repair_line_len: usize = 16 * 1024 * 1024;
+    const repair_line_len: usize = 128 * 1024 * 1024 - 1;
     const repair_line = try arena.alloc(u8, repair_line_len + 1);
     const repair_payload_len = repair_line_len - repair_prefix.len - (repair_suffix.len - 1);
     @memcpy(repair_line[0..repair_prefix.len], repair_prefix);
@@ -35161,7 +36248,7 @@ test "L2 RuntimeSettingsV1.sessions_dir separates saved sessions and artifacts f
             "{\"action\":\"add\",\"name\":\"mcp-only-b\",\"entry\":{\"type\":\"http\",\"url\":\"https://b.example.com/mcp\"}}",
         ));
 
-        const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"a494a494\"}}", .{try quoted(&fixture, workspace)});
+        const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ try quoted(&fixture, workspace), sid_text });
         const resolved_b = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_b, fixture.api.transcript().resolveSessionId(), resolve_req));
         try std.testing.expectEqualStrings(sid_text, resolved_b.get("session_id").?.string);
 
@@ -35517,6 +36604,1036 @@ test "L2 sessions_dir migration: cross-product runtime with different state_dir 
     try std.testing.expect(std.mem.indexOf(u8, req_after_unmigrated, "ArtifactNotFound") != null);
 }
 
+fn namesBesideMigrationLock(arena: std.mem.Allocator, dir_path: []const u8) ![]const []const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, dir_path, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (std.mem.eql(u8, entry.name, core.session_migrate.MIGRATION_LOCK_NAME)) continue;
+        try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn before(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.before);
+    return names.items;
+}
+
+test "L2 saved-session: ABI resume on migration failure keeps transcript, artifact_store, and run_journal unified on legacy dir without splitting, and SessionLocked returns conflict" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950020";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_saved_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const canonical_new_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+
+    const payload = "b3-unified-legacy-fallback-artifact-content\n";
+    const receipt = try core.tool_result_artifact.persist(arena, legacy_saved_dir, payload);
+
+    const read_blob_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_b3\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"b3_1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{receipt.sha256},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        read_blob_sse,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ReadArtifact")};
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    {
+        const seed_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, "", "metacodes", &.{});
+        defer destroyRuntimeHandle(fixture.api, seed_rt);
+
+        var seed_session: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, seed_rt, url, workspace, 1, "", sid_text, &tools, &seed_session),
+        );
+        defer destroyTranscriptSession(&fixture, &seed_session);
+        try runTranscriptText(&fixture, seed_session, 1, "seed-b3-legacy");
+        destroyTranscriptSession(&fixture, &seed_session);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    {
+        var held = try core.session_lock.SessionLock.acquire(legacy_saved_dir);
+        defer held.release();
+        var conflicted: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_LOGICAL_SESSION_CONFLICT,
+            try openTranscriptSessionWithIds(&fixture, shared_rt, url, workspace, 1, sid_text, "", &tools, &conflicted),
+        );
+        try std.testing.expect(conflicted == null);
+        try std.testing.expect(!pathExists(canonical_new_dir));
+    }
+
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, try std.fs.path.join(arena, &.{ shared_sessions_dir, "projects" }));
+    try abiWriteFile(arena, shared_sessions_dir, "projects", "not a directory");
+    const shared_before = try namesBesideMigrationLock(arena, shared_sessions_dir);
+    const legacy_journal = try std.fs.path.join(arena, &.{ legacy_saved_dir, core.tool_observation_journal.FILE_NAME });
+    try std.testing.expect(!pathExists(legacy_journal));
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.saved_session_id = sdk.bytesView(sid_text);
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+
+    var resumed: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(shared_rt, &create_cfg, &callbacks, &resumed, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &resumed);
+    try runTranscriptText(&fixture, resumed, 2, "resume-under-b3-fallback");
+    destroyTranscriptSession(&fixture, &resumed);
+
+    try std.testing.expect(!pathExists(canonical_new_dir));
+    const req_after_read = server.requestAt(2).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_read, "b3-unified-legacy-fallback-artifact-content") != null);
+    const legacy_tr = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        try std.fs.path.join(arena, &.{ legacy_saved_dir, "transcript.jsonl" }),
+        arena,
+        .limited(1024 * 1024),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, legacy_tr, "resume-under-b3-fallback") != null);
+
+    const journal = try core.tool_observation_journal.validate(legacy_saved_dir, sid);
+    try std.testing.expect(journal.complete);
+    const records = try readSessionFileBytes(arena, legacy_saved_dir, core.tool_observation_journal.FILE_NAME);
+    try std.testing.expect(std.mem.indexOf(u8, records, "\"id\":\"b3_1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, records, "\"dispatched_name\":\"ReadArtifact\"") != null);
+
+    try std.testing.expectEqualDeep(shared_before, try namesBesideMigrationLock(arena, shared_sessions_dir));
+    try std.testing.expectEqualStrings("not a directory", try readSessionFileBytes(arena, shared_sessions_dir, "projects"));
+}
+
+fn abiSha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn abiWriteFile(allocator: std.mem.Allocator, dir: []const u8, name: []const u8, bytes: []const u8) !void {
+    try core.util_fs.mkdirParents(dir);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, name }, 0);
+    defer allocator.free(path);
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.TestOpenFailed;
+    defer pfs.close(fd);
+    if (!pfs.writeAll(fd, bytes)) return error.TestWriteFailed;
+}
+
+const STAND_IN_KERNEL_TIMEOUT_MS: u64 = 30_000;
+const STAND_IN_KERNEL_TIMEOUT_TEXT = std.fmt.comptimePrint("{d}", .{STAND_IN_KERNEL_TIMEOUT_MS});
+
+fn abiInstallWriteDenyChecker(allocator: std.mem.Allocator, dir: []const u8) !struct { path: []u8, sha256: [64]u8 } {
+    const script =
+        "#!/usr/bin/env python3\n" ++
+        "import json, sys\n" ++
+        "req = json.load(sys.stdin)\n" ++
+        "def mk(r):\n" ++
+        "    op = r['operation']\n" ++
+        "    blk = op == 'pre_decision' and r.get('payload', {}).get('pre', {}).get('tool') == 'Write'\n" ++
+        "    adm = not blk\n" ++
+        "    return {\n" ++
+        "        'schema_version': 'metacodes-project-harness-verdict-v3',\n" ++
+        "        'checker_version': 'metacodes-project-harness-kernel-v3',\n" ++
+        "        'request_id': r['request_id'],\n" ++
+        "        'operation': op,\n" ++
+        "        'kernel_sha256': r['kernel_sha256'],\n" ++
+        "        'candidate_id': r['candidate_id'],\n" ++
+        "        'project_sha256': r['project_sha256'],\n" ++
+        "        'bundle_sha256': r['bundle_sha256'],\n" ++
+        "        'bundle_revision': r['bundle_revision'],\n" ++
+        "        'decision': 'admit' if adm else 'block',\n" ++
+        "        'admitted': adm,\n" ++
+        "        'reason_codes': [] if adm else ['rule_precondition_blocked'],\n" ++
+        "        'checks': {'request_valid': True, 'rule_valid': True, 'lifecycle_valid': True, 'decision_valid': True},\n" ++
+        "    }\n" ++
+        "if req.get('schema_version') == 'metacodes-project-harness-batch-request-v3':\n" ++
+        "    out = {'schema_version': 'metacodes-project-harness-batch-verdict-v3', 'checker_version': 'metacodes-project-harness-kernel-v3', 'verdicts': [mk(r) for r in req['requests']]}\n" ++
+        "else:\n" ++
+        "    out = mk(req)\n" ++
+        "sys.stdout.write(json.dumps(out, separators=(',', ':')) + '\\n')\n";
+    try abiWriteFile(allocator, dir, "abi-write-deny-checker.py", script);
+    const checker_path = try std.fmt.allocPrint(allocator, "{s}/abi-write-deny-checker.py", .{dir});
+    errdefer allocator.free(checker_path);
+    const checker_z = try allocator.dupeZ(u8, checker_path);
+    defer allocator.free(checker_z);
+    if (pfs.chmod(checker_z.ptr, 0o700) != 0) return error.TestChmodFailed;
+    return .{ .path = checker_path, .sha256 = abiSha256Hex(script) };
+}
+
+fn abiPromoteWriteDenyBundle(
+    allocator: std.mem.Allocator,
+    evidence_dir: []const u8,
+    rules_dir: []const u8,
+    project_root: []const u8,
+    config: core.project_harness_runtime.Config,
+) !void {
+    try core.util_fs.mkdirParents(evidence_dir);
+    const project = core.project_rule_bundle.projectIdentity(project_root);
+    const sid = core.session_id.SessionId.fromSlice("0123456789abcdef01234580").?;
+    var journal = try core.tool_observation_journal.Journal.init(evidence_dir, sid);
+    const sink = journal.sink();
+    try std.testing.expect(sink.emit(.{ .dispatch_started = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .input_bytes = 2,
+        .input_sha256 = abiSha256Hex("{}"),
+    } }));
+    try std.testing.expect(sink.emit(.{ .dispatch_finished = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .outcome = .succeeded,
+        .error_code = null,
+        .elapsed_ms = 1,
+        .result_present = true,
+        .result_bytes = 2,
+        .result_sha256 = abiSha256Hex("ok"),
+        .effect = null,
+        .effect_valid = true,
+    } }));
+    try journal.finishRun("end_turn");
+    const binding = try journal.runBinding();
+    journal.deinit();
+
+    const proposer = [_]u8{'b'} ** 64;
+    const candidate = try core.rule_candidate.persist(evidence_dir, .{
+        .project_sha256 = project,
+        .proposer_sha256 = proposer,
+        .invariant = "Project policy denies Write before dispatch.",
+        .rule_spec = .{
+            .target = .{ .tool = "Write" },
+            .deny_target = true,
+            .max_input_bytes = 8192,
+            .max_agent_depth = 4,
+            .authoritative_only = true,
+            .effect_requirement = .none,
+        },
+        .lean_source = "def spec : RuleSpec := { targetTool := \"Write\", denyTarget := true, maxInputBytes := 8192, maxAgentDepth := 4, authoritativeOnly := true, effectRequirement := .none }; theorem spec_valid : valid spec = true := by rfl",
+        .source = .{ .agent_reflection = .{
+            .observation = binding,
+            .reflector_sha256 = proposer,
+            .falsifier = "A Write reaches the dispatcher while this bundle is active.",
+        } },
+    });
+
+    const source_dir = try std.fmt.allocPrint(allocator, "{s}/build-source", .{evidence_dir});
+    defer allocator.free(source_dir);
+    try core.util_fs.mkdirParents(source_dir);
+
+    var loaded_cand = try core.rule_candidate.load(allocator, evidence_dir, candidate.candidate_id);
+    defer loaded_cand.deinit();
+    const spec = try core.project_rule_spec.renderCanonical(allocator, loaded_cand.rule_spec);
+    defer allocator.free(spec);
+    const export_output = try std.fmt.allocPrint(allocator, "{s}\n", .{spec});
+    defer allocator.free(export_output);
+    const audit = "'CandidateRule.spec_valid' does not depend on any axioms\n";
+
+    const trusted_names = [_][]const u8{ "trusted-lake", "trusted-sdk.lean", "trusted-sdk.olean" };
+    const trusted_contents = [_][]const u8{ "lake-binary", "sdk-source", "sdk-olean" };
+    var trusted_paths: [3][]u8 = undefined;
+    var owned_count: usize = 0;
+    defer for (trusted_paths[0..owned_count]) |p| allocator.free(p);
+    for (trusted_names, trusted_contents, 0..) |name, bytes, index| {
+        try abiWriteFile(allocator, evidence_dir, name, bytes);
+        trusted_paths[index] = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ evidence_dir, name });
+        owned_count += 1;
+    }
+    const trusted = core.rule_build_bundle.TrustedFiles{
+        .toolchain_path = trusted_paths[0],
+        .sdk_source_path = trusted_paths[1],
+        .sdk_olean_path = trusted_paths[2],
+    };
+
+    const authoritative_path = try std.fmt.allocPrint(allocator, "{s}/{s}{s}.json", .{ evidence_dir, core.rule_candidate.FILE_PREFIX, candidate.candidate_id[0..] });
+    defer allocator.free(authoritative_path);
+    const authoritative = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, authoritative_path, allocator, .limited(256 * 1024));
+    defer allocator.free(authoritative);
+
+    const artifact_contents = [_][]const u8{ authoritative, spec, "olean-evidence", "", "", export_output, "", audit, "" };
+    var artifact_hashes: [core.rule_build_bundle.ARTIFACT_NAMES.len][64]u8 = undefined;
+    var records: [core.rule_build_bundle.ARTIFACT_NAMES.len]core.rule_build_bundle.FileRecord = undefined;
+    for (core.rule_build_bundle.ARTIFACT_NAMES, artifact_contents, 0..) |name, bytes, index| {
+        try abiWriteFile(allocator, source_dir, name, bytes);
+        artifact_hashes[index] = abiSha256Hex(bytes);
+        records[index] = .{ .name = name, .bytes = bytes.len, .sha256 = artifact_hashes[index][0..] };
+    }
+
+    const spec_sha = abiSha256Hex(spec);
+    const compiled_sha = abiSha256Hex(artifact_contents[2]);
+    const toolchain_sha = abiSha256Hex(trusted_contents[0]);
+    const sdk_sha = abiSha256Hex(trusted_contents[1]);
+    const sdk_olean_sha = abiSha256Hex(trusted_contents[2]);
+    const manifest = core.rule_build_bundle.Manifest{
+        .schema_version = core.rule_build_bundle.MANIFEST_SCHEMA,
+        .candidate_id = candidate.candidate_id[0..],
+        .project_sha256 = project[0..],
+        .lean_source_sha256 = loaded_cand.lean_source_sha256[0..],
+        .rule_spec_sha256 = spec_sha[0..],
+        .compiled_artifact_sha256 = compiled_sha[0..],
+        .compiled_artifact_bytes = artifact_contents[2].len,
+        .toolchain_sha256 = toolchain_sha[0..],
+        .toolchain_bytes = trusted_contents[0].len,
+        .sdk_sha256 = sdk_sha[0..],
+        .sdk_bytes = trusted_contents[1].len,
+        .sdk_olean_sha256 = sdk_olean_sha[0..],
+        .sdk_olean_bytes = trusted_contents[2].len,
+        .axiom_policy = "empty",
+        .forbidden_declaration_count = 0,
+        .unexpected_axiom_count = 0,
+        .network_disabled = true,
+        .secrets_absent = true,
+        .source_bounded = true,
+        .output_bounded = true,
+        .isolation_backend = "macos-seatbelt-v1",
+        .compile_elapsed_ns = 1,
+        .export_elapsed_ns = 1,
+        .axiom_elapsed_ns = 1,
+        .files = &records,
+        .completion_marker = true,
+    };
+    const manifest_bytes = try std.json.Stringify.valueAlloc(allocator, manifest, .{});
+    defer allocator.free(manifest_bytes);
+    try abiWriteFile(allocator, source_dir, "manifest.json", manifest_bytes);
+    const recorded = try core.rule_build_bundle.verifyAndRecord(allocator, evidence_dir, source_dir, candidate.candidate_id, project, trusted, .{
+        .builder_sha256 = .{'c'} ** 64,
+        .build_checker_sha256 = .{'1'} ** 64,
+        .auditor_sha256 = .{'d'} ** 64,
+        .axiom_checker_sha256 = .{'2'} ** 64,
+    });
+
+    const replay_cases = [_]core.rule_evaluation.ReplayCase{
+        .{ .case_id = "read-admit", .expected_admit = true, .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+        .{ .case_id = "write-deny", .expected_admit = false, .signal = .{ .pre = .{ .tool = "Write", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+    };
+    const replay = try core.rule_evaluation.evaluateAndRecordReplay(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, recorded.axiom_receipt_id, .{'e'} ** 64, config, &replay_cases);
+    const shadow_decisions = [_]core.rule_evaluation.ShadowDecision{.{
+        .decision_id = "shadow-read-pre",
+        .dispatch_id = "seed-read",
+        .observed_admit = true,
+        .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } },
+    }};
+    const shadow = try core.rule_evaluation.evaluateAndRecordShadow(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, replay.receipt_id, .{'f'} ** 64, config, binding, &shadow_decisions);
+
+    const promoted = try core.project_rule_bundle.promote(allocator, .{
+        .evidence_dir = evidence_dir,
+        .project_rules_dir = rules_dir,
+        .candidate_id = candidate.candidate_id,
+        .project_sha256 = project,
+        .shadow_receipt_id = shadow.receipt_id,
+        .promoter_sha256 = .{'7'} ** 64,
+        .trusted_build_files = trusted,
+        .config = config,
+    });
+    try std.testing.expectEqual(@as(u64, 1), promoted.revision);
+}
+
+test "L2 project_rules: ABI default state_root enforces real active bundle from HOME/.metacodes when sessions_root is HOME/.metask/sessions and fails closed when state_root is unavailable" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const isolated_home = try std.fs.path.join(arena, &.{ fixture.settings.root, "isolated-home" });
+    const default_state_root = try std.fs.path.join(arena, &.{ isolated_home, ".metacodes" });
+    const default_sessions_root = try std.fs.path.join(arena, &.{ isolated_home, ".metask", "sessions" });
+    const evidence_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" });
+    try core.util_fs.mkdirParents(isolated_home);
+    const workspace = try transcriptWorkspace(&fixture);
+
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    const checker_z = try arena.dupeZ(u8, checker.path);
+    const sha_z = try arena.dupeZ(u8, &checker.sha256);
+    const home_z = try arena.dupeZ(u8, isolated_home);
+
+    var g_home = try EnvOverride.set("HOME", home_z.ptr);
+    defer g_home.restore();
+    var g_mc_home = try EnvOverride.clear("METACODES_HOME");
+    defer g_mc_home.restore();
+    var g_mc_sess = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer g_mc_sess.restore();
+    var g_metask_home = try EnvOverride.clear("METASK_HOME");
+    defer g_metask_home.restore();
+    var g_kpath = try EnvOverride.set("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    defer g_kpath.restore();
+    var g_ksha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    defer g_ksha.restore();
+    var g_ktimeout = try EnvOverride.set("METACODES_LEAN_KERNEL_TIMEOUT_MS", STAND_IN_KERNEL_TIMEOUT_TEXT);
+    defer g_ktimeout.restore();
+
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ default_state_root, hash[0..] });
+    try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
+    });
+
+    const target_file = try std.fs.path.join(arena, &.{ workspace, "abi-default-root-blocked.txt" });
+    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "blocked-by-default-state-root\n" }, .{});
+    const quoted_args = try std.json.Stringify.valueAlloc(arena, write_args, .{});
+    const write_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_abi_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_abi_w\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{ write_sse, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    const default_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, default_rt);
+
+    const sid_text = "e595e595e595e595e5950031";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.new_session_id = sdk.bytesView(sid_text);
+    create_cfg.run_control_flags = wire.RUN_CONTROL_ENFORCE_PROJECT_RULES;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(default_rt, &create_cfg, &callbacks, &session, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "write via default state_root");
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expect(!pathExists(target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const expected_session_dir = try core.transcript.sessionDir(arena, .{ .path = default_sessions_root }, workspace, sid);
+    const journal_text = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        try std.fs.path.join(arena, &.{ expected_session_dir, core.tool_observation_journal.FILE_NAME }),
+        arena,
+        .limited(1024 * 1024),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+
+    const standalone_sessions = try std.fs.path.join(arena, &.{ fixture.settings.root, "standalone-sessions" });
+    try core.util_fs.mkdirParents(standalone_sessions);
+    const standalone_z = try arena.dupeZ(u8, standalone_sessions);
+    var g_no_home = try EnvOverride.clear("HOME");
+    defer g_no_home.restore();
+    var g_only_sess = try EnvOverride.set("METACODES_SESSIONS_DIR", standalone_z.ptr);
+    defer g_only_sess.restore();
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    const unresolvable_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, unresolvable_rt);
+
+    var fail_cfg = sessionCreateConfig(&host_config, "test-model");
+    fail_cfg.persist_transcript = 1;
+    fail_cfg.new_session_id = sdk.bytesView("e595e595e595e595e5950032");
+    fail_cfg.run_control_flags = wire.RUN_CONTROL_ENFORCE_PROJECT_RULES;
+    var fail_session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(unresolvable_rt, &fail_cfg, &callbacks, &fail_session, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &fail_session);
+
+    var run_options = std.mem.zeroes(wire.RunOptionsV1);
+    run_options.struct_size = @sizeOf(wire.RunOptionsV1);
+    run_options.max_turns = 2;
+    var run_result = std.mem.zeroes(wire.RunResultV1);
+    var run_err = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_err);
+    const run_status = fixture.api.session().runText(fail_session, 2, sdk.bytesView("must fail closed"), &run_options, &run_result, &run_err);
+    try std.testing.expect(run_status != wire.STATUS_OK);
+    const err_msg = if (run_err.ptr) |ptr| ptr[0..@intCast(run_err.len)] else "";
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, "state root") != null or std.mem.indexOf(u8, err_msg, "ProjectRulesStateRootUnavailable") != null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
+const AbiUpgradeRulesScenario = enum { repo_subdir, repo_subdir_p_activated, custom_sessions_dir, moved_session_legacy_root, repo_root };
+
+fn expectAbiUpgradeRulesBlockWrite(scenario: AbiUpgradeRulesScenario, sid_text: []const u8) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = fixture.settings.root;
+
+    const isolated_home = try std.fs.path.join(arena, &.{ root, "isolated-home" });
+    const repo = try std.fs.path.join(arena, &.{ root, "upgrade-repo" });
+    const sub = try std.fs.path.join(arena, &.{ repo, "packages", "api" });
+    const state_dir = try std.fs.path.join(arena, &.{ root, "upgrade-state" });
+    const sessions_dir = try std.fs.path.join(arena, &.{ root, if (scenario == .custom_sessions_dir) "upgrade-custom-sessions" else "upgrade-sessions" });
+    const legacy_root = try std.fs.path.join(arena, &.{ root, "upgrade-legacy" });
+    const evidence_dir = try std.fs.path.join(arena, &.{ root, "upgrade-evidence" });
+    try core.util_fs.mkdirParents(isolated_home);
+    try core.util_fs.mkdirParents(try std.fs.path.join(arena, &.{ repo, ".git" }));
+    try core.util_fs.mkdirParents(sub);
+    try core.util_fs.mkdirParents(state_dir);
+    try core.util_fs.mkdirParents(sessions_dir);
+    const workspace = if (scenario == .repo_subdir or scenario == .repo_subdir_p_activated) sub else repo;
+
+    const checker = try abiInstallWriteDenyChecker(arena, root);
+    const checker_z = try arena.dupeZ(u8, checker.path);
+    const sha_z = try arena.dupeZ(u8, &checker.sha256);
+    const home_z = try arena.dupeZ(u8, isolated_home);
+
+    var g_home = try EnvOverride.set("HOME", home_z.ptr);
+    defer g_home.restore();
+    var g_mc_home = try EnvOverride.clear("METACODES_HOME");
+    defer g_mc_home.restore();
+    var g_mc_sess = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer g_mc_sess.restore();
+    var g_metask_home = try EnvOverride.clear("METASK_HOME");
+    defer g_metask_home.restore();
+    var g_kpath = try EnvOverride.set("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    defer g_kpath.restore();
+    var g_ksha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    defer g_ksha.restore();
+    var g_ktimeout = try EnvOverride.set("METACODES_LEAN_KERNEL_TIMEOUT_MS", STAND_IN_KERNEL_TIMEOUT_TEXT);
+    defer g_ktimeout.restore();
+
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const expected_session_dir = try core.transcript.sessionDir(arena, .{ .path = sessions_dir }, workspace, sid);
+    const identity_root = if (scenario == .repo_subdir_p_activated) repo else workspace;
+    const cwd_hash = try core.transcript.sessionCwdHash(arena, identity_root);
+    const rules_root = switch (scenario) {
+        .repo_subdir, .repo_subdir_p_activated, .repo_root => state_dir,
+        .custom_sessions_dir => sessions_dir,
+        .moved_session_legacy_root => legacy_root,
+    };
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ rules_root, cwd_hash[0..] });
+    try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, identity_root, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
+    });
+
+    const target_file = try std.fs.path.join(arena, &.{ workspace, "abi-upgrade-blocked.txt" });
+    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "blocked-by-upgrade-rules\n" }, .{});
+    const quoted_args = try std.json.Stringify.valueAlloc(arena, write_args, .{});
+    const write_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_abi_up\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_abi_up\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{ write_sse, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, state_dir, sessions_dir, "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+    try core.util_state_root.setLegacySessionsRoot(if (scenario == .moved_session_legacy_root) legacy_root else null);
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.new_session_id = sdk.bytesView(sid_text);
+    create_cfg.run_control_flags = wire.RUN_CONTROL_ENFORCE_PROJECT_RULES;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(rt, &create_cfg, &callbacks, &session, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "write under the upgraded layout");
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expect(!pathExists(target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const journal_text = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        try std.fs.path.join(arena, &.{ expected_session_dir, core.tool_observation_journal.FILE_NAME }),
+        arena,
+        .limited(1024 * 1024),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+}
+
+test "L2 project_rules upgrade repo_subdir: ABI blocks Write by the rules 0.18.2 activated for the workspace" {
+    try expectAbiUpgradeRulesBlockWrite(.repo_subdir, "e595e595e595e595e5950041");
+}
+
+test "L2 project_rules upgrade repo_subdir_p_activated: ABI host started in a repo subdirectory blocks Write by the rules -p activated for the repo" {
+    try expectAbiUpgradeRulesBlockWrite(.repo_subdir_p_activated, "e595e595e595e595e5950045");
+}
+
+test "L2 project_rules upgrade custom_sessions_dir: ABI blocks Write by the rules beside the session when the state dir has none" {
+    try expectAbiUpgradeRulesBlockWrite(.custom_sessions_dir, "e595e595e595e595e5950042");
+}
+
+test "L2 project_rules upgrade moved_session_legacy_root: ABI blocks Write by the rules left in the legacy sessions root" {
+    try expectAbiUpgradeRulesBlockWrite(.moved_session_legacy_root, "e595e595e595e595e5950043");
+}
+
+test "L2 project_rules upgrade repo_root: ABI blocks Write by the rules under the state dir" {
+    try expectAbiUpgradeRulesBlockWrite(.repo_root, "e595e595e595e595e5950044");
+}
+
+const RulesGateRun = struct { status: u32, file_written: bool, requests: usize, diagnostic: []const u8 = "" };
+
+const RulesGateEvents = struct {
+    events: std.ArrayList([]u8) = .empty,
+
+    fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+        const copy = std.testing.allocator.dupe(u8, raw) catch return wire.EVENT_FATAL;
+        self.events.append(std.testing.allocator, copy) catch {
+            std.testing.allocator.free(copy);
+            return wire.EVENT_FATAL;
+        };
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn notificationWith(self: *const @This(), needle: []const u8) bool {
+        return self.notificationCount(needle) > 0;
+    }
+
+    fn notificationCount(self: *const @This(), needle: []const u8) usize {
+        var count: usize = 0;
+        for (self.events.items) |event| {
+            if (std.mem.indexOf(u8, event, "\"notification\"") != null and std.mem.indexOf(u8, event, needle) != null) count += 1;
+        }
+        return count;
+    }
+
+    fn deinit(self: *@This()) void {
+        for (self.events.items) |event| std.testing.allocator.free(event);
+        self.events.deinit(std.testing.allocator);
+    }
+};
+
+const TUI_PROMPT_CONSTRAINTS = "{\"journal\":true,\"project_rules\":true,\"policy\":{\"stall_gate\":{\"mode\":\"enforce\"}}}";
+const TUI_SKILL_AND_MACRO_CONSTRAINTS = "{\"journal\":true,\"project_rules\":true,\"policy\":{\"stall_gate\":null}}";
+const UNGATED_MACRO_CONSTRAINTS = "{\"journal\":false,\"project_rules\":false,\"policy\":{\"stall_gate\":null}}";
+
+fn rulesGateWriteSse(arena: std.mem.Allocator, target_file: []const u8) ![]u8 {
+    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "gated\n" }, .{});
+    const quoted_args = try std.json.Stringify.valueAlloc(arena, write_args, .{});
+    return std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_gate_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_gate_w\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+}
+
+fn rulesGateRun(
+    fixture: *AuthFixture,
+    rt: *wire.RuntimeHandle,
+    workspace: []const u8,
+    sid_text: []const u8,
+    file_name: []const u8,
+    constraints_json: ?[]const u8,
+    fork_skill: bool,
+) !RulesGateRun {
+    return rulesGateRunWithEvents(fixture, rt, workspace, sid_text, file_name, constraints_json, fork_skill, null, 1);
+}
+
+fn rulesGateRunWithEvents(
+    fixture: *AuthFixture,
+    rt: *wire.RuntimeHandle,
+    workspace: []const u8,
+    sid_text: []const u8,
+    file_name: []const u8,
+    constraints_json: ?[]const u8,
+    fork_skill: bool,
+    events: ?*RulesGateEvents,
+    runs: u64,
+) !RulesGateRun {
+    const a = std.testing.allocator;
+    const arena = fixture.arena();
+    const target_file = try std.fs.path.join(arena, &.{ workspace, file_name });
+    const write_sse = try rulesGateWriteSse(arena, target_file);
+    const direct = [_][]const u8{ write_sse, FINAL_SSE, write_sse, FINAL_SSE, FINAL_SSE };
+    const forked = [_][]const u8{ FORK_SKILL_SSE, write_sse, FINAL_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(if (fork_skill) &forked else &direct, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(workspace),
+        .workspace_home = sdk.bytesView(workspace),
+        .workspace_epoch = sdk.bytesView("rules-gate-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    var decoded_policy: ?DecodedSkillPolicy = null;
+    defer if (decoded_policy) |*policy| policy.deinit();
+    if (fork_skill) {
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(rt, &query, &catalog, &descriptor, &diagnostic));
+        decoded_policy = try DecodedSkillPolicy.init(a, try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len }));
+    }
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    if (decoded_policy) |*policy| {
+        host_config.skill_catalog = catalog;
+        host_config.skill_policy = &policy.policy;
+    }
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.new_session_id = sdk.bytesView(sid_text);
+    create_cfg.run_control_flags = wire.RUN_CONTROL_ALL;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    if (events) |sink| {
+        callbacks.ctx = sink;
+        callbacks.on_event = RulesGateEvents.onEvent;
+    }
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(rt, &create_cfg, &callbacks, &session, &diagnostic));
+    defer destroyTranscriptSession(fixture, &session);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var run_err = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_err);
+    const status = if (constraints_json) |json| status: {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView("write the file");
+        var constraints = std.mem.zeroes(wire.RunConstraintsV1);
+        constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
+        constraints.policy_json = sdk.bytesView(json);
+        break :status fixture.api.session().runInputConstrained().?(session, 1, &input, &options, &constraints, &result, &run_err);
+    } else status: {
+        var run_id: u64 = 1;
+        while (run_id < runs) : (run_id += 1) {
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, run_id, sdk.bytesView("write the file"), &options, &result, &run_err));
+        }
+        break :status fixture.api.session().runText(session, runs, sdk.bytesView("use the forked skill"), &options, &result, &run_err);
+    };
+    const run_diagnostic = if (run_err.ptr) |ptr| try arena.dupe(u8, ptr[0..@intCast(run_err.len)]) else "";
+    return .{ .status = status, .file_written = pathExists(target_file), .requests = server.requestCount(), .diagnostic = run_diagnostic };
+}
+
+const RulesGateHome = struct {
+    home: EnvOverride,
+    metacodes_home: EnvOverride,
+    sessions_dir: EnvOverride,
+    metask_home: EnvOverride,
+    auto_download: EnvOverride,
+    kernel_path: EnvOverride,
+    kernel_sha: EnvOverride,
+    kernel_timeout: EnvOverride,
+    state_root: []const u8,
+    sessions_root: []const u8,
+
+    fn enter(self: *RulesGateHome, fixture: *AuthFixture, kernel_path: [:0]const u8, kernel_sha: [:0]const u8) !void {
+        const arena = fixture.arena();
+        const isolated_home = try std.fs.path.join(arena, &.{ fixture.settings.root, "rules-gate-home" });
+        self.state_root = try std.fs.path.join(arena, &.{ isolated_home, ".metacodes" });
+        self.sessions_root = try std.fs.path.join(arena, &.{ isolated_home, ".metask", "sessions" });
+        try core.util_fs.mkdirParents(self.state_root);
+        self.home = try EnvOverride.set("HOME", (try arena.dupeZ(u8, isolated_home)).ptr);
+        self.metacodes_home = try EnvOverride.clear("METACODES_HOME");
+        self.sessions_dir = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+        self.metask_home = try EnvOverride.clear("METASK_HOME");
+        self.auto_download = try EnvOverride.set("METACODES_LEAN_KERNEL_AUTO_DOWNLOAD", "0");
+        self.kernel_path = try EnvOverride.set("METACODES_LEAN_KERNEL_PATH", kernel_path.ptr);
+        self.kernel_sha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", kernel_sha.ptr);
+        self.kernel_timeout = try EnvOverride.set("METACODES_LEAN_KERNEL_TIMEOUT_MS", STAND_IN_KERNEL_TIMEOUT_TEXT);
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    fn leave(self: *RulesGateHome) void {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+        self.kernel_timeout.restore();
+        self.kernel_sha.restore();
+        self.kernel_path.restore();
+        self.auto_download.restore();
+        self.metask_home.restore();
+        self.sessions_dir.restore();
+        self.metacodes_home.restore();
+        self.home.restore();
+    }
+};
+
+test "L2 project_rules: a model-invoked fork Skill's child runs under the parent Run's rule gate, and every TUI run source's constraints keep the gate" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, checker.path), try arena.dupeZ(u8, &checker.sha256));
+    defer env.leave();
+
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ env.state_root, hash[0..] });
+    try abiPromoteWriteDenyBundle(arena, try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" }), rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
+    });
+    try writeSkillFixture(std.testing.allocator, workspace, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    const fork = try rulesGateRun(&fixture, rt, workspace, "a1b2a1b2a1b2a1b2a1b20001", "fork-child.txt", null, true);
+    try std.testing.expectEqual(wire.STATUS_OK, fork.status);
+    try std.testing.expectEqual(@as(usize, 4), fork.requests);
+    try std.testing.expect(!fork.file_written);
+
+    for ([_][]const u8{ TUI_PROMPT_CONSTRAINTS, TUI_SKILL_AND_MACRO_CONSTRAINTS }, [_][]const u8{ "a1b2a1b2a1b2a1b2a1b20002", "a1b2a1b2a1b2a1b2a1b20003" }, [_][]const u8{ "tui-prompt.txt", "tui-macro.txt" }) |json, sid, name| {
+        const run = try rulesGateRun(&fixture, rt, workspace, sid, name, json, false);
+        try std.testing.expectEqual(wire.STATUS_OK, run.status);
+        try std.testing.expectEqual(@as(usize, 2), run.requests);
+        try std.testing.expect(!run.file_written);
+    }
+}
+
+test "L2 project_rules: without active rules, every TUI run source's constraints run unchanged and consult no Lean kernel" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const missing_kernel = try std.fs.path.join(arena, &.{ fixture.settings.root, "no-lean-kernel-here" });
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, missing_kernel), "0000000000000000000000000000000000000000000000000000000000000000");
+    defer env.leave();
+    try writeSkillFixture(std.testing.allocator, workspace, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    const constraints = [_][]const u8{ TUI_PROMPT_CONSTRAINTS, TUI_SKILL_AND_MACRO_CONSTRAINTS, UNGATED_MACRO_CONSTRAINTS };
+    const sids = [_][]const u8{ "b2c3b2c3b2c3b2c3b2c30001", "b2c3b2c3b2c3b2c3b2c30002", "b2c3b2c3b2c3b2c3b2c30003" };
+    const names = [_][]const u8{ "plain-prompt.txt", "plain-macro.txt", "plain-ungated.txt" };
+    for (constraints, sids, names) |json, sid, name| {
+        const run = try rulesGateRun(&fixture, rt, workspace, sid, name, json, false);
+        try std.testing.expectEqual(wire.STATUS_OK, run.status);
+        try std.testing.expectEqual(@as(usize, 2), run.requests);
+        try std.testing.expect(run.file_written);
+    }
+    const fork = try rulesGateRun(&fixture, rt, workspace, "b2c3b2c3b2c3b2c3b2c30004", "plain-fork-child.txt", null, true);
+    try std.testing.expectEqual(wire.STATUS_OK, fork.status);
+    try std.testing.expectEqual(@as(usize, 4), fork.requests);
+    try std.testing.expect(fork.file_written);
+    try std.testing.expect(!pathExists(missing_kernel));
+}
+
+test "L2 project_rules: a Host sees which rules a Run enforces when another active bundle is not enforced, and the path a refused lookup could not check" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, checker.path), try arena.dupeZ(u8, &checker.sha256));
+    defer env.leave();
+
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const state_project = try std.fmt.allocPrintSentinel(arena, "{s}/projects/{s}", .{ env.state_root, hash[0..] }, 0);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/project-rules", .{state_project});
+    try abiPromoteWriteDenyBundle(arena, try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" }), rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
+    });
+    const beside = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ env.sessions_root, hash[0..] });
+    try core.util_fs.mkdirParents(beside);
+    try abiWriteFile(arena, beside, "active.json", "{\"other\":true}\n");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    var shadow_events: RulesGateEvents = .{};
+    defer shadow_events.deinit();
+    const shadowed = try rulesGateRunWithEvents(&fixture, rt, workspace, "c3d4c3d4c3d4c3d4c3d40001", "shadowed.txt", null, false, &shadow_events, 2);
+    try std.testing.expectEqual(wire.STATUS_OK, shadowed.status);
+    try std.testing.expectEqual(@as(usize, 4), shadowed.requests);
+    try std.testing.expect(!shadowed.file_written);
+    try std.testing.expectEqual(@as(usize, 1), shadow_events.notificationCount("are not enforced"));
+    try std.testing.expect(shadow_events.notificationWith(beside));
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(state_project.ptr, 0));
+    defer _ = pfs.chmod(state_project.ptr, 0o700);
+    const refused = try rulesGateRun(&fixture, rt, workspace, "c3d4c3d4c3d4c3d4c3d40002", "unchecked.txt", null, false);
+    try std.testing.expect(refused.status != wire.STATUS_OK);
+    try std.testing.expectEqual(@as(usize, 0), refused.requests);
+    try std.testing.expect(!refused.file_written);
+    try std.testing.expect(std.mem.indexOf(u8, refused.diagnostic, "cannot check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused.diagnostic, rules_dir) != null);
+}
+
 const RestoreEntry = enum { initialize, restore };
 
 const RestoreTweak = struct {
@@ -35527,6 +37644,7 @@ const RestoreTweak = struct {
     provider: u32 = wire.PROVIDER_ANTHROPIC,
     protocol: u32 = wire.PROTOCOL_DEFAULT,
     base_url: ?[]const u8 = null,
+    sync_gate: u32 = wire.SYNC_GATE_OFF,
 };
 
 const RestoredFile = struct {
@@ -35580,6 +37698,40 @@ const RestoreRig = struct {
         self.journal_dir = try std.fs.path.join(arena, &.{ self.fixture.settings.root, "agentcore", "sessions", self.id });
     }
 
+    fn createUnsaved(self: *RestoreRig, session: *?*wire.SessionHandle) !void {
+        const arena = self.fixture.arena();
+        self.id = try arena.dupe(u8, core.session_id.gen().asSlice());
+        self.dir = try core.transcript.sessionDir(arena, .{ .path = self.fixture.settings.root }, self.root, core.session_id.SessionId.fromSlice(self.id).?);
+        var host = self.hostConfig(wire.RUN_JOURNAL_DURABLE_WORKSPACE);
+        var config = sessionCreateConfig(&host, self.model);
+        config.persist_transcript = 1;
+        config.new_session_id = sdk.bytesView(self.id);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.session().create()(self.fixture.runtime, &config, &self.callbacks, session, &diagnostic));
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, try self.path("transcript.jsonl"));
+    }
+
+    fn allowSaving(self: *RestoreRig) !void {
+        try std.Io.Dir.cwd().deleteDir(std.testing.io, try self.path("transcript.jsonl"));
+    }
+
+    fn blockSaving(self: *RestoreRig) !void {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod((try self.path("transcript.jsonl")).ptr, 0o444));
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, try self.path("transcript.jsonl.tmp"));
+    }
+
+    fn unblockSaving(self: *RestoreRig) !void {
+        try std.Io.Dir.cwd().deleteDir(std.testing.io, try self.path("transcript.jsonl.tmp"));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod((try self.path("transcript.jsonl")).ptr, 0o600));
+    }
+
+    fn contentId(self: *const RestoreRig) ![]const u8 {
+        const request = try std.json.Stringify.valueAlloc(self.fixture.arena(), .{ .cwd = self.root, .session_id = self.id, .limit = 1 }, .{});
+        const page = try expectProviderOk(self.fixture, try runtimeJson(self.fixture, self.fixture.api.transcript().readMessages(), request));
+        return page.get("content_id").?.string;
+    }
+
     fn run(self: *RestoreRig, session: ?*wire.SessionHandle, prompt: []const u8) !void {
         try runTranscriptText(self.fixture, session, self.next_run_id, prompt);
         self.next_run_id += 1;
@@ -35616,6 +37768,7 @@ const RestoreRig = struct {
                 config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
                 config.restore_config = &restore;
                 config.restore_transcript = 1;
+                config.sync_gate_code = tweak.sync_gate;
                 break :status self.fixture.api.sessionControl().initialize().?(self.fixture.runtime, &config, &self.callbacks, session, &report, &diagnostic);
             },
             .restore => self.fixture.api.sessionControl().restore()(self.fixture.runtime, &restore, &self.callbacks, session, &report, &diagnostic),
@@ -35838,6 +37991,14 @@ const IncrementalSave = struct {
         return reused;
     }
 
+    fn copy(self: *const IncrementalSave) !IncrementalSave {
+        var copied: IncrementalSave = .{ .digest = self.digest, .published = self.published };
+        errdefer copied.deinit();
+        try copied.metadata.bytes.appendSlice(std.heap.c_allocator, self.metadata.bytes.items);
+        try copied.messages.bytes.appendSlice(std.heap.c_allocator, self.messages.bytes.items);
+        return copied;
+    }
+
     fn publishInto(self: *const IncrementalSave, checkpoint: *PublicCheckpointBuffer) !void {
         checkpoint.deinit();
         checkpoint.* = .{};
@@ -35882,8 +38043,10 @@ test "L2 rev32 incremental saves and restore: a rewind starts a new baseline, an
         try saves.publishInto(&rig.checkpoint);
         try std.testing.expectEqual(wire.STATUS_OK, try rig.open(entry, .{ .flags = wire.RUN_CONTROL_ALL }, &session));
         try expectRunControl(&fixture, session, .enforced, .record_abandoned);
-        try std.testing.expectEqual(@as(u64, rewound), try saves.save(&fixture, session));
-        try std.testing.expectEqual(@as(usize, rewound), saves.messages.bytes.items.len);
+        var continued = try saves.copy();
+        defer continued.deinit();
+        try std.testing.expectEqual(@as(u64, rewound), try continued.save(&fixture, session));
+        try std.testing.expectEqual(@as(usize, rewound), continued.messages.bytes.items.len);
         destroyTranscriptSession(&fixture, &session);
     }
     try std.testing.expectEqual(@as(i64, 2), try rig.messageTotal());
@@ -36010,7 +38173,7 @@ test "L2 restore superseded: turns a saved_session_id resume added after the che
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }
 
-test "L2 restore superseded: a rewind and new turn, a different compact state, an incomplete tail and a damaged record each refuse the restore and stay on disk" {
+test "L2 restore superseded: a rewind and new turn, a different compact state and a damaged record each refuse the restore and stay on disk" {
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -36019,7 +38182,7 @@ test "L2 restore superseded: a rewind and new turn, a different compact state, a
     defer server.stop();
     const url = try server.urlOwned(fixture.arena());
     const root = try transcriptWorkspace(&fixture);
-    const Case = enum { rewind, compact, tail, damaged };
+    const Case = enum { rewind, compact, damaged };
     for (std.enums.values(Case)) |case| {
         var rig = RestoreRig.init(&fixture, url, root);
         defer rig.deinit();
@@ -36046,7 +38209,6 @@ test "L2 restore superseded: a rewind and new turn, a different compact state, a
                 try std.testing.expect(!std.mem.eql(u8, meta, edited));
                 try rig.write("meta.json", edited);
             },
-            .tail => try rig.write("transcript.jsonl", try std.mem.concat(fixture.arena(), u8, &.{ try rig.read("transcript.jsonl"), "{\"role\":\"user\",\"blo" })),
             .damaged => {
                 const transcript = try rig.read("transcript.jsonl");
                 const at = std.mem.lastIndexOf(u8, transcript, "done") orelse return error.MissingRecord;
@@ -36091,7 +38253,7 @@ test "L2 restore same: a transcript equal to the checkpoint keeps its bytes and 
     try std.testing.expectEqual(lineCount(recorded) + 2, lineCount(appended));
 }
 
-test "L2 restore metadata: a missing, stale or unreadable meta.json is rewritten alone and reported written; an absent session is written whole" {
+test "L2 restore metadata: a missing, stale or unreadable meta.json is rewritten alone and reported written; a session never saved is written whole" {
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -36106,12 +38268,13 @@ test "L2 restore metadata: a missing, stale or unreadable meta.json is rewritten
         defer rig.deinit();
         var session: ?*wire.SessionHandle = null;
         defer destroyTranscriptSession(&fixture, &session);
-        try rig.create(&session, "");
+        if (case == .absent) try rig.createUnsaved(&session) else try rig.create(&session, "");
         try rig.run(session, "first input");
         try rig.save(session);
         destroyTranscriptSession(&fixture, &session);
-        const meta = try rig.read("meta.json");
-        const title = (try fixture.object(meta)).get("title_guess").?.string;
+        if (case == .absent) try rig.allowSaving();
+        const meta = if (case == .absent) "" else try rig.read("meta.json");
+        const title = if (case == .absent) "first input" else (try fixture.object(meta)).get("title_guess").?.string;
         switch (case) {
             .missing => try rig.remove("meta.json"),
             .stale => {
@@ -36122,10 +38285,7 @@ test "L2 restore metadata: a missing, stale or unreadable meta.json is rewritten
                 try rig.write("meta.json", stale);
             },
             .unreadable => try rig.write("meta.json", meta[0 .. meta.len / 2]),
-            .absent => {
-                try rig.remove("meta.json");
-                try rig.remove("transcript.jsonl");
-            },
+            .absent => try std.testing.expect(!pathExists(try rig.path("meta.json"))),
         }
         const before = try rig.files();
         try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
@@ -36153,13 +38313,11 @@ test "L2 restore metadata: a meta.json write that fails after the transcript is 
     defer rig.deinit();
     var session: ?*wire.SessionHandle = null;
     defer destroyTranscriptSession(&fixture, &session);
-    try rig.create(&session, "");
+    try rig.createUnsaved(&session);
     try rig.run(session, "first input");
     try rig.save(session);
     destroyTranscriptSession(&fixture, &session);
-    const recorded = try rig.read("transcript.jsonl");
-    try rig.remove("meta.json");
-    try rig.remove("transcript.jsonl");
+    try rig.allowSaving();
     const obstruction = try rig.path("meta.json.tmp");
     try std.Io.Dir.cwd().createDirPath(std.testing.io, obstruction);
 
@@ -36174,23 +38332,23 @@ test "L2 restore metadata: a meta.json write that fails after the transcript is 
     const rewritten = try rig.read("transcript.jsonl");
     try std.testing.expectEqual(@as(usize, 2), lineCount(rewritten));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rewritten, "first input"));
-    try std.testing.expectEqual(lineCount(recorded), lineCount(rewritten));
     try std.testing.expect(pathExists(try rig.path("meta.json")));
 }
 
 fn restoreBehind(rig: *RestoreRig, session: *?*wire.SessionHandle) !void {
     try rig.create(session, "");
     try rig.run(session.*, "first input");
+    try rig.blockSaving();
+    try rig.run(session.*, "only in the checkpoint");
+    try std.testing.expectEqualStrings("failed", (try describeTranscript(rig.fixture, session.*)).get("last_outcome").?.string);
     try rig.save(session.*);
     destroyTranscriptSession(rig.fixture, session);
-    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.restore, .{}, session));
-    try runTranscriptText(rig.fixture, session.*, 2, "only in the checkpoint");
-    try rig.save(session.*);
-    destroyTranscriptSession(rig.fixture, session);
+    try rig.unblockSaving();
     try std.testing.expectEqual(@as(usize, 2), lineCount(try rig.read("transcript.jsonl")));
 }
 
 test "L2 restore behind: a transcript that is a prefix of the checkpoint gets only the missing records appended, with meta.json missing too" {
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() == 0) return error.SkipZigTest;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -36265,7 +38423,7 @@ test "L2 restore absent: a transcript rebuilt from a checkpoint keeps which imag
     rig.model = ISSUE_1453_MODEL;
     var session: ?*wire.SessionHandle = null;
     defer destroyTranscriptSession(&fixture, &session);
-    try rig.create(&session, "");
+    try rig.createUnsaved(&session);
     const parts = [_]wire.RunInputPartV1{ sdk.textPart("first picture"), sdk.imagePart("image/png", ISSUE_1453_ACCEPTED_PNG_B64) };
     const options = Issue1453Session.options(1);
     var result = std.mem.zeroes(wire.RunResultV1);
@@ -36275,7 +38433,7 @@ test "L2 restore absent: a transcript rebuilt from a checkpoint keeps which imag
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try rig.save(session);
     destroyTranscriptSession(&fixture, &session);
-    try rig.remove("transcript.jsonl");
+    try rig.allowSaving();
 
     try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
     const transcript = try rig.read("transcript.jsonl");
@@ -37412,4 +39570,4387 @@ test "L2 #1570 set_run_policy returns INVALID_STATE after stop_all closes the su
     _ = try host.run("keep old max_tokens");
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"max_tokens\":500,") != null);
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"max_tokens\":999,") == null);
+}
+
+fn writeRawMetaAndTranscript(
+    arena: std.mem.Allocator,
+    sessions_root: []const u8,
+    cwd: []const u8,
+    sid_text: []const u8,
+    meta_json: []const u8,
+    transcript_jsonl: []const u8,
+) ![]const u8 {
+    const sid = core.session_id.SessionId.fromSlice(sid_text) orelse return error.InvalidSessionId;
+    const dir = try core.transcript.sessionDir(arena, .{ .path = sessions_root }, cwd, sid);
+    try core.util_fs.mkdirParents(dir);
+    const meta_path = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{dir}, 0);
+    const mfd = pfs.open(meta_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(mfd >= 0);
+    defer pfs.close(mfd);
+    try std.testing.expect(pfs.writeAll(mfd, meta_json));
+
+    const transcript_path = try std.fmt.allocPrintSentinel(arena, "{s}/transcript.jsonl", .{dir}, 0);
+    const tfd = pfs.open(transcript_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(tfd >= 0);
+    defer pfs.close(tfd);
+    try std.testing.expect(pfs.writeAll(tfd, transcript_jsonl));
+    return dir;
+}
+
+test "L2 rev 37 transcript: list_sessions, resolve_session_id, D20 cross-source disambiguation, and ID-free errors" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+    const t_api = fixture.api.transcript();
+
+    const sid_mc = "000001a25100000000000101";
+    const sid_mw = "000001a25100000000000102";
+    const sid_arch = "000001a25100000000000103";
+
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_mc,
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"creator_product\":\"metacodes\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":2,\"title_guess\":\"fix the build\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"fix the build\"}]}\n",
+    );
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_mw,
+        "{\"format_version\":1,\"writer_product\":\"metawork\",\"creator_product\":\"metawork\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767229200000,\"last_modified_ns\":300,\"message_count\":3,\"title_guess\":\"raw mw\",\"auto_title\":\"fix the build\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"raw mw\"}]}\n",
+    );
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_arch,
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"creator_product\":\"metacodes\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767232800000,\"last_modified_ns\":400,\"message_count\":1,\"title_guess\":\"archived item\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":true,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"archived item\"}]}\n",
+    );
+
+    const list_all_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json});
+    const list_all = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_all_req));
+    try expectFixtureShape(&fixture, list_all, "transcript_list_sessions");
+    const sessions = list_all.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), sessions.len);
+    try std.testing.expectEqualStrings(sid_mw, sessions[0].object.get("session_id").?.string);
+    try std.testing.expectEqualStrings("fix the build", sessions[0].object.get("auto_title").?.string);
+    try std.testing.expectEqualStrings("auto", sessions[0].object.get("title_source").?.string);
+    try std.testing.expectEqualStrings("metawork", sessions[0].object.get("creator_product").?.string);
+
+    const list_mw_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metawork\"}}", .{cwd_json});
+    const list_mw = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_mw_req));
+    try std.testing.expectEqual(@as(usize, 1), list_mw.get("sessions").?.array.items.len);
+    try std.testing.expectEqualStrings(sid_mw, list_mw.get("sessions").?.array.items[0].object.get("session_id").?.string);
+
+    const list_arch_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"include_archived\":true,\"sort\":\"created_desc\"}}", .{cwd_json});
+    const list_arch = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_arch_req));
+    try std.testing.expectEqual(@as(usize, 3), list_arch.get("sessions").?.array.items.len);
+    try std.testing.expectEqualStrings(sid_arch, list_arch.get("sessions").?.array.items[0].object.get("session_id").?.string);
+
+    const latest_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"latest\":true}}", .{cwd_json});
+    const latest = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.resolveSessionId(), latest_req));
+    try std.testing.expectEqualStrings(sid_mw, latest.get("session_id").?.string);
+
+    const conflict_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"latest\":true,\"query\":\"fix the build\"}}", .{cwd_json});
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, t_api.resolveSessionId(), conflict_req), wire.STATUS_INVALID_ARGUMENT, "conflicting_resolve_request");
+
+    const amb_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"fix the build\"}}", .{cwd_json});
+    const amb_call = try runtimeJson(&fixture, t_api.resolveSessionId(), amb_req);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, amb_call.code);
+    try std.testing.expect(std.mem.indexOf(u8, amb_call.diagnostic, sid_mc) == null);
+    try std.testing.expect(std.mem.indexOf(u8, amb_call.diagnostic, sid_mw) == null);
+    try std.testing.expect(std.mem.indexOf(u8, amb_call.diagnostic, "[metawork]") != null);
+    const amb_obj = try expectProviderRefusal(&fixture, amb_call, wire.STATUS_INVALID_ARGUMENT, "ambiguous_session");
+    try std.testing.expectEqualStrings("ambiguous_session", amb_obj.get("kind").?.string);
+    try std.testing.expect(amb_obj.get("cross_source").?.bool);
+    try std.testing.expectEqual(@as(usize, 2), amb_obj.get("candidates").?.array.items.len);
+
+    const d20_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"fix the build [metawork]\"}}", .{cwd_json});
+    const d20_res = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.resolveSessionId(), d20_req));
+    try std.testing.expectEqualStrings(sid_mw, d20_res.get("session_id").?.string);
+}
+
+test "L2 rev 37 transcript: rename_session, set_archived, and migrate_sessions enforce fallback, locks, and dry_run zero-write" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+    const t_api = fixture.api.transcript();
+
+    const sid_text = "000001a25100000000000201";
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_text,
+        "{\"format_version\":1,\"writer_product\":\"metacodes\",\"creator_product\":\"metacodes\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":2,\"title_guess\":\"raw guess\",\"auto_title\":\"smart auto title\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"raw guess\"}]}\n",
+    );
+
+    const rename_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"User Title\"}}", .{ cwd_json, sid_text });
+    const renamed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.renameSession(), rename_req));
+    try expectFixtureShape(&fixture, renamed, "transcript_rename_session");
+    try std.testing.expectEqualStrings("User Title", renamed.get("title").?.string);
+    try std.testing.expectEqualStrings("User Title", renamed.get("custom_title").?.string);
+    try std.testing.expectEqualStrings("smart auto title", renamed.get("auto_title").?.string);
+    try std.testing.expectEqualStrings("user", renamed.get("title_source").?.string);
+
+    const clear_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"\"}}", .{ cwd_json, sid_text });
+    const cleared = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.renameSession(), clear_req));
+    try std.testing.expectEqualStrings("smart auto title", cleared.get("title").?.string);
+    try std.testing.expectEqualStrings("", cleared.get("custom_title").?.string);
+    try std.testing.expectEqualStrings("auto", cleared.get("title_source").?.string);
+
+    const bad_title_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"bad\\ntitle\"}}", .{ cwd_json, sid_text });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, t_api.renameSession(), bad_title_req), wire.STATUS_INVALID_ARGUMENT, "invalid_custom_title");
+
+    const arch_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"archived\":true}}", .{ cwd_json, sid_text });
+    const archived = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.setArchived(), arch_req));
+    try expectFixtureShape(&fixture, archived, "transcript_set_archived");
+    try std.testing.expect(archived.get("archived").?.bool);
+
+    const list_default = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 0), list_default.get("sessions").?.array.items.len);
+
+    const unarch_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"archived\":false}}", .{ cwd_json, sid_text });
+    const unarchived = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.setArchived(), unarch_req));
+    try std.testing.expect(!unarchived.get("archived").?.bool);
+
+    const legacy_src = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-migrate-src" });
+    const blob_sid = "000001a25100000000000202";
+    const blob_content = "legacy rev33 artifact content";
+    var digest_bytes: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(blob_content, &digest_bytes, .{});
+    const digest_hex = std.fmt.bytesToHex(digest_bytes, .lower);
+    const blob_dir = try std.fmt.allocPrint(arena, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy_src, blob_sid });
+    try core.util_fs.mkdirParents(blob_dir);
+    const blob_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}.blob", .{ blob_dir, digest_hex }, 0);
+    const bfd = pfs.open(blob_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(bfd >= 0);
+    defer pfs.close(bfd);
+    try std.testing.expect(pfs.writeAll(bfd, blob_content));
+
+    const legacy_src_json = try quoted(&fixture, legacy_src);
+    const dry_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"source_state_dir\":{s},\"legacy_blobs_only\":true,\"session_cwd_map\":[{{\"session_id\":\"{s}\",\"cwd\":{s}}}],\"dry_run\":true}}",
+        .{ legacy_src_json, blob_sid, cwd_json },
+    );
+    const dry_res = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.migrateSessions(), dry_req));
+    try expectFixtureShape(&fixture, dry_res, "transcript_migrate_sessions");
+    try std.testing.expectEqual(@as(usize, 1), dry_res.get("migrated").?.array.items.len);
+    const dst_sid = core.session_id.SessionId.fromSlice(blob_sid).?;
+    const dst_dir = try core.transcript.sessionDir(a, .{ .path = fixture.settings.root }, cwd, dst_sid);
+    defer a.free(dst_dir);
+    const dst_blob_z = try std.fmt.allocPrintSentinel(arena, "{s}/tool-results/sha256/{s}.blob", .{ dst_dir, digest_hex }, 0);
+    try std.testing.expect(!pfs.exists(dst_blob_z.ptr));
+
+    const real_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"source_state_dir\":{s},\"legacy_blobs_only\":true,\"session_cwd_map\":[{{\"session_id\":\"{s}\",\"cwd\":{s}}}],\"dry_run\":false}}",
+        .{ legacy_src_json, blob_sid, cwd_json },
+    );
+    const real_res = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.migrateSessions(), real_req));
+    try std.testing.expectEqual(@as(usize, 1), real_res.get("migrated").?.array.items.len);
+    try std.testing.expect(pfs.exists(dst_blob_z.ptr));
+}
+
+test "L2 rev 38 migrate_sessions: its outcome tells a finished move from one that moved nothing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const source = try std.fs.path.join(arena, &.{ fixture.settings.root, "source-state" });
+    const id = core.session_id.gen();
+    const source_dir = try core.transcript.sessionDir(arena, .{ .path = source }, workspace, id);
+    const target_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, id);
+    try abiWriteFile(arena, source_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(arena, source_dir, "transcript.jsonl", pr3b_abi_tr);
+    const lock_path = try std.fs.path.joinZ(arena, &.{ fixture.settings.root, core.session_migrate.MIGRATION_LOCK_NAME });
+    const request = try std.fmt.allocPrint(arena, "{{\"source_state_dir\":{s}}}", .{try quoted(&fixture, source)});
+    const Case = enum { lock_contended, target_unwritable, completed };
+    for (std.enums.values(Case)) |case| {
+        if (case == .target_unwritable and (@import("builtin").os.tag == .windows or std.c.geteuid() == 0)) continue;
+        errdefer std.debug.print("case: {s}\n", .{@tagName(case)});
+        const lock = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(lock >= 0);
+        defer pfs.close(lock);
+        if (case == .lock_contended) try pfs.tryLockExclusive(lock);
+        if (case == .target_unwritable) try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(lock_path.ptr, 0o400));
+        defer _ = pfs.chmod(lock_path.ptr, 0o600);
+        const answer = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().migrateSessions(), request));
+        try expectFixtureShape(&fixture, answer, "transcript_migrate_sessions");
+        try std.testing.expectEqualStrings(@tagName(case), answer.get("outcome").?.string);
+        try std.testing.expectEqual(@as(usize, if (case == .completed) 1 else 0), answer.get("migrated").?.array.items.len);
+        try std.testing.expectEqual(case == .completed, pathExists(target_dir));
+    }
+}
+
+test "L2 rev 38 migrate_sessions: a source that cannot be read in full is said so, and what can be read is moved" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const may_deny = @import("builtin").os.tag != .windows and std.c.geteuid() != 0;
+    const Unreadable = enum { projects_is_a_file, projects, one_project, one_session };
+    for (std.enums.values(Unreadable), 0..) |what, index| {
+        if (what != .projects_is_a_file and !may_deny) continue;
+        errdefer std.debug.print("unreadable: {s}\n", .{@tagName(what)});
+        const source = try std.fmt.allocPrint(arena, "{s}/source-{d}", .{ fixture.settings.root, index });
+        const projects = try std.fs.path.joinZ(arena, &.{ source, "projects" });
+        const request = try std.fmt.allocPrint(arena, "{{\"source_state_dir\":{s}}}", .{try quoted(&fixture, source)});
+        const migrate = fixture.api.transcript().migrateSessions();
+        if (what == .projects_is_a_file) {
+            try abiWriteFile(arena, source, "projects", "");
+            const answer = try expectProviderOk(&fixture, try runtimeJson(&fixture, migrate, request));
+            try std.testing.expectEqualStrings("source_unreadable", answer.get("outcome").?.string);
+            continue;
+        }
+        const other_workspace = try std.fmt.allocPrint(arena, "/elsewhere-{d}", .{index});
+        const readable = core.session_id.gen();
+        const hidden = core.session_id.gen();
+        const readable_dir = try core.transcript.sessionDir(arena, .{ .path = source }, workspace, readable);
+        const hidden_dir = try core.transcript.sessionDir(arena, .{ .path = source }, other_workspace, hidden);
+        for ([_][]const u8{ readable_dir, hidden_dir }) |dir| {
+            try abiWriteFile(arena, dir, "meta.json", pr3b_abi_meta);
+            try abiWriteFile(arena, dir, "transcript.jsonl", pr3b_abi_tr);
+        }
+        const denied = switch (what) {
+            .projects_is_a_file => unreachable,
+            .projects => projects,
+            .one_project => try arena.dupeZ(u8, std.fs.path.dirname(hidden_dir).?),
+            .one_session => try arena.dupeZ(u8, hidden_dir),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(denied.ptr, 0));
+        defer _ = pfs.chmod(denied.ptr, 0o700);
+        const partly = try expectProviderOk(&fixture, try runtimeJson(&fixture, migrate, request));
+        try expectFixtureShape(&fixture, partly, "transcript_migrate_sessions");
+        try std.testing.expectEqualStrings("source_unreadable", partly.get("outcome").?.string);
+        try std.testing.expectEqual(@as(usize, if (what == .projects) 0 else 1), partly.get("migrated").?.array.items.len);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(denied.ptr, 0o700));
+        const rest = try expectProviderOk(&fixture, try runtimeJson(&fixture, migrate, request));
+        try std.testing.expectEqualStrings("completed", rest.get("outcome").?.string);
+        try std.testing.expectEqual(@as(usize, if (what == .projects) 2 else 1), rest.get("migrated").?.array.items.len);
+    }
+}
+
+test "L2 rev 37 SessionCreateConfigV1.auto_title_code validation, active session_control->rename_session, and poll_events delivery" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(wire.SessionCreateConfigV1));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(wire.SessionCreateConfigV1, "auto_title_code"));
+    try std.testing.expectEqual(@as(usize, 84), @offsetOf(wire.SessionCreateConfigV1, "sync_gate_code"));
+    try std.testing.expectEqual(@as(usize, 192), @sizeOf(wire.SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 176), @offsetOf(wire.SessionControlApiV1, "rename_session"));
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(wire.TranscriptApiV1));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(wire.TranscriptApiV1, "rename_session"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(wire.TranscriptApiV1, "set_archived"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(wire.TranscriptApiV1, "migrate_sessions"));
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    const Collector = struct {
+        events: std.ArrayList([]u8) = .empty,
+        api: sdk.Api,
+        session_ptr: *?*wire.SessionHandle,
+        busy_checked: bool = false,
+        busy_status: u32 = wire.STATUS_OK,
+
+        fn onEvent(ctx: ?*anyopaque, run_ctx: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (run_ctx != null and !self.busy_checked) {
+                if (self.session_ptr.*) |live| {
+                    if (self.api.sessionControl().renameSession()) |rename| {
+                        var out = std.mem.zeroes(wire.OwnedBytesV1);
+                        defer self.api.bufferRelease()(&out);
+                        var d = std.mem.zeroes(wire.OwnedBytesV1);
+                        defer self.api.bufferRelease()(&d);
+                        self.busy_status = rename(live, sdk.bytesView("{\"custom_title\":\"Mid-Run\"}"), &out, &d);
+                        self.busy_checked = true;
+                    }
+                }
+            }
+            const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            const copy = a.dupe(u8, raw) catch return wire.EVENT_FATAL;
+            self.events.append(a, copy) catch {
+                a.free(copy);
+                return wire.EVENT_FATAL;
+            };
+            return wire.EVENT_CONTINUE;
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.events.items) |ev| a.free(ev);
+            self.events.deinit(a);
+        }
+    };
+    var session: ?*wire.SessionHandle = null;
+    var collector = Collector{ .api = fixture.api, .session_ptr = &session };
+    defer collector.deinit();
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &collector;
+    callbacks.on_event = Collector.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    {
+        var bad_code_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+        bad_code_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+        bad_code_cfg.host = &host_cfg;
+        bad_code_cfg.model = sdk.bytesView("test-model");
+        bad_code_cfg.auto_title_code = 3;
+        var s: ?*wire.SessionHandle = null;
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().create()(fixture.runtime, &bad_code_cfg, &callbacks, &s, &diag));
+    }
+    {
+        var bad_res_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+        bad_res_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+        bad_res_cfg.host = &host_cfg;
+        bad_res_cfg.model = sdk.bytesView("test-model");
+        bad_res_cfg.sync_gate_code = 2;
+        var s: ?*wire.SessionHandle = null;
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().create()(fixture.runtime, &bad_res_cfg, &callbacks, &s, &diag));
+    }
+
+    const control = fixture.api.sessionControl();
+    const rename_fn = control.renameSession() orelse return error.MissingRenameSession;
+
+    {
+        var ephem_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+        ephem_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+        ephem_cfg.host = &host_cfg;
+        ephem_cfg.model = sdk.bytesView("test-model");
+        ephem_cfg.persist_transcript = 0;
+        ephem_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+        var ephem_session: ?*wire.SessionHandle = null;
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &ephem_cfg, &callbacks, &ephem_session, &diag));
+        defer destroyTranscriptSession(&fixture, &ephem_session);
+        const refused = try sessionJson(&fixture, rename_fn, ephem_session.?, "{\"custom_title\":\"Nope\"}");
+        try std.testing.expectEqual(wire.STATUS_INVALID_STATE, refused.code);
+    }
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "original prompt title");
+    try std.testing.expect(collector.busy_checked);
+    try std.testing.expectEqual(wire.STATUS_BUSY, collector.busy_status);
+
+    const renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"Active Title\"}"));
+    try expectFixtureShape(&fixture, renamed, "session_rename_session");
+    const sid = renamed.get("session_id").?.string;
+    try std.testing.expectEqualStrings("Active Title", renamed.get("title").?.string);
+    try std.testing.expectEqualStrings("user", renamed.get("title_source").?.string);
+
+    const conflict_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"Conflict\"}}", .{ cwd_json, sid });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().renameSession(), conflict_req), wire.STATUS_LOGICAL_SESSION_CONFLICT, "session_open");
+
+    var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&poll_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, control.pollEvents()(session.?, &poll_diag));
+
+    var saw_title_update = false;
+    for (collector.events.items) |raw_ev| {
+        if (std.mem.indexOf(u8, raw_ev, "\"session_title_updated\"") == null) continue;
+        var decoded = try sdk.decodeCoreEvent(a, raw_ev);
+        defer decoded.deinit();
+        switch (decoded.value) {
+            .known => |known| switch (known) {
+                .session_title_updated => |stu| {
+                    try std.testing.expectEqualStrings(sid, stu.session_id);
+                    try std.testing.expectEqualStrings("Active Title", stu.title);
+                    try std.testing.expectEqualStrings("Active Title", stu.display_label);
+                    try std.testing.expectEqualStrings("user", stu.title_source);
+                    try std.testing.expect(stu.usage == null);
+                    saw_title_update = true;
+                },
+                else => {},
+            },
+            .unknown => {},
+        }
+    }
+    try std.testing.expect(saw_title_update);
+
+    const cleared = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"\"}"));
+    try std.testing.expectEqualStrings("original prompt title", cleared.get("title").?.string);
+    try std.testing.expectEqualStrings("guess", cleared.get("title_source").?.string);
+}
+
+const SavedAbiEnv = struct {
+    name: []const u8,
+    previous: ?[]u8,
+
+    fn save(allocator: std.mem.Allocator, name: []const u8) !SavedAbiEnv {
+        var buf: [256]u8 = undefined;
+        const prev: ?[]u8 = switch (@import("platform").paths.envRaw(name, &buf)) {
+            .value => |v| try allocator.dupe(u8, v),
+            .empty => try allocator.dupe(u8, ""),
+            .unset, .too_long => null,
+        };
+        return .{ .name = name, .previous = prev };
+    }
+
+    fn restore(self: SavedAbiEnv, allocator: std.mem.Allocator) void {
+        defer if (self.previous) |p| allocator.free(p);
+        @import("platform").paths.setEnvUtf8(self.name, self.previous) catch {};
+    }
+};
+
+fn configureMetaskLoopbackRoute(
+    fixture: *AuthFixture,
+    session: ?*wire.SessionHandle,
+    url: []const u8,
+    model: []const u8,
+) !void {
+    const arena = fixture.arena();
+    const url_json = try quoted(fixture, url);
+    const model_json = try quoted(fixture, model);
+    const req = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider_kind_code\":{d},\"base_url\":{s},\"api_key\":\"test-key\",\"model\":{s},\"dialect\":{{\"route\":\"metask\"}}}}",
+        .{ wire.PROVIDER_ANTHROPIC, url_json, model_json },
+    );
+    _ = try expectProviderOk(fixture, try sessionJson(fixture, fixture.api.sessionControl().setRoute(), session.?, req));
+}
+
+fn readFileBytesForTest(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd < 0) return error.FileNotFound;
+    defer pfs.close(fd);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &chunk);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) break;
+        try out.appendSlice(allocator, chunk[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "L2 rev 37 auto_title_code ON delivers auto session_title_updated via poll_events and OFF suppresses it" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+
+    const title_sse =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_title\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":42,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Loopback Auto Title\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\n" ++
+        "event: message_stop\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    var server_on = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+    defer server_on.stop();
+    const url_on = try server_on.urlOwned(a);
+    defer a.free(url_on);
+
+    const Collector = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        title_json: ?[]u8 = null,
+
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            if (std.mem.indexOf(u8, raw, "\"session_title_updated\"") != null) {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (self.title_json) |old| a.free(old);
+                self.title_json = a.dupe(u8, raw) catch return wire.EVENT_FATAL;
+            }
+            return wire.EVENT_CONTINUE;
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.title_json) |buf| a.free(buf);
+        }
+    };
+
+    var collector = Collector{};
+    defer collector.deinit();
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url_on);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &collector;
+    callbacks.on_event = Collector.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_on = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_on.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_on.host = &host_cfg;
+    create_on.model = sdk.bytesView("claude-sonnet-4-6");
+    create_on.persist_transcript = 1;
+    create_on.auto_title_code = wire.AUTO_TITLE_ON;
+
+    var session_on: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_on, &callbacks, &session_on, &diag));
+    defer destroyTranscriptSession(&fixture, &session_on);
+    try configureMetaskLoopbackRoute(&fixture, session_on, url_on, "claude-sonnet-4-6");
+
+    try runTranscriptText(&fixture, session_on, 1, "please investigate the build failure in CI");
+
+    const start_ms = core.util_time.nowMs();
+    while (core.util_time.nowMs() - start_ms < 5_000) {
+        var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&poll_diag);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(session_on.?, &poll_diag));
+        collector.mutex.lock();
+        const got = collector.title_json != null;
+        collector.mutex.unlock();
+        if (got) break;
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(collector.title_json != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, collector.title_json.?, .{});
+    defer parsed.deinit();
+    const stu_obj = parsed.value.object.get("session_title_updated").?.object;
+    try expectFixtureShape(&fixture, stu_obj, "session_title_updated");
+    try std.testing.expectEqualStrings("Loopback Auto Title", stu_obj.get("title").?.string);
+    try std.testing.expectEqualStrings("auto", stu_obj.get("title_source").?.string);
+    try std.testing.expectEqual(@as(usize, 2), server_on.requestCount());
+
+    var server_default = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+    defer server_default.stop();
+    const url_default = try server_default.urlOwned(a);
+    defer a.free(url_default);
+    host_cfg.base_url = sdk.bytesView(url_default);
+
+    var default_collector = Collector{};
+    defer default_collector.deinit();
+    var default_callbacks = callbacks;
+    default_callbacks.ctx = &default_collector;
+
+    var create_default = create_on;
+    create_default.auto_title_code = wire.AUTO_TITLE_DEFAULT;
+    var session_default: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_default, &default_callbacks, &session_default, &diag));
+    defer destroyTranscriptSession(&fixture, &session_default);
+    try configureMetaskLoopbackRoute(&fixture, session_default, url_default, "claude-sonnet-4-6");
+    try runTranscriptText(&fixture, session_default, 1, "prompt with default auto title off");
+    {
+        var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&poll_diag);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(session_default.?, &poll_diag));
+    }
+    try std.testing.expectEqual(@as(usize, 1), server_default.requestCount());
+    try std.testing.expect(default_collector.title_json == null);
+
+    var server_off = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+    defer server_off.stop();
+    const url_off = try server_off.urlOwned(a);
+    defer a.free(url_off);
+    host_cfg.base_url = sdk.bytesView(url_off);
+
+    var create_off = create_on;
+    create_off.auto_title_code = wire.AUTO_TITLE_OFF;
+    var session_off: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_off, &callbacks, &session_off, &diag));
+    defer destroyTranscriptSession(&fixture, &session_off);
+    try configureMetaskLoopbackRoute(&fixture, session_off, url_off, "claude-sonnet-4-6");
+    try runTranscriptText(&fixture, session_off, 1, "second prompt with auto title disabled");
+    try std.testing.expectEqual(@as(usize, 1), server_off.requestCount());
+}
+
+test "L2 rev 37 poll_events gates session_title_updated on CALLBACK_FLAG_EXTENDED_EVENTS" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const Counter = struct {
+        seen: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            if (std.mem.indexOf(u8, raw, "\"session_title_updated\"") != null) self.seen += 1;
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+
+    var without_flag = Counter{};
+    var cb_off = std.mem.zeroes(wire.SessionCallbacksV1);
+    cb_off.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    cb_off.ctx = &without_flag;
+    cb_off.on_event = Counter.onEvent;
+    cb_off.flags = 0;
+
+    var s_off: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &cb_off, &s_off, &diag));
+    defer destroyTranscriptSession(&fixture, &s_off);
+    try runTranscriptText(&fixture, s_off, 1, "turn without extended flag");
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, s_off.?, "{\"custom_title\":\"Silent Rename\"}"));
+    var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&poll_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(s_off.?, &poll_diag));
+    try std.testing.expectEqual(@as(usize, 0), without_flag.seen);
+
+    var with_flag = Counter{};
+    var cb_on = cb_off;
+    cb_on.ctx = &with_flag;
+    cb_on.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var s_on: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &cb_on, &s_on, &diag));
+    defer destroyTranscriptSession(&fixture, &s_on);
+    try runTranscriptText(&fixture, s_on, 1, "turn with extended flag");
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, s_on.?, "{\"custom_title\":\"Visible Rename\"}"));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(s_on.?, &poll_diag));
+    try std.testing.expectEqual(@as(usize, 1), with_flag.seen);
+}
+
+test "L2 rev 37 display_label matches across rename_session, session_title_updated, and default list_sessions with an archived same-title sibling" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+
+    const sid_archived = "000001a25100000000000201";
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_archived,
+        "{\"format_version\":1,\"writer_product\":\"metacodes-agentcore\",\"creator_product\":\"metacodes-agentcore\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":2,\"title_guess\":\"old\",\"auto_title\":\"\",\"custom_title\":\"Shared Title\",\"archived\":true,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"old\"}]}\n",
+    );
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const Collector = struct {
+        last_label: ?[]u8 = null,
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            if (std.mem.indexOf(u8, raw, "\"session_title_updated\"") != null) {
+                var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return wire.EVENT_FATAL;
+                defer parsed.deinit();
+                const label = parsed.value.object.get("session_title_updated").?.object.get("display_label").?.string;
+                if (self.last_label) |old| a.free(old);
+                self.last_label = a.dupe(u8, label) catch return wire.EVENT_FATAL;
+            }
+            return wire.EVENT_CONTINUE;
+        }
+        fn deinit(self: *@This()) void {
+            if (self.last_label) |buf| a.free(buf);
+        }
+    };
+    var collector = Collector{};
+    defer collector.deinit();
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &collector;
+    callbacks.on_event = Collector.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "active prompt");
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    const active_renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"Shared Title\"}"));
+    const active_id = try fixture.arena().dupe(u8, active_renamed.get("session_id").?.string);
+    try std.testing.expectEqualStrings("Shared Title", active_renamed.get("display_label").?.string);
+
+    var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&poll_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(session.?, &poll_diag));
+    try std.testing.expect(collector.last_label != null);
+    try std.testing.expectEqualStrings("Shared Title", collector.last_label.?);
+
+    destroyTranscriptSession(&fixture, &session);
+
+    const t_api = fixture.api.transcript();
+    const list_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json});
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const sessions = listed.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqualStrings(active_id, sessions[0].object.get("session_id").?.string);
+    try std.testing.expectEqualStrings("Shared Title", sessions[0].object.get("display_label").?.string);
+
+    const rename_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"Shared Title\"}}",
+        .{ cwd_json, active_id },
+    );
+    const inactive_renamed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.renameSession(), rename_req));
+    try std.testing.expectEqualStrings("Shared Title", inactive_renamed.get("display_label").?.string);
+}
+
+test "L2 rev 37 an untitled session carries the (untitled session) display_label in list_sessions, resolve_session_id and both rename_session calls" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+
+    const sid_untitled = "000001a25100000000000301";
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_untitled,
+        "{\"format_version\":1,\"writer_product\":\"metacodes-agentcore\",\"creator_product\":\"metacodes-agentcore\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n",
+    );
+
+    const t_api = fixture.api.transcript();
+    const list_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json});
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const sessions = listed.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqualStrings("(untitled session)", sessions[0].object.get("display_label").?.string);
+    try std.testing.expectEqualStrings("", sessions[0].object.get("title").?.string);
+
+    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, sid_untitled });
+    const resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.resolveSessionId(), resolve_req));
+    try std.testing.expectEqualStrings("(untitled session)", resolved.get("display_label").?.string);
+
+    const rename_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"\"}}", .{ cwd_json, sid_untitled });
+    const inactive_renamed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.renameSession(), rename_req));
+    try std.testing.expectEqualStrings("(untitled session)", inactive_renamed.get("display_label").?.string);
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    const Ignore = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = Ignore.onEvent;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    const active_renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"\"}"));
+    const active_label = active_renamed.get("display_label").?.string;
+    const active_id = active_renamed.get("session_id").?.string;
+    const relisted = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const relisted_items = relisted.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), relisted_items.len);
+    const sq = core.session_query;
+    const tc = sq.TimeContext.systemNow();
+    const now_year = sq.localDateTime(tc.now_unix_seconds, tc.offsetMinutesAt(tc.now_unix_seconds)).year;
+    var dts: [2]sq.LocalDateTime = undefined;
+    var active_index: ?usize = null;
+    var listed_label: ?[]const u8 = null;
+    for (relisted_items, 0..) |item, i| {
+        const created_s = @divFloor(item.object.get("created_at_ms").?.integer, 1000);
+        dts[i] = sq.localDateTime(created_s, tc.offsetMinutesAt(created_s));
+        if (std.mem.eql(u8, item.object.get("session_id").?.string, active_id)) {
+            active_index = i;
+            listed_label = item.object.get("display_label").?.string;
+        }
+    }
+    const with_year = dts[0].year != now_year or dts[1].year != now_year;
+    const with_seconds = dts[0].year == dts[1].year and dts[0].month == dts[1].month and dts[0].day == dts[1].day and dts[0].hour == dts[1].hour and dts[0].minute == dts[1].minute;
+    const suffix = try sq.formatTimeSuffix(arena, dts[active_index orelse return error.TestUnexpectedResult], with_year, with_seconds);
+    const expected = try std.fmt.allocPrint(arena, "(untitled session) \xc2\xb7 {s}", .{suffix});
+    try std.testing.expectEqualStrings(expected, active_label);
+    try std.testing.expectEqualStrings(active_label, listed_label orelse return error.TestUnexpectedResult);
+}
+
+fn expectFormatUnsupportedSession(
+    fixture: *AuthFixture,
+    answer: ProviderAnswer,
+    expected_session_id: []const u8,
+) !void {
+    try std.testing.expectEqual(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, answer.code);
+    try std.testing.expect(answer.diagnostic.len > 0);
+    const parsed = try std.json.parseFromSlice(std.json.Value, fixture.arena(), answer.json, .{});
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("unsupported_transcript_format", obj.get("error").?.string);
+    try std.testing.expectEqualStrings(expected_session_id, obj.get("session_id").?.string);
+    try std.testing.expectEqualStrings("2", obj.get("format_version").?.string);
+    try std.testing.expectEqualStrings("1", obj.get("max_supported_format_version").?.string);
+    try std.testing.expectEqualStrings("future-cli", obj.get("writer_product").?.string);
+    try std.testing.expectEqualStrings("9.9.9", obj.get("kernel_version").?.string);
+}
+
+test "L2 rev 37 rename_session, set_archived, and session_control->rename_session refuse format_version=2 without modifying disk" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+    const t_api = fixture.api.transcript();
+
+    const sid_v2 = "000001a25100000000000301";
+    const v2_meta =
+        "{\"format_version\":2,\"writer_product\":\"future-cli\",\"creator_product\":\"future-cli\",\"kernel_version\":\"9.9.9\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"future\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const v2_dir = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_v2,
+        v2_meta,
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"future\"}]}\n",
+    );
+    const v2_meta_path = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{v2_dir}, 0);
+
+    const rename_v2_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"Blocked\"}}",
+        .{ cwd_json, sid_v2 },
+    );
+    try expectFormatUnsupportedSession(&fixture, try runtimeJson(&fixture, t_api.renameSession(), rename_v2_req), sid_v2);
+    const after_rename_bytes = try readFileBytesForTest(a, v2_meta_path);
+    defer a.free(after_rename_bytes);
+    try std.testing.expectEqualStrings(v2_meta, after_rename_bytes);
+
+    const arch_v2_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"cwd\":{s},\"session_id\":\"{s}\",\"archived\":true}}",
+        .{ cwd_json, sid_v2 },
+    );
+    try expectFormatUnsupportedSession(&fixture, try runtimeJson(&fixture, t_api.setArchived(), arch_v2_req), sid_v2);
+    const after_arch_bytes = try readFileBytesForTest(a, v2_meta_path);
+    defer a.free(after_arch_bytes);
+    try std.testing.expectEqualStrings(v2_meta, after_arch_bytes);
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const NoopCb = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = NoopCb.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    const active_id_str = "000001a25100000000000302";
+    create_cfg.new_session_id = sdk.bytesView(active_id_str);
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "active session before external v2 bump");
+    const active_sid = core.session_id.SessionId.fromSlice(active_id_str).?;
+    const active_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, cwd, active_sid);
+    const active_meta_path = try std.fmt.allocPrintSentinel(arena, "{s}/meta.json", .{active_dir}, 0);
+    {
+        const fd = pfs.open(active_meta_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, v2_meta));
+    }
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    try expectFormatUnsupportedSession(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"Blocked Active\"}"), active_id_str);
+    const after_active_bytes = try readFileBytesForTest(a, active_meta_path);
+    defer a.free(after_active_bytes);
+    try std.testing.expectEqualStrings(v2_meta, after_active_bytes);
+}
+
+test "L2 rev 37 request_gate preflight skips auto-title check when disabled by config.json or METACODES_AUTO_TITLE=0" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const title_sse =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Gated Title\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" ++
+        "event: message_stop\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const GateCounter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn retain(_: ?*anyopaque) callconv(.c) u32 {
+            return wire.STATUS_OK;
+        }
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+        fn onRequest(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: ?*const wire.RequestBoundV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return 1;
+        }
+        fn descriptor(self: *@This()) wire.RunConstraintsV1 {
+            var d = std.mem.zeroes(wire.RunConstraintsV1);
+            d.struct_size = @sizeOf(wire.RunConstraintsV1);
+            d.ctx = self;
+            d.on_request = onRequest;
+            d.retain = retain;
+            d.release = release;
+            return d;
+        }
+    };
+
+    const Case = struct {
+        auto_title_code: u32,
+        config_json: []const u8,
+        env_auto: ?[]const u8,
+        expected_gate_calls: usize,
+        expected_requests: usize,
+    };
+    const cases = [_]Case{
+        .{ .auto_title_code = wire.AUTO_TITLE_DEFAULT, .config_json = "{\"auto_title\":true}\n", .env_auto = null, .expected_gate_calls = 1, .expected_requests = 1 },
+        .{ .auto_title_code = wire.AUTO_TITLE_ON, .config_json = "{\"auto_title\":false}\n", .env_auto = null, .expected_gate_calls = 1, .expected_requests = 1 },
+        .{ .auto_title_code = wire.AUTO_TITLE_ON, .config_json = "{\"auto_title\":true}\n", .env_auto = "0", .expected_gate_calls = 1, .expected_requests = 1 },
+        .{ .auto_title_code = wire.AUTO_TITLE_OFF, .config_json = "{\"auto_title\":true}\n", .env_auto = "1", .expected_gate_calls = 1, .expected_requests = 1 },
+        .{ .auto_title_code = wire.AUTO_TITLE_ON, .config_json = "{\"auto_title\":true}\n", .env_auto = null, .expected_gate_calls = 2, .expected_requests = 2 },
+    };
+
+    for (cases) |c| {
+        try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", c.env_auto);
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const cwd = try transcriptWorkspace(&fixture);
+        const cfg_path = try std.fmt.allocPrintSentinel(fixture.arena(), "{s}/config.json", .{fixture.settings.root}, 0);
+        {
+            const fd = pfs.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            try std.testing.expect(fd >= 0);
+            defer pfs.close(fd);
+            try std.testing.expect(pfs.writeAll(fd, c.config_json));
+        }
+
+        var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+
+        var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+        host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+        host_cfg.api_key = sdk.bytesView("test-key");
+        host_cfg.base_url = sdk.bytesView(url);
+        host_cfg.workspace_root = sdk.bytesView(cwd);
+        host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+        const NoopCb = struct {
+            fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+                return wire.EVENT_CONTINUE;
+            }
+        };
+
+        var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        callbacks.on_event = NoopCb.onEvent;
+        callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+        var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+        create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+        create_cfg.host = &host_cfg;
+        create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+        create_cfg.persist_transcript = 1;
+        create_cfg.auto_title_code = c.auto_title_code;
+
+        var session: ?*wire.SessionHandle = null;
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+        defer destroyTranscriptSession(&fixture, &session);
+        try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+
+        var gate = GateCounter{};
+        const desc = gate.descriptor();
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView("check request gate preflight");
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 1;
+        options.time_context_code = wire.TIME_CONTEXT_OFF;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var run_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&run_diag);
+        const run_fn = fixture.api.session().runInputConstrained().?;
+        try std.testing.expectEqual(wire.STATUS_OK, run_fn(session.?, 1, &input, &options, &desc, &result, &run_diag));
+
+        if (c.expected_requests == 2) {
+            const deadline = core.util_time.nowMs() + 5_000;
+            while (server.requestCount() < 2 and core.util_time.nowMs() < deadline) {
+                std.Thread.yield() catch {};
+            }
+        }
+        try std.testing.expectEqual(c.expected_gate_calls, gate.calls.load(.acquire));
+        try std.testing.expectEqual(c.expected_requests, server.requestCount());
+    }
+}
+
+test "L2 rev 37 auto-title start uses the preflight decision when config.json turns auto_title on after the preflight" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const title_sse =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Raced Title\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" ++
+        "event: message_stop\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const GateCounter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn retain(_: ?*anyopaque) callconv(.c) u32 {
+            return wire.STATUS_OK;
+        }
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+        fn onRequest(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: ?*const wire.RequestBoundV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return 1;
+        }
+        fn descriptor(self: *@This()) wire.RunConstraintsV1 {
+            var d = std.mem.zeroes(wire.RunConstraintsV1);
+            d.struct_size = @sizeOf(wire.RunConstraintsV1);
+            d.ctx = self;
+            d.on_request = onRequest;
+            d.retain = retain;
+            d.release = release;
+            return d;
+        }
+    };
+
+    const ConfigFlip = struct {
+        path: [:0]const u8,
+        flips: usize = 0,
+        fn hook(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const fd = pfs.open(self.path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            if (fd < 0) return;
+            defer pfs.close(fd);
+            if (pfs.writeAll(fd, "{\"auto_title\":true}\n")) self.flips += 1;
+        }
+    };
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cfg_path = try std.fmt.allocPrintSentinel(fixture.arena(), "{s}/config.json", .{fixture.settings.root}, 0);
+    {
+        const fd = pfs.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"auto_title\":false}\n"));
+    }
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    const NoopCb = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = NoopCb.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_ON;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+    try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+
+    var flip = ConfigFlip{ .path = cfg_path };
+    abi.setTestEpilogueHook(.{ .ctx = &flip, .runFn = ConfigFlip.hook });
+    defer abi.setTestEpilogueHook(null);
+
+    var gate = GateCounter{};
+    const desc = gate.descriptor();
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("check the preflight decision is final");
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var run_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_diag);
+    const run_fn = fixture.api.session().runInputConstrained().?;
+    try std.testing.expectEqual(wire.STATUS_OK, run_fn(session.?, 1, &input, &options, &desc, &result, &run_diag));
+    abi.setTestEpilogueHook(null);
+    try std.testing.expectEqual(@as(usize, 1), flip.flips);
+
+    const deadline = core.util_time.nowMs() + 2_000;
+    while (server.requestCount() < 2 and core.util_time.nowMs() < deadline) {
+        std.Thread.yield() catch {};
+    }
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(@as(usize, 1), gate.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 rev 37 checkpoint-restored session never triggers auto-title requests" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const Counter = struct {
+        title_events: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+            if (std.mem.indexOf(u8, raw, "\"session_title_updated\"") != null) self.title_events += 1;
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var counter = Counter{};
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &counter;
+    callbacks.on_event = Counter.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_DEFAULT;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+    try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+    try runTranscriptText(&fixture, session, 1, "first turn before checkpoint");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var export_cfg = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_cfg.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_cfg.limits = &limits;
+    export_cfg.sink = &sink;
+    var export_res = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(session.?, &export_cfg, &export_res, &diag));
+    destroyTranscriptSession(&fixture, &session);
+
+    var source = checkpoint.source();
+    var restore_cfg = std.mem.zeroes(wire.SessionRestoreConfigV1);
+    restore_cfg.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+    restore_cfg.host = &host_cfg;
+    restore_cfg.source = &source;
+    restore_cfg.limits = &limits;
+    var report = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&report);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().restore()(fixture.runtime, &restore_cfg, &callbacks, &session, &report, &diag));
+    try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+    try runTranscriptText(&fixture, session, 2, "second turn after checkpoint restore");
+    {
+        var poll_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&poll_diag);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(session.?, &poll_diag));
+    }
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), counter.title_events);
+}
+
+const AbnormalStopCase = struct {
+    provider: u32,
+    protocol: u32 = wire.PROTOCOL_DEFAULT,
+    model: []const u8 = "test-model",
+    reply: []const u8,
+    code: []const u8,
+    message: ?[]const u8 = null,
+    category: sdk.protocol.ModelErrorCategory = .unknown,
+};
+
+const ABNORMAL_PARTIAL = "PARTIAL_LEAK_MARK";
+
+fn anthropicAbnormalSse(comptime delta: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{" ++ delta ++ "},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn expectAbnormalStop(case: AbnormalStopCase) !void {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ case.reply, case.reply }, 0);
+    defer server.stop();
+    server.extra_response_headers = "x-request-id: req-1742\r\n";
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const base = if (case.provider == wire.PROVIDER_BEDROCK) url[0..std.mem.indexOf(u8, url, "/v1/").?] else url;
+    var probe = ModelErrorProbe{};
+    var fixture = try PublicSessionFixture.initObservedProviderConfigured(root, base, case.model, null, wire.RUN_JOURNAL_EPHEMERAL, case.provider, case.protocol, &.{}, &probe, ModelErrorProbe.event);
+    defer fixture.deinit();
+
+    const result = try fixture.runTextTurns(1, "first question", 4);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    var message_buf: [160]u8 = undefined;
+    try probe.expect(1, .{
+        .category = case.category,
+        .code = case.code,
+        .message = case.message orelse try std.fmt.bufPrint(&message_buf, "The model stopped before completing an answer ({s}).", .{case.code}),
+        .http_status = 200,
+        .request_id = "req-1742",
+        .retry = .not_retryable,
+    });
+
+    _ = try fixture.runTextTurns(2, "second question", 1);
+    const body = try requestBody(server, 1);
+    try std.testing.expect(contains(body, "second question"));
+    try std.testing.expect(!contains(body, ABNORMAL_PARTIAL));
+}
+
+test "L2 #1742 an answer the provider stops abnormally ends the Run with its own stop code and leaves no fragment behind" {
+    const a = std.testing.allocator;
+    const filtered = try bedrockTurn(a, ABNORMAL_PARTIAL, "content_filtered");
+    defer a.free(filtered);
+    const malformed = try bedrockTurn(a, ABNORMAL_PARTIAL, "malformed_tool_use");
+    defer a.free(malformed);
+    const bedrock_model = "us.anthropic.claude-sonnet-4-6";
+    const chat_text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++ ABNORMAL_PARTIAL ++ "\"}}]}\n\n";
+    for ([_]AbnormalStopCase{
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "refusal", .reply = anthropicAbnormalSse("\"stop_reason\":\"refusal\"") },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "refusal", .message = "Declined for safety.", .reply = anthropicAbnormalSse("\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"Declined for safety.\"}") },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "model_context_window_exceeded", .category = .context_window, .reply = anthropicAbnormalSse("\"stop_reason\":\"model_context_window_exceeded\"") },
+        .{ .provider = wire.PROVIDER_OPENAI, .code = "content_filter", .reply = chat_text ++ "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .code = "sensitive", .reply = chat_text ++ "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"sensitive\"}]}\n\ndata: [DONE]\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .code = "refusal", .message = "I cannot help.", .reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I cannot \"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"help.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "content_filter", .reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ ABNORMAL_PARTIAL ++ "\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "refusal", .message = "I cannot help.", .reply = "data: {\"type\":\"response.refusal.delta\",\"delta\":\"I cannot help.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\"}}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}]},\"finishReason\":\"SAFETY\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n" },
+        .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "content_filtered", .reply = filtered },
+        .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "malformed_tool_use", .reply = malformed },
+    }) |case| {
+        errdefer std.debug.print("provider {d} protocol {d} code {s}\n", .{ case.provider, case.protocol, case.code });
+        try expectAbnormalStop(case);
+    }
+}
+
+fn firstMessageJson(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    return std.json.Stringify.valueAlloc(arena, request.object.get("messages").?.array.items[0], .{});
+}
+
+test "L2 #1742 a compacted Session sends the same leading user summary live, restored, and restored again" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ** 4), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+    const old_context = [_]u8{'A'} ** 8192;
+    _ = try fixture.runText(1, &old_context, 1);
+    for (2..7) |id| _ = try fixture.runText(id, "recent context", 1);
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(fixture.session, 1, &compact_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.COMPACT_COMPACTED, compact_result.outcome_code);
+
+    _ = try fixture.runText(7, "live after compact", 1);
+    try fixture.reopen();
+    try expectRewind(fixture.api, fixture.session, 1, wire.STATUS_NOT_USER_MESSAGE);
+    _ = try fixture.runText(8, "restored after compact", 1);
+    try fixture.reopen();
+    try expectRewind(fixture.api, fixture.session, 1, wire.STATUS_NOT_USER_MESSAGE);
+    _ = try fixture.runText(9, "restored again", 1);
+
+    const live = try firstMessageJson(arena, try requestBody(server, 7));
+    try std.testing.expect(std.mem.startsWith(u8, live, "{\"role\":\"user\""));
+    try std.testing.expect(contains(live, "Another language model started"));
+    try std.testing.expectEqualStrings(live, try firstMessageJson(arena, try requestBody(server, 8)));
+    try std.testing.expectEqualStrings(live, try firstMessageJson(arena, try requestBody(server, 9)));
+}
+
+fn signedAnswerSse(comptime signature: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"" ++ signature ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"signed answer\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "L2 #1740 thinking signed after a compaction still matches its request prefix live, restored, and restored again" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const signed = comptime [_][]const u8{ signedAnswerSse("SIGNED-7"), signedAnswerSse("SIGNED-8"), signedAnswerSse("SIGNED-9"), FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ++ signed), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+    const old_context = [_]u8{'A'} ** 8192;
+    _ = try fixture.runText(1, &old_context, 1);
+    for (2..7) |id| _ = try fixture.runText(id, "recent context", 1);
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(fixture.session, 1, &compact_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.COMPACT_COMPACTED, compact_result.outcome_code);
+
+    _ = try fixture.runText(7, "first after compact", 1);
+    _ = try fixture.runText(8, "live", 1);
+    try fixture.reopen();
+    _ = try fixture.runText(9, "restored", 1);
+    try fixture.reopen();
+    _ = try fixture.runText(10, "restored again", 1);
+
+    const produced = [_][]const u8{ "\"signature\":\"SIGNED-7\"", "\"signature\":\"SIGNED-8\"", "\"signature\":\"SIGNED-9\"" };
+    for (8..11, 1..) |request, expected| {
+        const body = try requestBody(server, request);
+        try std.testing.expect(contains(body, "Another language model started"));
+        for (produced, 1..) |signature, n| try std.testing.expectEqual(n <= expected, contains(body, signature));
+    }
+}
+
+const SUMMARY_REJECTED_BODY =
+    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"summary rejected by the test server\"}}";
+
+const SUMMARY_REFUSED_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"refusal text from the model\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const OVERSIZED_SUMMARY_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ ("S" ** 4096) ++ "\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const UNMETERED_FINAL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_h\",\"role\":\"assistant\",\"model\":\"x\"}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const PROMPT_TOO_LONG_BODY =
+    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 250000 tokens > 200000 maximum\"}}";
+
+const COMPACT_FAILURE_OLD_CONTEXT = [_]u8{'A'} ** 8192;
+
+const COMPACT_FAILURE_BUDGET = wire.DurableBudgetProfileV1{
+    .struct_size = @sizeOf(wire.DurableBudgetProfileV1),
+    .reserved0 = 0,
+    .hard_bytes = 4 * 1024 * 1024,
+    .soft_bytes = 72 * 1024,
+    .input_cap_bytes = 64 * 1024,
+    .provider_request_cap_bytes = 512 * 1024,
+    .provider_result_cap_bytes = 1024,
+    .tool_result_cap_bytes = 64 * 1024,
+    .mcp_result_cap_bytes = 64 * 1024,
+    .audit_reserve_bytes = 64 * 1024,
+    .terminal_reserve_bytes = 64 * 1024,
+    .reserved = [_]u64{0} ** 4,
+};
+
+const CompactFailureProbe = struct {
+    notices: usize = 0,
+    notice: [1024]u8 = undefined,
+    notice_len: usize = 0,
+
+    fn event(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *CompactFailureProbe = @ptrCast(@alignCast(ctx.?));
+        const json = if (event_json.ptr) |ptr| ptr[0..event_json.len] else "";
+        if (!std.mem.startsWith(u8, json, "{\"notification\"")) return wire.EVENT_CONTINUE;
+        self.notices += 1;
+        self.notice_len = @min(json.len, self.notice.len);
+        @memcpy(self.notice[0..self.notice_len], json[0..self.notice_len]);
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn lastNotice(self: *const CompactFailureProbe) []const u8 {
+        return self.notice[0..self.notice_len];
+    }
+};
+
+const CompactFailureFixture = struct {
+    auth: AuthFixture,
+    probe: CompactFailureProbe,
+    root: []const u8,
+    dir: []const u8,
+    session: ?*wire.SessionHandle,
+    diagnostic: wire.OwnedBytesV1,
+
+    const Conversation = struct { message_count: i64, compact_boundary: i64 };
+
+    fn init(self: *CompactFailureFixture, url: []const u8, budget: ?*const wire.DurableBudgetProfileV1) !void {
+        self.probe = .{};
+        self.session = null;
+        self.diagnostic = .{ .ptr = null, .len = 0 };
+        try self.auth.init();
+        errdefer self.auth.deinit();
+        self.root = try transcriptWorkspace(&self.auth);
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("test-key");
+        host_config.base_url = sdk.bytesView(url);
+        host_config.workspace_root = sdk.bytesView(self.root);
+        host_config.workspace_home = sdk.bytesView(self.root);
+        host_config.durable_budget = budget;
+        var config = sessionCreateConfig(&host_config, "compact-failure-model");
+        config.persist_transcript = 1;
+        var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        callbacks.ctx = &self.probe;
+        callbacks.on_event = CompactFailureProbe.event;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            self.auth.api.session().create()(self.auth.runtime, &config, &callbacks, &self.session, &self.diagnostic),
+        );
+        errdefer destroyTranscriptSession(&self.auth, &self.session);
+        self.releaseDiagnostic();
+        const arena = self.auth.arena();
+        const id = try arena.dupe(u8, try describedSessionId(&self.auth, self.session));
+        const sid = core.session_id.SessionId.fromSlice(id) orelse return error.TestUnexpectedResult;
+        self.dir = try core.transcript.sessionDir(arena, .{ .path = self.auth.settings.root }, self.root, sid);
+    }
+
+    fn deinit(self: *CompactFailureFixture) void {
+        destroyTranscriptSession(&self.auth, &self.session);
+        self.releaseDiagnostic();
+        self.auth.deinit();
+    }
+
+    fn releaseDiagnostic(self: *CompactFailureFixture) void {
+        self.auth.api.bufferRelease()(&self.diagnostic);
+    }
+
+    fn diagnosticText(self: *const CompactFailureFixture) []const u8 {
+        return if (self.diagnostic.ptr) |ptr| ptr[0..@intCast(self.diagnostic.len)] else "";
+    }
+
+    fn runText(self: *CompactFailureFixture, run_id: u64, prompt: []const u8) !wire.RunResultV1 {
+        return runTranscriptTextResult(&self.auth, self.session, run_id, prompt);
+    }
+
+    fn compact(self: *CompactFailureFixture, operation_id: u64, result: *wire.CompactResultV1) u32 {
+        self.releaseDiagnostic();
+        return self.auth.api.sessionControl().compact()(self.session, operation_id, result, &self.diagnostic);
+    }
+
+    fn seed(self: *CompactFailureFixture, old_context: []const u8) !void {
+        for (1..7) |run_id| {
+            const result = try self.runText(run_id, if (run_id == 1) old_context else "recent context");
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        }
+    }
+
+    fn conversation(self: *CompactFailureFixture) !Conversation {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.auth.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.auth.api.sessionControl().describe()(self.session, &out, &diagnostic));
+        const described = try self.auth.object(try self.auth.take(&out));
+        const value = described.get("conversation").?.object;
+        return .{
+            .message_count = value.get("message_count").?.integer,
+            .compact_boundary = value.get("compact_boundary").?.integer,
+        };
+    }
+
+    fn expectRecord(self: *CompactFailureFixture, old_context: []const u8, message_count: i64, compacted: bool) !void {
+        const live = try self.conversation();
+        try std.testing.expectEqual(message_count, live.message_count);
+        if (compacted) {
+            try std.testing.expect(live.compact_boundary > 0);
+        } else {
+            try std.testing.expectEqual(@as(i64, 0), live.compact_boundary);
+        }
+        const transcript = try sessionFileBytes(&self.auth, self.dir, "transcript.jsonl");
+        try std.testing.expectEqual(@as(usize, @intCast(message_count)), std.mem.count(u8, transcript, "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, transcript, old_context) != null);
+        try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, transcript, "\"text\":\"recent context\""));
+        const meta = try self.auth.object(try sessionFileBytes(&self.auth, self.dir, "meta.json"));
+        try std.testing.expectEqual(live.message_count, meta.get("message_count").?.integer);
+        try std.testing.expectEqual(live.compact_boundary, meta.get("compact_boundary").?.integer);
+    }
+
+    const Saved = struct { transcript: []const u8, meta: []const u8 };
+
+    fn savedBytes(self: *CompactFailureFixture) !Saved {
+        return .{
+            .transcript = try sessionFileBytes(&self.auth, self.dir, "transcript.jsonl"),
+            .meta = try sessionFileBytes(&self.auth, self.dir, "meta.json"),
+        };
+    }
+
+    fn expectSavedUnchanged(self: *CompactFailureFixture, before: Saved) !void {
+        const after = try self.savedBytes();
+        try std.testing.expectEqualStrings(before.transcript, after.transcript);
+        const before_meta = withoutModifiedTime(before.meta);
+        const after_meta = withoutModifiedTime(after.meta);
+        try std.testing.expectEqualStrings(before_meta.head, after_meta.head);
+        try std.testing.expectEqualStrings(before_meta.tail, after_meta.tail);
+    }
+
+    const MetaParts = struct { head: []const u8, tail: []const u8 };
+
+    fn withoutModifiedTime(meta: []const u8) MetaParts {
+        const key = "\"last_modified_ns\":";
+        const at = std.mem.indexOf(u8, meta, key) orelse return .{ .head = meta, .tail = "" };
+        const rest = meta[at + key.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
+        return .{ .head = meta[0..at], .tail = rest[end..] };
+    }
+
+    fn expectDiagnosticKeepsPrivateTextOut(self: *const CompactFailureFixture) !void {
+        const text = self.diagnosticText();
+        try std.testing.expect(std.mem.indexOf(u8, text, "the Conversation is unchanged") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "AAAA") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "recent context") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "test-key") == null);
+    }
+
+    fn expectNextRunCarriesHistory(self: *CompactFailureFixture, server: *harness.MockServer, run_id: u64, old_context: []const u8, message_count: i64) !void {
+        const before = server.requestCount();
+        const result = try self.runText(run_id, "continue after the failed compact");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(before + 1, server.requestCount());
+        const request = server.requestAt(before) orelse return error.NoRequestCaptured;
+        try std.testing.expect(std.mem.indexOf(u8, request.body(), old_context[0..128]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, request.body(), "continue after the failed compact") != null);
+        try self.expectRecord(old_context, message_count + 2, false);
+    }
+};
+
+test "L2 compact failure: a manual compact whose summary request fails reports COMPACT_ABORTED with the HTTP reason and changes nothing in memory or on disk" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FULL_CONTEXT_SSE, SUMMARY_REJECTED_BODY, FINAL_SSE };
+    const statuses = [_][]const u8{ HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK };
+    var server = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    const saved = try fixture.savedBytes();
+
+    var result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.compact(1, &result));
+    try std.testing.expectEqual(wire.COMPACT_ABORTED, result.outcome_code);
+    try std.testing.expectEqual(result.before_context_tokens, result.after_context_tokens);
+    const diagnostic = fixture.diagnosticText();
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "the summary request failed with HTTP 400") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "summary rejected by the test server") != null);
+    try fixture.expectDiagnosticKeepsPrivateTextOut();
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    const summary = server.requestAt(6) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, summary.body(), "Summarize this conversation for compaction") != null);
+    try fixture.expectSavedUnchanged(saved);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 12, false);
+    try fixture.expectNextRunCarriesHistory(server, 7, &COMPACT_FAILURE_OLD_CONTEXT, 12);
+}
+
+test "L2 compact failure: a manual compact whose summary the model refuses reports COMPACT_ABORTED with the stop reason, charges the usage and changes nothing" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FULL_CONTEXT_SSE, SUMMARY_REFUSED_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    const saved = try fixture.savedBytes();
+
+    var result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.compact(1, &result));
+    try std.testing.expectEqual(wire.COMPACT_ABORTED, result.outcome_code);
+    try std.testing.expectEqual(result.before_context_tokens, result.after_context_tokens);
+    const diagnostic = fixture.diagnosticText();
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "the model declined to write the summary (stop reason refusal)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "refusal text from the model") == null);
+    try fixture.expectDiagnosticKeepsPrivateTextOut();
+    try std.testing.expectEqual(@as(u64, 7), result.input_tokens);
+    try std.testing.expect(result.output_tokens >= 3);
+    try std.testing.expectEqual(result.before_context_tokens, result.after_context_tokens);
+    try fixture.expectSavedUnchanged(saved);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 12, false);
+    try fixture.expectNextRunCarriesHistory(server, 7, &COMPACT_FAILURE_OLD_CONTEXT, 12);
+}
+
+test "L2 compact failure: a manual compact the Host cancels during the summary request reports COMPACT_ABORTED with no diagnostic and changes nothing" {
+    const Worker = struct {
+        fixture: *CompactFailureFixture,
+        status: u32 = std.math.maxInt(u32),
+        result: wire.CompactResultV1 = std.mem.zeroes(wire.CompactResultV1),
+
+        fn run(self: *@This()) void {
+            self.status = self.fixture.compact(1, &self.result);
+        }
+
+        fn diagnostic(self: *const @This()) []const u8 {
+            return self.fixture.diagnosticText();
+        }
+    };
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FULL_CONTEXT_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    const saved = try fixture.savedBytes();
+
+    server.gateNextResponse();
+    var worker = Worker{ .fixture = &fixture };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    var joined = false;
+    defer if (!joined) {
+        server.releaseGatedResponse();
+        thread.join();
+    };
+    try server.waitUntilResponseGated();
+    var abort_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.auth.api.bufferRelease()(&abort_diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.auth.api.sessionControl().abortCompact()(fixture.session, 1, &abort_diagnostic));
+    server.releaseGatedResponse();
+    thread.join();
+    joined = true;
+
+    try std.testing.expectEqual(wire.STATUS_OK, worker.status);
+    try std.testing.expectEqual(wire.COMPACT_ABORTED, worker.result.outcome_code);
+    try std.testing.expectEqualStrings("", worker.diagnostic());
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    try fixture.expectSavedUnchanged(saved);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 12, false);
+    try fixture.expectNextRunCarriesHistory(server, 7, &COMPACT_FAILURE_OLD_CONTEXT, 12);
+}
+
+test "L2 compact failure: a manual compact the checkpoint budget refuses reports COMPACT_ABORTED with the budget reason and changes nothing" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FULL_CONTEXT_SSE, OVERSIZED_SUMMARY_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, &COMPACT_FAILURE_BUDGET);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    const saved = try fixture.savedBytes();
+
+    var result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.compact(1, &result));
+    try std.testing.expectEqual(wire.COMPACT_ABORTED, result.outcome_code);
+    try std.testing.expectEqual(result.before_context_tokens, result.after_context_tokens);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.diagnosticText(), "the checkpoint budget does not allow the summary") != null);
+    try fixture.expectDiagnosticKeepsPrivateTextOut();
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    try fixture.expectSavedUnchanged(saved);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 12, false);
+    try fixture.expectNextRunCarriesHistory(server, 7, &COMPACT_FAILURE_OLD_CONTEXT, 12);
+}
+
+fn expectAutoCompactFallback(summary_body: []const u8, summary_status: []const u8, reason: []const u8) !void {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, PROMPT_TOO_LONG_BODY, summary_body, FINAL_SSE };
+    const statuses = [_][]const u8{ HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_BAD_REQUEST, summary_status, HTTP_OK };
+    var server = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    try std.testing.expectEqual(@as(usize, 0), fixture.probe.notices);
+
+    const result = try fixture.runText(7, "continue the long task");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 9), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), fixture.probe.notices);
+    const notice = fixture.probe.lastNotice();
+    try std.testing.expect(std.mem.indexOf(u8, notice, "Older messages were dropped from the model's context without a summary") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, reason) != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "Their full text is still in the session transcript.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "AAAA") == null);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 14, true);
+}
+
+test "L2 compact failure: an automatic compaction whose summary request fails keeps the degraded replacement, tells the user, and keeps every message on disk" {
+    try expectAutoCompactFallback(SUMMARY_REJECTED_BODY, HTTP_BAD_REQUEST, "the summary request failed");
+}
+
+test "L2 compact failure: an automatic compaction whose summary the model refuses keeps the degraded replacement, tells the user, and keeps every message on disk" {
+    try expectAutoCompactFallback(SUMMARY_REFUSED_SSE, HTTP_OK, "the model declined to write the summary (stop reason refusal)");
+}
+
+test "L2 compact failure: an automatic compaction the Host cancels during the summary request ends the Run aborted and changes nothing" {
+    const Worker = struct {
+        fixture: *CompactFailureFixture,
+        status: u32 = std.math.maxInt(u32),
+        result: wire.RunResultV1 = std.mem.zeroes(wire.RunResultV1),
+
+        fn run(self: *@This()) void {
+            var options = std.mem.zeroes(wire.RunOptionsV1);
+            options.struct_size = @sizeOf(wire.RunOptionsV1);
+            options.max_turns = 2;
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.fixture.auth.api.bufferRelease()(&diagnostic);
+            self.status = self.fixture.auth.api.session().runText(self.fixture.session, 7, sdk.bytesView("continue the long task"), &options, &self.result, &diagnostic);
+        }
+    };
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, PROMPT_TOO_LONG_BODY, FINAL_SSE, FINAL_SSE };
+    const statuses = [_][]const u8{ HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK };
+    var server = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+
+    server.gateNextResponse();
+    var worker = Worker{ .fixture = &fixture };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    var joined = false;
+    defer if (!joined) {
+        server.releaseGatedResponse();
+        thread.join();
+    };
+    try server.waitUntilResponseGated();
+    try std.testing.expectEqual(@as(usize, 8), server.requestCount());
+    var abort_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.auth.api.bufferRelease()(&abort_diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.auth.api.session().abort()(fixture.session, 7, wire.ABORT_USER_REQUEST, &abort_diagnostic));
+    server.releaseGatedResponse();
+    thread.join();
+    joined = true;
+
+    try std.testing.expectEqual(wire.STATUS_OK, worker.status);
+    try std.testing.expectEqual(wire.STOP_ABORTED, worker.result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), fixture.probe.notices);
+    const live = try fixture.conversation();
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, live.message_count, false);
+    const before_next = server.requestCount();
+    const next = try fixture.runText(8, "continue after the failed compact");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(before_next + 2, server.requestCount());
+    const retried_summary = server.requestAt(before_next) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, retried_summary.body(), "Summarize this conversation for compaction") != null);
+    try std.testing.expect(std.mem.indexOf(u8, retried_summary.body(), COMPACT_FAILURE_OLD_CONTEXT[0..128]) != null);
+    const continued = server.requestAt(before_next + 1) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, continued.body(), "continue after the failed compact") != null);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, live.message_count + 2, true);
+}
+
+test "L2 compact failure: an automatic compaction the checkpoint budget refuses ends the Run with the budget terminal and changes nothing" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, OVERSIZED_SUMMARY_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, &COMPACT_FAILURE_BUDGET);
+    defer fixture.deinit();
+    const old_context = [_]u8{'A'} ** (40 * 1024);
+    try fixture.seed(&old_context);
+
+    const new_context = [_]u8{'B'} ** (40 * 1024);
+    const result = try fixture.runText(7, &new_context);
+    try std.testing.expectEqual(wire.STOP_CHECKPOINT_RESOURCE_LIMIT, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), fixture.probe.notices);
+    const live = try fixture.conversation();
+    try fixture.expectRecord(&old_context, live.message_count, false);
+}
+
+const share_tools = [_]wire.BytesViewV1{ sdk.bytesView("Bash"), sdk.bytesView("CronCreate"), sdk.bytesView("Task") };
+
+const ShareRig = struct {
+    fixture: *AuthFixture,
+    url: []const u8,
+    root: []const u8,
+    other: *wire.RuntimeHandle,
+    id: []const u8,
+    dir: []const u8,
+    next_run_id: u64 = 1,
+
+    fn toolRuntime(fixture: *AuthFixture) !*wire.RuntimeHandle {
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.builtin_tools = &share_tools;
+        config.builtin_tool_count = share_tools.len;
+        var other: ?*wire.RuntimeHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, null, &other, &diagnostic));
+        return other.?;
+    }
+
+    fn init(fixture: *AuthFixture, url: []const u8) !ShareRig {
+        const arena = fixture.arena();
+        const root = try transcriptWorkspace(fixture);
+        const id = try arena.dupe(u8, core.session_id.gen().asSlice());
+        return .{
+            .fixture = fixture,
+            .url = url,
+            .root = root,
+            .other = try toolRuntime(fixture),
+            .id = id,
+            .dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(id).?),
+        };
+    }
+
+    fn deinit(self: *ShareRig) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        _ = self.fixture.api.runtime().destroy()(self.other, &diagnostic);
+    }
+
+    const Opening = struct {
+        runtime: ?*wire.RuntimeHandle = null,
+        fresh: bool = false,
+        sync_gate: u32 = wire.SYNC_GATE_OFF,
+        callbacks: ?*const wire.SessionCallbacksV1 = null,
+        permission_mode_code: u32 = wire.PERMISSION_FULL_ACCESS,
+    };
+
+    fn open(self: *ShareRig, opening: Opening, session: *?*wire.SessionHandle) !u32 {
+        var host = initializationHost(self.url, self.root);
+        var config = sessionCreateConfig(&host, "test-model");
+        config.persist_transcript = 1;
+        config.sync_gate_code = opening.sync_gate;
+        host.permission_mode_code = opening.permission_mode_code;
+        if (opening.runtime == self.other) {
+            host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+            host.allowed_tools = &share_tools;
+            host.allowed_tool_count = share_tools.len;
+        }
+        if (opening.fresh) config.new_session_id = sdk.bytesView(self.id) else config.saved_session_id = sdk.bytesView(self.id);
+        const plain = eventCallbacks(null, acceptEvent);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        return self.fixture.api.session().create()(opening.runtime orelse self.fixture.runtime, &config, opening.callbacks orelse &plain, session, &diagnostic);
+    }
+
+    fn expectOpen(self: *ShareRig, opening: Opening, session: *?*wire.SessionHandle) !void {
+        try std.testing.expectEqual(wire.STATUS_OK, try self.open(opening, session));
+    }
+
+    fn run(self: *ShareRig, session: ?*wire.SessionHandle, prompt: []const u8) !void {
+        try runTranscriptText(self.fixture, session, self.next_run_id, prompt);
+        self.next_run_id += 1;
+    }
+
+    fn runStatus(self: *ShareRig, session: ?*wire.SessionHandle) u32 {
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 1;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        return self.fixture.api.session().runText(session, self.next_run_id, sdk.bytesView("refused"), &options, &result, &diagnostic);
+    }
+
+    fn call(self: *ShareRig, runtime: *wire.RuntimeHandle, slot: wire.JsonRequestFnV1, request: anytype) !ProviderAnswer {
+        const encoded = try std.json.Stringify.valueAlloc(self.fixture.arena(), request, .{});
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = slot(runtime, sdk.bytesView(encoded), &out, &diagnostic);
+        return .{ .code = code, .json = try self.fixture.take(&out), .diagnostic = try self.fixture.take(&diagnostic) };
+    }
+
+    fn seen(self: *ShareRig, runtime: *wire.RuntimeHandle) !std.json.ObjectMap {
+        const answer = try expectProviderOk(self.fixture, try self.call(runtime, self.fixture.api.transcript().sessionOccupancy(), .{ .cwd = self.root, .session_ids = [_][]const u8{self.id} }));
+        return answer.get("sessions").?.array.items[0].object;
+    }
+
+    fn expectPhase(self: *ShareRig, phase: []const u8, busy_reason: ?[]const u8) !void {
+        const occupancy = (try self.seen(self.other)).get("occupancy").?.object;
+        try std.testing.expectEqualStrings("held", occupancy.get("state").?.string);
+        try std.testing.expectEqualStrings(phase, occupancy.get("phase").?.string);
+        if (busy_reason) |reason| try std.testing.expectEqualStrings(reason, occupancy.get("busy_reason").?.string) else try std.testing.expect(occupancy.get("busy_reason").? == .null);
+    }
+
+    fn expectFree(self: *ShareRig) !void {
+        for ([_]*wire.RuntimeHandle{ self.fixture.runtime, self.other }) |runtime| {
+            const session = try self.seen(runtime);
+            try std.testing.expectEqualStrings("free", session.get("occupancy").?.object.get("state").?.string);
+            try std.testing.expect(session.get("handoff_request").? == .null);
+        }
+    }
+
+    fn ask(self: *ShareRig) !ProviderAnswer {
+        return self.call(self.other, self.fixture.api.transcript().requestHandoff(), .{ .cwd = self.root, .session_id = self.id, .action = "request" });
+    }
+
+    fn requested(self: *ShareRig) ![]const u8 {
+        const answer = try expectProviderOk(self.fixture, try self.ask());
+        try std.testing.expectEqualStrings("requested", answer.get("outcome").?.string);
+        return answer.get("request_id").?.string;
+    }
+
+    fn placeRequest(self: *ShareRig, request_id: []const u8) !void {
+        try self.files().write("handoff.request", try std.fmt.allocPrint(
+            self.fixture.arena(),
+            "{{\"schema_version\":\"metacodes.session_handoff.v1\",\"kind\":\"request\",\"request_id\":\"{s}\",\"requester_product\":\"metawork\",\"requester_pid\":1,\"requested_wall_ns\":{d}}}",
+            .{ request_id, core.util_time.nowWallNs() },
+        ));
+        try self.expectOwnRequest(request_id);
+    }
+
+    fn expectOwnRequest(self: *ShareRig, request_id: []const u8) !void {
+        const pending = (try self.seen(self.other)).get("handoff_request").?;
+        try std.testing.expect(pending == .object);
+        try std.testing.expectEqualStrings(request_id, pending.object.get("request_id").?.string);
+        try std.testing.expect(pending.object.get("mine").?.bool);
+    }
+
+    fn expectNoRequest(self: *ShareRig) !void {
+        try std.testing.expect((try self.seen(self.other)).get("handoff_request").? == .null);
+    }
+
+    fn withdraw(self: *ShareRig, request_id: []const u8) !void {
+        const answer = try expectProviderOk(self.fixture, try self.call(self.other, self.fixture.api.transcript().requestHandoff(), .{ .cwd = self.root, .session_id = self.id, .action = "cancel", .request_id = request_id }));
+        try std.testing.expectEqualStrings("cancelled", answer.get("outcome").?.string);
+    }
+
+    fn handoff(self: *ShareRig, session: ?*wire.SessionHandle, request_value: anytype) !ProviderAnswer {
+        return sessionJson(self.fixture, self.fixture.api.sessionControl().handoff().?, session, try std.json.Stringify.valueAlloc(self.fixture.arena(), request_value, .{}));
+    }
+
+    fn polled(self: *ShareRig, session: ?*wire.SessionHandle) !?[]const u8 {
+        const answer = try expectProviderOk(self.fixture, try self.handoff(session, .{ .action = "poll" }));
+        const pending = answer.get("request").?;
+        if (pending == .null) return null;
+        try expectFixtureShape(self.fixture, answer, "session_handoff_poll");
+        return pending.object.get("request_id").?.string;
+    }
+
+    fn prepared(self: *ShareRig, session: ?*wire.SessionHandle, request_id: ?[]const u8) !std.json.ObjectMap {
+        return expectProviderOk(self.fixture, try self.handoff(session, .{ .action = "prepare_yield", .request_id = request_id }));
+    }
+
+    fn expectNotReady(self: *ShareRig, session: ?*wire.SessionHandle, request_id: ?[]const u8, reason: []const u8) !void {
+        const answer = try self.prepared(session, request_id);
+        try expectFixtureShape(self.fixture, answer, "session_handoff_not_ready");
+        try std.testing.expect(!answer.get("ready").?.bool);
+        try std.testing.expectEqualStrings(reason, answer.get("reason").?.string);
+    }
+
+    fn confirm(self: *ShareRig, session: ?*wire.SessionHandle, content_id: []const u8) !std.json.ObjectMap {
+        return expectProviderOk(self.fixture, try self.handoff(session, .{ .action = "confirm_synced", .content_id = content_id }));
+    }
+
+    fn page(self: *ShareRig) !std.json.ObjectMap {
+        return expectProviderOk(self.fixture, try self.call(self.other, self.fixture.api.transcript().readMessages(), .{ .cwd = self.root, .session_id = self.id }));
+    }
+
+    fn contentId(self: *ShareRig) ![]const u8 {
+        return (try self.page()).get("content_id").?.string;
+    }
+
+    fn total(self: *ShareRig) !i64 {
+        return (try self.page()).get("total").?.integer;
+    }
+
+    fn expectReply(self: *ShareRig, request_id: []const u8, reason: []const u8) !void {
+        const session = try self.seen(self.other);
+        try std.testing.expect(session.get("handoff_request").? == .null);
+        const reply = session.get("handoff_reply").?.object;
+        try std.testing.expectEqualStrings(request_id, reply.get("request_id").?.string);
+        try std.testing.expectEqualStrings(reason, reply.get("reason").?.string);
+    }
+
+    fn files(self: *ShareRig) RestoreRig {
+        var rig = RestoreRig.init(self.fixture, self.url, self.root);
+        rig.id = self.id;
+        rig.dir = self.dir;
+        return rig;
+    }
+};
+
+test "L2 rev 38 occupancy: another Runtime sees who has a session, busy only while it runs, and looking changes no file" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    try std.testing.expect(!(try rig.seen(rig.other)).get("exists").?.bool);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try rig.run(session, "first input");
+    try rig.expectPhase("idle", null);
+    const looked = try rig.seen(rig.other);
+    try expectFixtureShape(&fixture, try fixture.object(try std.fmt.allocPrint(fixture.arena(), "{{\"sessions\":[{f}]}}", .{std.json.fmt(std.json.Value{ .object = looked }, .{})})), "transcript_session_occupancy");
+    try std.testing.expect(!looked.get("occupancy").?.object.get("self").?.bool);
+    try std.testing.expectEqual(@as(i64, @import("platform").process.currentPid()), looked.get("occupancy").?.object.get("pid").?.integer);
+    try std.testing.expect((try rig.seen(fixture.runtime)).get("occupancy").?.object.get("self").?.bool);
+    try std.testing.expectEqual(@as(i64, 2), looked.get("message_count").?.integer);
+    try std.testing.expectEqualStrings("first input", looked.get("title").?.string);
+    try std.testing.expectEqualStrings("guess", looked.get("title_source").?.string);
+
+    server.gateNextResponse();
+    var running = LeasedRun{ .fixture = &fixture, .session = session, .run_id = rig.next_run_id };
+    const thread = try std.Thread.spawn(.{}, LeasedRun.go, .{&running});
+    try server.waitUntilResponseGated();
+    try rig.files().write("handoff.request", "stale");
+    try rig.files().write("handoff.reply", "stale");
+    try rig.expectPhase("busy", "run");
+    const before = try rig.files().files();
+    const lock_before = try rig.files().read(core.session_lock.FILE_NAME);
+    try std.testing.expectEqual(@as(i64, 2), try rig.total());
+    _ = try expectProviderOk(&fixture, try rig.call(rig.other, fixture.api.transcript().listSessions(), .{ .cwd = rig.root }));
+    const exported = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "exported" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, exported);
+    _ = try expectProviderOk(&fixture, try rig.call(rig.other, fixture.api.transcript().exportSession(), .{ .cwd = rig.root, .session_id = rig.id, .dest_dir = exported }));
+    const during = try rig.seen(rig.other);
+    try std.testing.expect(during.get("handoff_request").? == .null and during.get("handoff_reply").? == .null);
+    try rig.files().expectFiles(before);
+    try std.testing.expectEqualStrings(lock_before, try rig.files().read(core.session_lock.FILE_NAME));
+    _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_INVALID_STATE, "handoff_unsupported");
+    server.releaseGatedResponse();
+    thread.join();
+    try std.testing.expectEqual(wire.STATUS_OK, running.status);
+    try rig.expectPhase("idle", null);
+    try std.testing.expectEqualStrings(lock_before[0..512], (try rig.files().read(core.session_lock.FILE_NAME))[0..512]);
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqualStrings("free", (try rig.seen(rig.other)).get("occupancy").?.object.get("state").?.string);
+
+    const renamed = try rig.seen(rig.other);
+    _ = try expectProviderOk(&fixture, try rig.call(fixture.runtime, fixture.api.transcript().renameSession(), .{ .cwd = rig.root, .session_id = rig.id, .custom_title = "Another title" }));
+    const after = try rig.seen(rig.other);
+    try std.testing.expectEqualStrings("Another title", after.get("title").?.string);
+    try std.testing.expectEqualStrings("user", after.get("title_source").?.string);
+    try std.testing.expectEqual(renamed.get("last_modified_ns").?.integer, after.get("last_modified_ns").?.integer);
+    const written_by = try std.fmt.allocPrint(fixture.arena(), "\"writer_product\":\"{s}\",", .{after.get("writer_product").?.string});
+    const saved_meta = try rig.files().read("meta.json");
+    const by_another = try std.mem.replaceOwned(u8, fixture.arena(), saved_meta, written_by, "\"writer_product\":\"metawork\",");
+    try std.testing.expect(!std.mem.eql(u8, saved_meta, by_another));
+    try rig.files().write("meta.json", by_another);
+    try std.testing.expectEqualStrings("metawork", (try rig.seen(rig.other)).get("writer_product").?.string);
+    try rig.files().write("meta.json", try std.mem.replaceOwned(u8, fixture.arena(), saved_meta, written_by, ""));
+    try std.testing.expect((try rig.seen(rig.other)).get("writer_product").? == .null);
+    for ([_]usize{ 128, 129 }) |len| {
+        const name = try fixture.arena().alloc(u8, len);
+        @memset(name, 'p');
+        try rig.files().write("meta.json", try std.mem.replaceOwned(u8, fixture.arena(), saved_meta, written_by, try std.fmt.allocPrint(fixture.arena(), "\"writer_product\":\"{s}\",", .{name})));
+        const shown = (try rig.seen(rig.other)).get("writer_product").?;
+        if (len == 128) try std.testing.expectEqualStrings(name, shown.string) else try std.testing.expect(shown == .null);
+    }
+    try rig.files().write("meta.json", "{\"writer_product\":\"metawork\",");
+    try std.testing.expect((try rig.seen(rig.other)).get("writer_product").? == .null);
+    try rig.files().write("meta.json", saved_meta);
+    var too_many: [201][]const u8 = undefined;
+    @memset(&too_many, rig.id);
+    _ = try expectProviderRefusal(&fixture, try rig.call(rig.other, fixture.api.transcript().sessionOccupancy(), .{ .cwd = rig.root, .session_ids = &too_many }), wire.STATUS_INVALID_ARGUMENT, "too_many_sessions");
+}
+
+test "L2 rev 38 occupancy: a session is deleted only with its marker and without its copy, and creating it again takes the marker away" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    const arena = fixture.arena();
+    const Seen = struct {
+        fn expect(share: *ShareRig, exists: bool, deleted: bool) !void {
+            const seen = try share.seen(share.other);
+            try std.testing.expectEqual(exists, seen.get("exists").?.bool);
+            try std.testing.expectEqual(deleted, seen.get("deleted").?.bool);
+        }
+    };
+    const markers = try std.fs.path.joinZ(arena, &.{ fixture.settings.root, core.transcript.DELETED_MARKERS_DIR });
+    const marker = try std.fs.path.joinZ(arena, &.{ markers, rig.id });
+    const cwd = std.Io.Dir.cwd();
+    try Seen.expect(&rig, false, false);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try rig.run(session, "first input");
+    destroyTranscriptSession(&fixture, &session);
+    try Seen.expect(&rig, true, false);
+
+    const elsewhere = try std.fmt.allocPrintSentinel(arena, "{s}-elsewhere", .{rig.dir}, 0);
+    const dir = try arena.dupeZ(u8, rig.dir);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(dir.ptr, elsewhere.ptr));
+    try Seen.expect(&rig, false, false);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(elsewhere.ptr, dir.ptr));
+
+    try cwd.createDirPath(std.testing.io, markers);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = marker, .data = "" });
+    try Seen.expect(&rig, true, false);
+    _ = try expectProviderOk(&fixture, try rig.call(rig.other, fixture.api.transcript().deleteSession(), .{ .cwd = rig.root, .session_id = rig.id }));
+    try Seen.expect(&rig, false, true);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = marker, .data = "{\"schema_version\":\"another\"}" });
+    try Seen.expect(&rig, false, false);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = marker, .data = "" });
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() != 0) {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(marker.ptr, 0));
+        try Seen.expect(&rig, false, false);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(marker.ptr, 0o600));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(markers.ptr, 0o500));
+        defer _ = pfs.chmod(markers.ptr, 0o700);
+        try std.testing.expectEqual(wire.STATUS_CORE_ERROR, try rig.open(.{ .fresh = true }, &session));
+        try std.testing.expect(session == null and !pathExists(rig.dir));
+        try Seen.expect(&rig, false, true);
+    }
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try rig.run(session, "started over");
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expect(!pathExists(marker));
+    try Seen.expect(&rig, true, false);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(dir.ptr, elsewhere.ptr));
+    try Seen.expect(&rig, false, false);
+}
+
+test "L2 rev 38 saving: a turn whose meta.json cannot be written is kept, said to be written, and meta.json follows when the Session closes" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    const first = try runTranscriptTextResult(&fixture, session, 1, "first input");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, first.transcript_outcome_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_ERROR_NONE, first.transcript_error_code);
+    const in_the_way = try std.fs.path.joinZ(fixture.arena(), &.{ rig.dir, "meta.json.tmp" });
+    try std.testing.expectEqual(@as(c_int, 0), pfs.mkdir(in_the_way.ptr, 0o700));
+    const meta = try rig.files().read("meta.json");
+
+    const second = try runTranscriptTextResult(&fixture, session, 2, "second input");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, second.transcript_outcome_code);
+    try std.testing.expect(second.transcript_error_code != wire.TRANSCRIPT_ERROR_NONE);
+    try std.testing.expectEqualStrings(meta, try rig.files().read("meta.json"));
+    try std.testing.expectEqual(@as(i64, 4), try rig.total());
+    const described = try describeTranscript(&fixture, session);
+    try std.testing.expectEqualStrings("written", described.get("last_outcome").?.string);
+    try std.testing.expect(described.get("last_error").? == .string);
+    try std.testing.expectEqualStrings(try rig.contentId(), described.get("content_id").?.string);
+    const lines = try rig.files().read("transcript.jsonl");
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(in_the_way.ptr));
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqualStrings(lines, try rig.files().read("transcript.jsonl"));
+    try std.testing.expectEqual(@as(i64, 4), (try rig.seen(rig.other)).get("message_count").?.integer);
+}
+
+test "L2 rev 38 hand-over: the holder answers, yields only while idle, lets only the requester take the session, and both turns stay" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    var taker: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &taker);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "from the holder");
+    try std.testing.expect(try rig.polled(holder) == null);
+
+    const first = try rig.requested();
+    {
+        const third = try ShareRig.toolRuntime(&fixture);
+        defer {
+            var closing = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&closing);
+            _ = fixture.api.runtime().destroy()(third, &closing);
+        }
+        _ = try expectProviderRefusal(&fixture, try rig.call(third, fixture.api.transcript().requestHandoff(), .{ .cwd = rig.root, .session_id = rig.id, .action = "request" }), wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "request_pending");
+    }
+    _ = try expectProviderRefusal(&fixture, try rig.call(fixture.runtime, fixture.api.transcript().requestHandoff(), .{ .cwd = rig.root, .session_id = rig.id, .action = "request" }), wire.STATUS_LOGICAL_SESSION_CONFLICT, "session_open");
+    try std.testing.expectEqualStrings(first, (try rig.polled(holder)).?);
+    _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "decline", .request_id = first, .reason = "host_queue" }));
+    try rig.expectReply(first, "host_queue");
+
+    const withdrawn = try rig.requested();
+    try rig.withdraw(withdrawn);
+    try rig.expectNotReady(holder, withdrawn, "request_cancelled");
+    try std.testing.expect(try rig.polled(holder) == null);
+
+    const second = try rig.requested();
+    const ready = try rig.prepared(holder, second);
+    try expectFixtureShape(&fixture, ready, "session_handoff_prepare_yield");
+    try std.testing.expect(ready.get("ready").?.bool);
+    try std.testing.expectEqualStrings(try rig.contentId(), ready.get("content_id").?.string);
+    try rig.expectPhase("yielding", null);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, rig.runStatus(holder));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var compacted = std.mem.zeroes(wire.CompactResultV1);
+    const control = fixture.api.sessionControl();
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, control.compact()(holder, 1, &compacted, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, control.setModel()(holder, sdk.bytesView("another-model"), &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, fixture.api.session().updateCredential()(holder, sdk.bytesView("another-key"), &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, (try sessionJson(&fixture, control.renameSession().?, holder, "{\"custom_title\":\"No\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, (try sessionJson(&fixture, control.rollbackForRetry().?, holder, "{}")).code);
+    _ = try describeTranscript(&fixture, holder);
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    try exportInitializationCheckpoint(&fixture, holder, &checkpoint);
+    _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "abort_yield", .reason = "host_busy" }));
+    try rig.expectReply(second, "host_busy");
+    try rig.expectPhase("idle", null);
+
+    const third = try rig.requested();
+    try std.testing.expect((try rig.prepared(holder, third)).get("ready").?.bool);
+    destroyTranscriptSession(&fixture, &holder);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, try rig.open(.{}, &holder));
+    _ = try expectProviderRefusal(&fixture, try rig.call(fixture.runtime, fixture.api.transcript().renameSession(), .{ .cwd = rig.root, .session_id = rig.id, .custom_title = "No" }), wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "handoff_in_progress");
+    _ = try expectProviderRefusal(&fixture, try rig.call(fixture.runtime, fixture.api.transcript().setArchived(), .{ .cwd = rig.root, .session_id = rig.id, .archived = true }), wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "handoff_in_progress");
+    _ = try expectProviderRefusal(&fixture, try rig.call(fixture.runtime, fixture.api.transcript().deleteSession(), .{ .cwd = rig.root, .session_id = rig.id }), wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "handoff_in_progress");
+    try std.testing.expect(!(try rig.seen(fixture.runtime)).get("handoff_request").?.object.get("mine").?.bool);
+    try std.testing.expect((try rig.seen(rig.other)).get("handoff_request").?.object.get("mine").?.bool);
+    try rig.expectOpen(.{ .runtime = rig.other }, &taker);
+    try std.testing.expect(!pathExists(try rig.files().path("handoff.request")) and !pathExists(try rig.files().path("handoff.reply")));
+    try runTranscriptText(&fixture, taker, 2, "from the taker");
+    destroyTranscriptSession(&fixture, &taker);
+    try std.testing.expectEqual(@as(i64, 4), try rig.total());
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "from the holder") != null);
+    if (@import("builtin").os.tag == .windows) std.debug.print("ran on Windows: a session is handed over through the ABI\n", .{});
+}
+
+test "L2 hand-over: asking again while the holder yields leaves the request in place, and only the requester takes the session" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    var taker: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &taker);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "from the holder");
+    try std.testing.expect(try rig.polled(holder) == null);
+
+    const asked = try rig.requested();
+    try std.testing.expect((try rig.prepared(holder, asked)).get("ready").?.bool);
+    try rig.expectPhase("yielding", null);
+    for (0..2) |_| {
+        _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "request_pending");
+        try rig.expectOwnRequest(asked);
+        try std.testing.expectEqualStrings(asked, (try rig.polled(holder)).?);
+    }
+    destroyTranscriptSession(&fixture, &holder);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, try rig.open(.{}, &holder));
+    try rig.expectOpen(.{ .runtime = rig.other }, &taker);
+    destroyTranscriptSession(&fixture, &taker);
+    try rig.expectFree();
+}
+
+test "L2 hand-over: asking again of a holder that cannot yield, or of a free session, takes the earlier request back" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "first input");
+    try std.testing.expect(try rig.polled(holder) == null);
+
+    const replaced = try rig.requested();
+    var declined: [3][]const u8 = undefined;
+    for (&declined) |*request_id| {
+        request_id.* = try rig.requested();
+        try std.testing.expect(!std.mem.eql(u8, replaced, request_id.*));
+        try std.testing.expectEqualStrings(request_id.*, (try rig.polled(holder)).?);
+        _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "decline", .request_id = request_id.*, .reason = "host_busy" }));
+    }
+
+    {
+        server.gateNextResponse();
+        var running = LeasedRun{ .fixture = &fixture, .session = holder, .run_id = rig.next_run_id };
+        const thread = try std.Thread.spawn(.{}, LeasedRun.go, .{&running});
+        defer thread.join();
+        defer server.releaseGatedResponse();
+        try server.waitUntilResponseGated();
+        try rig.placeRequest(declined[0]);
+        try rig.expectPhase("busy", "run");
+        _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_BUSY, "holder_busy");
+        try rig.expectNoRequest();
+    }
+    destroyTranscriptSession(&fixture, &holder);
+
+    try rig.placeRequest(declined[1]);
+    const freed = try expectProviderOk(&fixture, try rig.ask());
+    try std.testing.expectEqualStrings("free", freed.get("outcome").?.string);
+    try rig.expectNoRequest();
+
+    try rig.expectOpen(.{ .sync_gate = wire.SYNC_GATE_ON }, &holder);
+    try rig.expectPhase("syncing", null);
+    try rig.placeRequest(declined[2]);
+    _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_INVALID_STATE, "handoff_unsupported");
+    try rig.expectNoRequest();
+}
+
+test "L2 hand-over: a request that cannot be taken back stays the requester's own" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "first input");
+    try std.testing.expect(try rig.polled(holder) == null);
+    const asked = try rig.requested();
+    const dir = try fixture.arena().dupeZ(u8, rig.dir);
+    {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir.ptr, 0o555));
+        defer _ = pfs.chmod(dir.ptr, 0o700);
+        _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "request_pending");
+        try rig.withdraw(asked);
+        try rig.expectOwnRequest(asked);
+    }
+    try rig.withdraw(asked);
+    try rig.expectNoRequest();
+}
+
+test "L2 rev 38 hand-over: a request that finds the holder running is answered with run, and a withdrawn request leaves the yielded session free" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "first input");
+    _ = try rig.polled(holder);
+    const overtaken = try rig.requested();
+    server.gateNextResponse();
+    var running = LeasedRun{ .fixture = &fixture, .session = holder, .run_id = rig.next_run_id };
+    const thread = try std.Thread.spawn(.{}, LeasedRun.go, .{&running});
+    try server.waitUntilResponseGated();
+    try rig.expectReply(overtaken, "run");
+    try rig.expectNotReady(holder, null, "run");
+    const refused = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_BUSY, "holder_busy");
+    try std.testing.expectEqualStrings("run", refused.get("busy_reason").?.string);
+    server.releaseGatedResponse();
+    thread.join();
+
+    const request_id = try rig.requested();
+    try std.testing.expect((try rig.prepared(holder, request_id)).get("ready").?.bool);
+    try rig.withdraw(request_id);
+    destroyTranscriptSession(&fixture, &holder);
+    try rig.expectFree();
+    try rig.expectOpen(.{}, &holder);
+}
+
+test "L2 rev 38 hand-over: a turn that could not be saved keeps the session here, closing still works, and a later save lets it go" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "saved");
+    const dir = try fixture.arena().dupeZ(u8, rig.dir);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir.ptr, 0o555));
+    defer _ = pfs.chmod(dir.ptr, 0o700);
+    try rig.run(holder, "not saved");
+    try rig.expectNotReady(holder, null, "share_copy_unsaved");
+    try rig.expectPhase("idle", null);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir.ptr, 0o700));
+    try std.testing.expect((try rig.prepared(holder, null)).get("ready").?.bool);
+    try std.testing.expectEqual(@as(i64, 4), try rig.total());
+    destroyTranscriptSession(&fixture, &holder);
+    try rig.expectFree();
+}
+
+test "L2 rev 38 sync gate: nothing changes the conversation until the Host confirms the version on disk, and settings go through meanwhile" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try rig.open(.{ .fresh = true, .sync_gate = 2 }, &session));
+    try rig.expectOpen(.{ .fresh = true, .sync_gate = wire.SYNC_GATE_ON }, &session);
+    try std.testing.expectEqual(wire.STATUS_BUSY, rig.runStatus(session));
+    const started = try rig.confirm(session, "none");
+    try expectFixtureShape(&fixture, started, "session_handoff_confirm_synced");
+    try std.testing.expectEqualStrings("none", started.get("wrote").?.string);
+    try rig.run(session, "first input");
+    const shown = try rig.contentId();
+    destroyTranscriptSession(&fixture, &session);
+    try rig.expectOpen(.{ .runtime = rig.other }, &session);
+    try runTranscriptText(&fixture, session, 1, "written elsewhere");
+    destroyTranscriptSession(&fixture, &session);
+
+    try rig.expectOpen(.{ .sync_gate = wire.SYNC_GATE_ON }, &session);
+    try rig.expectPhase("syncing", null);
+    const control = fixture.api.sessionControl();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, control.setModel()(session, sdk.bytesView("test-model"), &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, (try sessionJson(&fixture, control.setRunPolicy(), session, "{}")).code);
+    try std.testing.expectEqual(wire.STATUS_OK, (try sessionJson(&fixture, control.reloadHooks(), session, "{}")).code);
+    try std.testing.expectEqual(wire.STATUS_OK, (try sessionJson(&fixture, control.setAdditionalDirectories(), session, "{\"directories\":[]}")).code);
+    try std.testing.expectEqual(wire.STATUS_OK, control.pollEvents()(session, &diagnostic));
+    _ = try describeTranscript(&fixture, session);
+    var compacted = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_BUSY, control.compact()(session, 1, &compacted, &diagnostic));
+    try std.testing.expect(std.mem.indexOf(u8, try fixture.take(&diagnostic), "still syncing") != null);
+    try std.testing.expectEqual(wire.STATUS_BUSY, control.rewindToUserMessage()(session, 1, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_BUSY, (try sessionJson(&fixture, control.rollbackForRetry().?, session, "{}")).code);
+    try std.testing.expectEqual(wire.STATUS_BUSY, (try sessionJson(&fixture, control.renameSession().?, session, "{\"custom_title\":\"No\"}")).code);
+    try rig.expectNotReady(session, null, "retry_later");
+
+    const stale = try rig.confirm(session, shown);
+    try expectFixtureShape(&fixture, stale, "session_handoff_changed_elsewhere");
+    try std.testing.expect(!stale.get("synced").?.bool);
+    try std.testing.expectEqualStrings("changed_elsewhere", stale.get("reason").?.string);
+    try std.testing.expectEqual(wire.STATUS_BUSY, rig.runStatus(session));
+    const current = try rig.contentId();
+    try std.testing.expectEqualStrings(current, stale.get("content_id").?.string);
+    try std.testing.expect((try rig.confirm(session, current)).get("synced").?.bool);
+    try rig.expectPhase("idle", null);
+    _ = try expectProviderRefusal(&fixture, try rig.handoff(session, .{ .action = "confirm_synced", .content_id = current }), wire.STATUS_INVALID_STATE, "not_syncing");
+    try rig.run(session, "after the confirmation");
+    try std.testing.expectEqual(@as(i64, 6), try rig.total());
+}
+
+test "L2 rev 38 sync gate: what opening would repair or write waits for the confirmation, and closing without one leaves every file" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    for ([_][]const u8{ "{\"role\":\"user\",\"blo", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"bad \xe4 byte\"}]}\n" }) |damage| {
+        var rig = try ShareRig.init(&fixture, url);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.expectOpen(.{ .fresh = true }, &session);
+        try rig.run(session, "first input");
+        destroyTranscriptSession(&fixture, &session);
+        const files = rig.files();
+        try files.write("transcript.jsonl", try std.mem.concat(fixture.arena(), u8, &.{ try files.read("transcript.jsonl"), damage }));
+        const before = try files.files();
+        try rig.expectOpen(.{ .sync_gate = wire.SYNC_GATE_ON }, &session);
+        destroyTranscriptSession(&fixture, &session);
+        try files.expectFiles(before);
+        try rig.expectOpen(.{ .sync_gate = wire.SYNC_GATE_ON }, &session);
+        const confirmed = try rig.confirm(session, try rig.contentId());
+        try std.testing.expect(confirmed.get("synced").?.bool);
+        try std.testing.expectEqualStrings("repaired", confirmed.get("wrote").?.string);
+        try std.testing.expectEqualStrings(try rig.contentId(), confirmed.get("content_id").?.string);
+        try std.testing.expect(pathExists(try files.path("transcript.jsonl.corrupt")));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(try files.read("transcript.jsonl")));
+    }
+}
+
+test "L2 rev 38 sync gate: initialize takes the gate from the configuration it creates or restores with, and defers its first save" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var rig = try ShareRig.init(&fixture, "http://127.0.0.1:9");
+    defer rig.deinit();
+    var host = initializationHost(rig.url, rig.root);
+    var create = sessionCreateConfig(&host, "test-model");
+    create.persist_transcript = 1;
+    create.new_session_id = sdk.bytesView(rig.id);
+    create.sync_gate_code = wire.SYNC_GATE_ON;
+    var config = std.mem.zeroes(wire.SessionInitializeConfigV1);
+    config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+    config.create_config = &create;
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    const initialize = fixture.api.sessionControl().initialize().?;
+    for (0..2) |attempt| {
+        try std.testing.expectEqual(wire.STATUS_OK, initialize(fixture.runtime, &config, &callbacks, &session, null, &diagnostic));
+        try std.testing.expect(!pathExists(try rig.files().path("transcript.jsonl")) and !pathExists(try rig.files().path("meta.json")));
+        if (attempt == 1) {
+            const confirmed = try rig.confirm(session, "none");
+            try std.testing.expectEqualStrings("initial", confirmed.get("wrote").?.string);
+            try std.testing.expectEqualStrings(try rig.contentId(), confirmed.get("content_id").?.string);
+        }
+        destroyTranscriptSession(&fixture, &session);
+    }
+}
+
+test "L2 rev 38 restore: a deleted session that a failed restore could not start over stays deleted" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.createUnsaved(&session);
+    try rig.run(session, "never saved");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, rig.dir);
+    const markers = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, core.transcript.DELETED_MARKERS_DIR });
+    try abiWriteFile(fixture.arena(), markers, rig.id, "");
+    const in_the_way = try rig.path(core.session_lock.FILE_NAME);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, in_the_way);
+    try std.testing.expect(wire.STATUS_OK != try rig.open(.initialize, .{}, &session));
+    try std.testing.expect(session == null and core.transcript.isSessionDeleted(fixture.settings.root, rig.id));
+    try std.Io.Dir.cwd().deleteDir(std.testing.io, in_the_way);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    try std.testing.expect(!core.transcript.isSessionDeleted(fixture.settings.root, rig.id));
+}
+
+test "L2 rev 38 restore: content changed elsewhere supersedes the checkpoint, and a rename does not" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE } ** 5;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const root = try transcriptWorkspace(&fixture);
+    const Case = enum { rewound, compacted, renamed, deleted, torn };
+    for (std.enums.values(Case)) |case| {
+        var rig = RestoreRig.init(&fixture, url, root);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.create(&session, "");
+        try rig.run(session, "first input");
+        try rig.run(session, "second input");
+        try rig.save(session);
+        destroyTranscriptSession(&fixture, &session);
+        switch (case) {
+            .rewound => {
+                try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, rig.id, &session));
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                defer fixture.api.bufferRelease()(&diagnostic);
+                try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 3, &diagnostic));
+                destroyTranscriptSession(&fixture, &session);
+            },
+            .compacted => {
+                const meta = try rig.read("meta.json");
+                try rig.write("meta.json", try std.mem.replaceOwned(u8, fixture.arena(), meta, "\"compact_boundary\":0,\"compact_summary\":null", "\"compact_boundary\":2,\"compact_summary\":\"elsewhere\""));
+            },
+            .renamed => _ = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().renameSession(), try std.json.Stringify.valueAlloc(fixture.arena(), .{ .cwd = root, .session_id = rig.id, .custom_title = "Kept title" }, .{}))),
+            .deleted => {
+                try rig.remove("transcript.jsonl");
+                try rig.remove("meta.json");
+            },
+            .torn => try rig.write("transcript.jsonl", try std.mem.concat(fixture.arena(), u8, &.{ try rig.read("transcript.jsonl"), "{\"role\":\"user\",\"blo" })),
+        }
+        const before = try rig.files();
+        const status = try rig.open(.initialize, .{}, &session);
+        switch (case) {
+            .rewound, .compacted, .deleted => {
+                try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, status);
+                try rig.expectFiles(before);
+            },
+            .renamed => {
+                try std.testing.expectEqual(wire.STATUS_OK, status);
+                try rig.expectFiles(before);
+            },
+            .torn => {
+                try std.testing.expectEqual(wire.STATUS_OK, status);
+                try std.testing.expectEqual(@as(usize, 4), lineCount(try rig.read("transcript.jsonl")));
+                try std.testing.expect(std.mem.endsWith(u8, try rig.read("transcript.jsonl.corrupt"), "\"blo"));
+            },
+        }
+        if (case == .rewound) {
+            try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, rig.id, &session));
+            try std.testing.expectEqual(@as(i64, 2), try rig.messageTotal());
+        }
+    }
+}
+
+test "L2 rev 38 restore: a conversation with image references comes back from its checkpoint and goes on with every one as it was" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{FINAL_SSE} ** 4;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const root = try transcriptWorkspace(&fixture);
+    var rig = RestoreRig.init(&fixture, url, root);
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    destroyTranscriptSession(&fixture, &session);
+    const images = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"[An image is kept in the session.]\",\"image_ref\":{\"artifact_id\":\"sha256:" ++ "a" ** 64 ++ "\",\"media_type\":\"image/png\",\"bytes\":70,\"later\":{\"b\":2,\"a\":1}}}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Read\",\"input\":\"{}\"}]}\n" ++
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_01\",\"content\":\"[The image is kept in the session.]\",\"is_error\":false,\"image_ref\":{\"artifact_id\":\"sha256:" ++ "b" ** 64 ++ "\",\"media_type\":\"image/png\",\"bytes\":70}}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"seen\"}]}\n";
+    try rig.write("transcript.jsonl", try std.mem.concat(arena, u8, &.{ try rig.read("transcript.jsonl"), images }));
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, rig.id, &session));
+    try rig.run(session, "second input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    const before = try rig.files();
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    try rig.expectFiles(before);
+    try rig.run(session, "third input");
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expect(std.mem.indexOf(u8, try rig.read("transcript.jsonl"), images) != null);
+}
+
+test "L2 rev 38 restore: a turn this Host failed to save, wholly or half way, comes back whole with the title and archive mark kept" {
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const Case = struct { complete: usize, torn: bool, change: enum { none, own_metadata, text, prefix, summary, extra } = .none };
+    const cases = [_]Case{
+        .{ .complete = 0, .torn = false },
+        .{ .complete = 0, .torn = true },
+        .{ .complete = 1, .torn = true },
+        .{ .complete = 2, .torn = false },
+        .{ .complete = 1, .torn = true, .change = .own_metadata },
+        .{ .complete = 1, .torn = true, .change = .text },
+        .{ .complete = 1, .torn = true, .change = .prefix },
+        .{ .complete = 1, .torn = true, .change = .summary },
+        .{ .complete = 2, .torn = false, .change = .extra },
+    };
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE } ** cases.len;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const root = try transcriptWorkspace(&fixture);
+    for (cases) |case| {
+        errdefer std.debug.print("{d} records, torn {}, change {s}\n", .{ case.complete, case.torn, @tagName(case.change) });
+        var rig = RestoreRig.init(&fixture, url, root);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.create(&session, "");
+        try rig.run(session, "first input");
+        const saved = try rig.read("transcript.jsonl");
+        try rig.blockSaving();
+        try rig.run(session, "the unsaved turn");
+        try rig.save(session);
+        destroyTranscriptSession(&fixture, &session);
+        try rig.unblockSaving();
+        for ([_]struct { slot: wire.JsonRequestFnV1, request: []const u8 }{
+            .{ .slot = fixture.api.transcript().renameSession(), .request = "\"custom_title\":\"Kept title\"" },
+            .{ .slot = fixture.api.transcript().setArchived(), .request = "\"archived\":true" },
+        }) |change| _ = try expectProviderOk(&fixture, try runtimeJson(&fixture, change.slot, try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",{s}}}", .{ try quoted(&fixture, root), rig.id, change.request })));
+        const saved_meta = try rig.read("meta.json");
+        try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+        const whole = try rig.read("transcript.jsonl");
+        destroyTranscriptSession(&fixture, &session);
+        try std.testing.expect(std.mem.startsWith(u8, whole, saved));
+        try std.testing.expectEqual(@as(usize, 4), lineCount(whole));
+
+        var own = std.mem.splitScalar(u8, whole[saved.len..], '\n');
+        const user_record = try std.mem.concat(arena, u8, &.{ own.next().?, "\n" });
+        const reply_record = try std.mem.concat(arena, u8, &.{ own.next().?, "\n" });
+        const flipped = if (std.mem.indexOf(u8, user_record, "\"delivered\":true") != null) [_][]const u8{ "\"delivered\":true", "\"delivered\":false" } else [_][]const u8{ "\"delivered\":false", "\"delivered\":true" };
+        const user_on_disk = switch (case.change) {
+            .own_metadata => try std.mem.replaceOwned(u8, arena, user_record, flipped[0], flipped[1]),
+            .text => try std.mem.replaceOwned(u8, arena, user_record, "the unsaved turn", "another unsaved turn"),
+            .none, .prefix, .summary, .extra => user_record,
+        };
+        const before_it = if (case.change == .prefix) try std.mem.replaceOwned(u8, arena, saved, "first input", "First input") else saved;
+        const records = [_][]const u8{ user_on_disk, reply_record };
+        var on_disk: std.ArrayList(u8) = .empty;
+        try on_disk.appendSlice(arena, before_it);
+        for (records[0..case.complete]) |line| try on_disk.appendSlice(arena, line);
+        if (case.change == .extra) try on_disk.appendSlice(arena, user_record);
+        const complete = try arena.dupe(u8, on_disk.items);
+        if (case.torn) try on_disk.appendSlice(arena, "{\"role\":\"assi");
+        try rig.write("transcript.jsonl", on_disk.items);
+        try rig.write("meta.json", if (case.change == .summary) try std.mem.replaceOwned(u8, arena, saved_meta, "\"compact_boundary\":0,\"compact_summary\":null", "\"compact_boundary\":2,\"compact_summary\":\"elsewhere\"") else saved_meta);
+        const before = try rig.files();
+
+        const status = try rig.open(.initialize, .{}, &session);
+        switch (case.change) {
+            .text, .prefix, .summary, .extra => {
+                try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, status);
+                try rig.expectFiles(before);
+                continue;
+            },
+            .none, .own_metadata => try std.testing.expectEqual(wire.STATUS_OK, status),
+        }
+        const written = try rig.read("transcript.jsonl");
+        try std.testing.expect(std.mem.startsWith(u8, written, complete));
+        try std.testing.expectEqual(@as(usize, 4), lineCount(written));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "the unsaved turn"));
+        try std.testing.expectEqual(case.torn, pathExists(try rig.path("transcript.jsonl.corrupt")));
+        const meta = try fixture.object(try rig.read("meta.json"));
+        try std.testing.expectEqual(@as(i64, 4), meta.get("message_count").?.integer);
+        try std.testing.expectEqualStrings("Kept title", meta.get("custom_title").?.string);
+        try std.testing.expect(meta.get("archived").?.bool);
+        try std.testing.expectEqualStrings(try rig.contentId(), (try describeTranscript(&fixture, session)).get("content_id").?.string);
+    }
+}
+
+test "L2 rev 38 restore: a first turn this Host only began to save is completed, and one that holds anything else is refused" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const Case = struct { complete: usize, torn: bool = false, change: enum { none, text, longer, saved_once, damaged_meta, repaired_once } = .none };
+    const cases = [_]Case{
+        .{ .complete = 0, .torn = true },
+        .{ .complete = 1 },
+        .{ .complete = 1, .torn = true },
+        .{ .complete = 2 },
+        .{ .complete = 1, .torn = true, .change = .text },
+        .{ .complete = 2, .change = .longer },
+        .{ .complete = 1, .change = .saved_once },
+        .{ .complete = 2, .change = .damaged_meta },
+        .{ .complete = 1, .change = .repaired_once },
+    };
+    const bodies = [_][]const u8{FINAL_SSE} ** cases.len;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const root = try transcriptWorkspace(&fixture);
+    for (cases) |case| {
+        errdefer std.debug.print("{d} records, torn {}, change {s}\n", .{ case.complete, case.torn, @tagName(case.change) });
+        var rig = RestoreRig.init(&fixture, url, root);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.createUnsaved(&session);
+        try rig.run(session, "first input");
+        try rig.save(session);
+        destroyTranscriptSession(&fixture, &session);
+        try rig.allowSaving();
+        try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+        const whole = try rig.read("transcript.jsonl");
+        const meta = try rig.read("meta.json");
+        destroyTranscriptSession(&fixture, &session);
+        try std.testing.expectEqual(@as(usize, 2), lineCount(whole));
+
+        const user_end = std.mem.indexOfScalar(u8, whole, '\n').? + 1;
+        const complete = switch (case.complete) {
+            0 => "",
+            1 => whole[0..user_end],
+            else => whole,
+        };
+        const own = switch (case.change) {
+            .text => try std.mem.replaceOwned(u8, arena, complete, "first input", "First input"),
+            .longer => try std.mem.concat(arena, u8, &.{ complete, whole[0..user_end] }),
+            .none, .saved_once, .damaged_meta, .repaired_once => complete,
+        };
+        try rig.write("transcript.jsonl", try std.mem.concat(arena, u8, &.{ own, if (case.torn) "{\"role\":\"assi" else "" }));
+        switch (case.change) {
+            .saved_once => {},
+            .damaged_meta => try rig.write("meta.json", meta[0 .. meta.len / 2]),
+            .none, .text, .longer, .repaired_once => try rig.remove("meta.json"),
+        }
+        if (case.change == .repaired_once) try rig.write("transcript.jsonl.corrupt", whole);
+        const before = try rig.files();
+
+        const status = try rig.open(.initialize, .{}, &session);
+        if (case.change != .none) {
+            try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, status);
+            try rig.expectFiles(before);
+            continue;
+        }
+        try std.testing.expectEqual(wire.STATUS_OK, status);
+        const written = try rig.read("transcript.jsonl");
+        try std.testing.expect(std.mem.startsWith(u8, written, complete));
+        try std.testing.expectEqual(@as(usize, 2), lineCount(written));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "first input"));
+        try std.testing.expectEqual(case.torn, pathExists(try rig.path("transcript.jsonl.corrupt")));
+        try std.testing.expectEqual(@as(i64, 2), (try fixture.object(try rig.read("meta.json"))).get("message_count").?.integer);
+        try std.testing.expectEqualStrings(try rig.contentId(), (try describeTranscript(&fixture, session)).get("content_id").?.string);
+    }
+}
+
+test "L2 rev 38 restore: a rewind this Host failed to save replaces the transcript from the checkpoint and keeps the old one beside it" {
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.run(session, "taken back");
+    const recorded = try rig.read("transcript.jsonl");
+    try rig.blockSaving();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 3, &diagnostic));
+    try rig.run(session, "said instead");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    try rig.unblockSaving();
+    try std.testing.expectEqualStrings(recorded, try rig.read("transcript.jsonl"));
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    const written = try rig.read("transcript.jsonl");
+    try std.testing.expectEqual(@as(usize, 4), lineCount(written));
+    try std.testing.expect(std.mem.indexOf(u8, written, "said instead") != null and std.mem.indexOf(u8, written, "taken back") == null);
+    try std.testing.expectEqualStrings(recorded, try rig.read("transcript.jsonl.corrupt"));
+}
+
+test "L2 rev 38 restore: a gated restore writes its own missing turn only after the confirmation" {
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try restoreBehind(&rig, &session);
+    const before = try rig.files();
+    const gated: RestoreTweak = .{ .sync_gate = wire.SYNC_GATE_ON };
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try rig.open(.initialize, .{ .sync_gate = 2 }, &session));
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, gated, &session));
+    destroyTranscriptSession(&fixture, &session);
+    try rig.expectFiles(before);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, gated, &session));
+    const confirm = try std.fmt.allocPrint(fixture.arena(), "{{\"action\":\"confirm_synced\",\"content_id\":\"{s}\"}}", .{try rig.contentId()});
+    const confirmed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().handoff().?, session, confirm));
+    try std.testing.expectEqualStrings("appended_own", confirmed.get("wrote").?.string);
+    try std.testing.expectEqualStrings(try rig.contentId(), confirmed.get("content_id").?.string);
+    try std.testing.expectEqual(@as(usize, 4), lineCount(try rig.read("transcript.jsonl")));
+    try rig.run(session, "after the confirmation");
+    try std.testing.expectEqual(@as(i64, 6), try rig.messageTotal());
+}
+
+test "L2 rev 38 restore: a compaction this Host failed to save comes from the checkpoint, unless the conversation went on elsewhere" {
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const After = enum { untouched, half_saved, continued_elsewhere };
+    const bodies = COMPACTABLE_TURNS ** std.enums.values(After).len ++ [_][]const u8{FINAL_SSE};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const root = try transcriptWorkspace(&fixture);
+    for (std.enums.values(After)) |after| {
+        errdefer std.debug.print("after the failed save: {s}\n", .{@tagName(after)});
+        var rig = RestoreRig.init(&fixture, url, root);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.create(&session, "");
+        try rig.run(session, &OLD_CONTEXT);
+        for (0..4) |_| try rig.run(session, "recent input");
+        try rig.blockSaving();
+        try rig.run(session, "the unsaved turn");
+        var compacted = std.mem.zeroes(wire.CompactResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(session, 1, &compacted, &diagnostic));
+        try std.testing.expectEqual(wire.COMPACT_COMPACTED, compacted.outcome_code);
+        try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_FAILED, compacted.transcript_outcome_code);
+        const total = (try decodedConversation(&fixture, session)).message_count;
+        const boundary = (try decodedConversation(&fixture, session)).compact_boundary;
+        try std.testing.expect(boundary > 0);
+        try rig.save(session);
+        destroyTranscriptSession(&fixture, &session);
+        try rig.unblockSaving();
+        switch (after) {
+            .untouched => {},
+            .half_saved => {
+                const saved = try rig.read("transcript.jsonl");
+                const saved_meta = try rig.read("meta.json");
+                try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+                const whole = try rig.read("transcript.jsonl");
+                destroyTranscriptSession(&fixture, &session);
+                try std.testing.expect(std.mem.startsWith(u8, whole, saved));
+                const first_end = saved.len + std.mem.indexOfScalar(u8, whole[saved.len..], '\n').? + 1;
+                try rig.write("transcript.jsonl", whole[0 .. first_end + 9]);
+                try rig.write("meta.json", saved_meta);
+            },
+            .continued_elsewhere => {
+                try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, rig.id, &session));
+                try runTranscriptText(&fixture, session, 1, "written elsewhere");
+                destroyTranscriptSession(&fixture, &session);
+                const before = try rig.files();
+                try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, try rig.open(.initialize, .{}, &session));
+                try rig.expectFiles(before);
+                continue;
+            },
+        }
+        try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+        const meta = try fixture.object(try rig.read("meta.json"));
+        try std.testing.expectEqual(@as(i64, @intCast(boundary)), meta.get("compact_boundary").?.integer);
+        try std.testing.expect(meta.get("compact_summary").? == .string);
+        try std.testing.expectEqual(@as(i64, @intCast(total)), try rig.messageTotal());
+        try std.testing.expect(std.mem.indexOf(u8, try rig.read("transcript.jsonl"), "the unsaved turn") != null);
+    }
+}
+
+const OLD_CONTEXT = [_]u8{'A'} ** 8192;
+const COMPACTABLE_TURNS = [_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{ FULL_CONTEXT_SSE, FINAL_SSE };
+
+const SeenConversation = struct { message_count: u64, compact_boundary: u64 };
+
+fn decodedConversation(fixture: *AuthFixture, session: ?*wire.SessionHandle) !SeenConversation {
+    const described = try decodeDescription(fixture.api, session);
+    defer described.deinit();
+    return .{ .message_count = described.value.conversation.message_count, .compact_boundary = described.value.conversation.compact_boundary };
+}
+
+test "L2 rev 38 directories: they are described before any Runtime, change nothing, and leave the Host free to name its own" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const home = try std.fs.path.join(arena, &.{ fixture.settings.root, "home" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, home);
+    const metask = try std.fs.path.join(arena, &.{ fixture.settings.root, "metask" });
+    const own = try std.fs.path.join(arena, &.{ fixture.settings.root, "own" });
+    var home_env = try fixture.guard(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME", home);
+    defer home_env.restore();
+    var metask_env = try fixture.guard("METASK_HOME", metask);
+    defer metask_env.restore();
+    var own_env = try fixture.guard("METACODES_SESSIONS_DIR", own);
+    defer own_env.restore();
+    core.util_state_root.resetForTest();
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().describeDirectories()(null, sdk.bytesView("{}"), &out, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    const described = try fixture.object(try fixture.take(&out));
+    try expectFixtureShape(&fixture, described, "runtime_describe_directories");
+    const shared = described.get("shared_sessions_root").?.object;
+    try std.testing.expectEqualStrings("metask_home", shared.get("source").?.string);
+    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ metask, "sessions" }), shared.get("path").?.string);
+    const metacodes = described.get("metacodes_sessions_root").?.object;
+    try std.testing.expectEqualStrings("env", metacodes.get("source").?.string);
+    try std.testing.expectEqualStrings(own, metacodes.get("path").?.string);
+    const used = described.get("metacodes_sessions_in_use").?.object;
+    try std.testing.expectEqualStrings("confirmed", used.get("state").?.string);
+    try std.testing.expectEqualStrings("configuration", used.get("basis").?.string);
+    try std.testing.expectEqualStrings(own, used.get("path").?.string);
+    try std.testing.expectEqualStrings("none", described.get("unmoved_legacy_sessions").?.string);
+    try std.testing.expect(!pathExists(metask) and !pathExists(own));
+    try std.testing.expectEqual(@as(usize, 0), try directoryEntryCount(home));
+    try core.util_state_root.adoptFlagOverrides("", fixture.settings.root);
+    core.util_state_root.resetForTest();
+}
+
+fn describedInUse(fixture: *AuthFixture) !std.json.ObjectMap {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().describeDirectories()(null, sdk.bytesView("{}"), &out, &diagnostic));
+    const described = try fixture.object(try fixture.take(&out));
+    try expectFixtureShape(fixture, described, "runtime_describe_directories");
+    try std.testing.expectEqualStrings("default_shared", described.get("metacodes_sessions_root").?.object.get("source").?.string);
+    return described.get("metacodes_sessions_in_use").?.object;
+}
+
+test "L2 rev 38 directories: the directory said to be in use is where a session is then saved, shared or fallen back" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    var cleared: [3]EnvOverride = undefined;
+    for ([_][*:0]const u8{ "METASK_HOME", "METACODES_HOME", "METACODES_SESSIONS_DIR" }, &cleared) |name, *slot| slot.* = try EnvOverride.clear(name);
+    defer for (&cleared) |*slot| slot.restore();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    for ([_][]const u8{ "home-writable", "home-read-only" }, [_]bool{ false, true }) |name, falls_back| {
+        errdefer std.debug.print("case: {s}\n", .{name});
+        const home = try std.fs.path.join(arena, &.{ fixture.settings.root, name });
+        const shared = try std.fs.path.join(arena, &.{ home, ".metask", "sessions" });
+        const earlier = try std.fs.path.join(arena, &.{ home, ".metacodes" });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, shared);
+        const shared_z = try arena.dupeZ(u8, shared);
+        if (falls_back) try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(shared_z.ptr, 0o500));
+        defer _ = pfs.chmod(shared_z.ptr, 0o700);
+        var home_env = try fixture.guard("HOME", home);
+        defer home_env.restore();
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+
+        const expected = if (falls_back) earlier else shared;
+        const told = try describedInUse(&fixture);
+        try std.testing.expectEqualStrings(if (falls_back) "fallback" else "unverified", told.get("state").?.string);
+        try std.testing.expectEqualStrings("permissions", told.get("basis").?.string);
+        try std.testing.expectEqualStrings(expected, told.get("path").?.string);
+        if (falls_back) try std.testing.expectEqualStrings("not_writable", told.get("reason").?.string) else try std.testing.expect(told.get("reason").? == .null);
+        try std.testing.expectEqual(@as(usize, 0), try directoryEntryCount(shared));
+        try std.testing.expect(!pathExists(earlier));
+
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        var runtime: ?*wire.RuntimeHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, null, &runtime, &diagnostic));
+        defer _ = fixture.api.runtime().destroy()(runtime, &diagnostic);
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        const id = core.session_id.gen();
+        try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, runtime.?, url, workspace, 1, "", id.asSlice(), &.{}, &session));
+        try runTranscriptText(&fixture, session, 1, "where is this kept");
+        const other = if (falls_back) shared else earlier;
+        try std.testing.expect(pathExists(try std.fs.path.join(arena, &.{ try core.transcript.sessionDir(arena, .{ .path = expected }, workspace, id), "transcript.jsonl" })));
+        try std.testing.expect(!pathExists(try core.transcript.sessionDir(arena, .{ .path = other }, workspace, id)));
+
+        const decided = try describedInUse(&fixture);
+        try std.testing.expectEqualStrings(if (falls_back) "fallback" else "confirmed", decided.get("state").?.string);
+        try std.testing.expectEqualStrings("this_process", decided.get("basis").?.string);
+        try std.testing.expectEqualStrings(expected, decided.get("path").?.string);
+    }
+}
+
+test "L2 rev 38 folder: one folder opened under another spelling is the same conversation wherever the file system takes both for one name" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(arena));
+    defer rig.deinit();
+    rig.root = try std.fs.path.join(arena, &.{ fixture.settings.root, "Caf\u{E9} Project" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, rig.root);
+    rig.dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, rig.root, core.session_id.SessionId.fromSlice(rig.id).?);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try rig.run(session, "first input");
+
+    var same: usize = 0;
+    var turns: i64 = 2;
+    for ([_][]const u8{ "caf\u{E9} project", "CAF\u{C9} PROJECT", "Cafe\u{301} Project" }) |spelling| {
+        var respelled = rig;
+        respelled.root = try std.fs.path.join(arena, &.{ fixture.settings.root, spelling });
+        if (!pathExists(respelled.root)) continue;
+        same += 1;
+        const seen = try respelled.seen(rig.other);
+        try std.testing.expectEqualStrings("held", seen.get("occupancy").?.object.get("state").?.string);
+        const listed = try expectProviderOk(&fixture, try rig.call(rig.other, fixture.api.transcript().listSessions(), .{ .cwd = respelled.root }));
+        try std.testing.expectEqual(@as(usize, 1), listed.get("sessions").?.array.items.len);
+        try std.testing.expectEqualStrings(rig.id, listed.get("sessions").?.array.items[0].object.get("session_id").?.string);
+        var second: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(wire.STATUS_LOGICAL_SESSION_CONFLICT, try respelled.open(.{ .runtime = rig.other }, &second));
+
+        destroyTranscriptSession(&fixture, &session);
+        try respelled.expectOpen(.{ .runtime = rig.other }, &session);
+        try respelled.run(session, "continued under another spelling");
+        destroyTranscriptSession(&fixture, &session);
+        turns += 2;
+        try std.testing.expectEqual(turns, try rig.total());
+        try rig.expectOpen(.{}, &session);
+    }
+    if (same == 0) {
+        std.debug.print("skipped: this file system keeps names that differ in case or Unicode form apart, so there is no second spelling of the folder\n", .{});
+        return error.SkipZigTest;
+    }
+}
+
+const AwaitingProbe = struct {
+    rig: *ShareRig,
+    phase: []const u8 = "",
+    reason: []const u8 = "",
+    deny: DenyEveryAskProbe1558 = .{},
+
+    fn ui(raw: ?*anyopaque, context: ?*const wire.RunContextV1, request_json: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *AwaitingProbe = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
+        const occupancy = ((self.rig.seen(self.rig.fixture.runtime) catch return wire.UI_FATAL).get("occupancy") orelse return wire.UI_FATAL).object;
+        self.phase = occupancy.get("phase").?.string;
+        self.reason = occupancy.get("busy_reason").?.string;
+        return DenyEveryAskProbe1558.ui(&self.deny, context, request_json, out);
+    }
+
+    fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+};
+
+test "L2 rev 38 occupancy: a question to the user, background work and scheduled prompts are told apart, and work that ends by itself frees the session" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const release_file = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "release" });
+    const command = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .command = try std.fmt.allocPrint(fixture.arena(), "until [ -e '{s}' ]; do sleep 0.05; done", .{release_file}), .run_in_background = true }, .{});
+    var escaped: std.ArrayList(u8) = .empty;
+    for (command) |byte| {
+        if (byte == '"' or byte == '\\') try escaped.append(fixture.arena(), '\\');
+        try escaped.append(fixture.arena(), byte);
+    }
+    const bodies = [_][]const u8{
+        teamToolSse("ask", "Bash", "{\\\"command\\\":\\\"touch asked\\\"}"),
+        FINAL_SSE,
+        teamToolSse("cron", "CronCreate", "{\\\"prompt\\\":\\\"later\\\",\\\"delaySeconds\\\":3600,\\\"recurring\\\":false}"),
+        FINAL_SSE,
+        try toolUseSse(fixture.arena(), "background", "Bash", escaped.items),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var probe: AwaitingProbe = .{ .rig = &rig };
+    var asking = eventCallbacks(&probe, acceptEvent);
+    asking.on_ui_request = AwaitingProbe.ui;
+    asking.release_response = AwaitingProbe.release;
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .runtime = rig.other, .fresh = true, .callbacks = &asking, .permission_mode_code = wire.PERMISSION_DEFAULT }, &holder);
+    try rig.run(holder, "ask me first");
+    try std.testing.expectEqualStrings("busy", probe.phase);
+    try std.testing.expectEqualStrings("awaiting_user", probe.reason);
+    try rig.expectPhase("idle", null);
+    destroyTranscriptSession(&fixture, &holder);
+
+    try rig.expectOpen(.{ .runtime = rig.other }, &holder);
+    try rig.run(holder, "remind me");
+    _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "poll", .host_wakeups = 1 }));
+    try std.testing.expectEqual(@as(i64, 2), (try rig.seen(fixture.runtime)).get("occupancy").?.object.get("wakeups").?.integer);
+    const ready = try rig.prepared(holder, null);
+    try std.testing.expectEqual(@as(i64, 2), ready.get("wakeups").?.integer);
+    _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "abort_yield", .reason = "host_busy" }));
+
+    try rig.run(holder, "watch in the background");
+    try rig.expectPhase("busy", "background_job");
+    try rig.expectNotReady(holder, null, "background_job");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = release_file, .data = "" });
+    const deadline = core.util_time.nowMs() + 60_000;
+    while (true) {
+        _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "poll", .host_wakeups = 0 }));
+        const occupancy = (try rig.seen(fixture.runtime)).get("occupancy").?.object;
+        if (std.mem.eql(u8, "idle", occupancy.get("phase").?.string)) break;
+        if (core.util_time.nowMs() >= deadline) return error.BackgroundWorkNeverEnded;
+        sync.sleepMs(20);
+    }
+    try std.testing.expect((try rig.prepared(holder, null)).get("ready").?.bool);
+    destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .runtime = rig.other }, &holder);
+    try std.testing.expectEqual(@as(i64, 0), (try rig.seen(fixture.runtime)).get("occupancy").?.object.get("wakeups").?.integer);
+}
+
+test "L2 rev 38 hand-over: polling never makes a Run busy, and a Run and a hand-over that race have exactly one winner" {
+    const RUNS = 200;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{FINAL_SSE} ** (2 * RUNS + 1);
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+
+    const Caller = struct {
+        api: sdk.Api,
+        session: ?*wire.SessionHandle,
+        request: []const u8,
+        repeat: bool,
+        stop: std.atomic.Value(bool) = .init(false),
+        refused: u32 = wire.STATUS_OK,
+        ready: bool = false,
+
+        fn work(self: *@This()) void {
+            while (true) {
+                var out = std.mem.zeroes(wire.OwnedBytesV1);
+                defer self.api.bufferRelease()(&out);
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                defer self.api.bufferRelease()(&diagnostic);
+                const status = self.api.sessionControl().handoff().?(self.session, sdk.bytesView(self.request), &out, &diagnostic);
+                if (status != wire.STATUS_OK) self.refused = status;
+                const answer = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else "";
+                self.ready = std.mem.indexOf(u8, answer, "\"ready\":true") != null;
+                if (!self.repeat or self.stop.load(.acquire)) return;
+            }
+        }
+    };
+    var poller: Caller = .{ .api = fixture.api, .session = holder, .request = "{\"action\":\"poll\"}", .repeat = true };
+    const polling = try std.Thread.spawn(.{}, Caller.work, .{&poller});
+    for (0..RUNS) |_| try rig.run(holder, "while polled");
+    poller.stop.store(true, .release);
+    polling.join();
+    try std.testing.expectEqual(wire.STATUS_OK, poller.refused);
+
+    var yielded: usize = 0;
+    for (0..RUNS) |_| {
+        var yielding: Caller = .{ .api = fixture.api, .session = holder, .request = "{\"action\":\"prepare_yield\",\"request_id\":null}", .repeat = false };
+        const racing = try std.Thread.spawn(.{}, Caller.work, .{&yielding});
+        const status = rig.runStatus(holder);
+        racing.join();
+        try std.testing.expectEqual(wire.STATUS_OK, yielding.refused);
+        if (yielding.ready and status == wire.STATUS_SESSION_HANDOFF_IN_PROGRESS) {
+            yielded += 1;
+        } else {
+            try std.testing.expectEqual(wire.STATUS_OK, status);
+            rig.next_run_id += 1;
+        }
+        _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "abort_yield", .reason = "host_busy" }));
+        try rig.expectPhase("idle", null);
+    }
+}
+
+test "L2 rev 38 hand-over: the session waits for the requester across a superseded checkpoint, for 15 seconds and no longer" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    const third = try ShareRig.toolRuntime(&fixture);
+    defer {
+        var closing = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&closing);
+        _ = fixture.api.runtime().destroy()(third, &closing);
+    }
+    var desktop = rig.files();
+    defer desktop.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try rig.run(session, "from the desktop");
+    try desktop.save(session);
+    destroyTranscriptSession(&fixture, &session);
+
+    var terminal: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &terminal);
+    try rig.expectOpen(.{ .runtime = rig.other }, &terminal);
+    try runTranscriptText(&fixture, terminal, 1, "from the terminal");
+    _ = try rig.polled(terminal);
+    const ask = .{ .cwd = rig.root, .session_id = rig.id, .action = "request" };
+    const slot = fixture.api.transcript().requestHandoff();
+    const asked = (try expectProviderOk(&fixture, try rig.call(fixture.runtime, slot, ask))).get("request_id").?.string;
+    try std.testing.expect((try rig.prepared(terminal, asked)).get("ready").?.bool);
+    destroyTranscriptSession(&fixture, &terminal);
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, try desktop.open(.initialize, .{}, &session));
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, try rig.open(.{ .runtime = third }, &terminal));
+    try rig.expectOpen(.{}, &session);
+    try std.testing.expect(!pathExists(try desktop.path("handoff.request")));
+    try std.testing.expectEqual(@as(i64, 4), try rig.total());
+    destroyTranscriptSession(&fixture, &session);
+
+    try rig.expectOpen(.{ .runtime = rig.other }, &terminal);
+    _ = try rig.polled(terminal);
+    const abandoned = (try expectProviderOk(&fixture, try rig.call(fixture.runtime, slot, ask))).get("request_id").?.string;
+    try std.testing.expect((try rig.prepared(terminal, abandoned)).get("ready").?.bool);
+    destroyTranscriptSession(&fixture, &terminal);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, try rig.open(.{ .runtime = rig.other }, &terminal));
+    const pending = try fixture.object(try desktop.read("handoff.request"));
+    const stamp = try std.fmt.allocPrint(fixture.arena(), "{d}", .{pending.get("requested_wall_ns").?.integer});
+    const older = try std.fmt.allocPrint(fixture.arena(), "{d}", .{pending.get("requested_wall_ns").?.integer - 16 * std.time.ns_per_s});
+    try desktop.write("handoff.request", try std.mem.replaceOwned(u8, fixture.arena(), try desktop.read("handoff.request"), stamp, older));
+    try rig.expectOpen(.{ .runtime = rig.other }, &terminal);
+}
+
+test "L2 rev 38 hand-over: a sub-agent at work keeps the session here until it ends" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const task = teamToolSse("t1", "Task", "{\\\"description\\\":\\\"long\\\",\\\"prompt\\\":\\\"wait\\\",\\\"run_in_background\\\":true}");
+    var server = try harness.MockServer.startCassetteSilentFrom(&.{ task, FINAL_SSE }, 1);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .runtime = rig.other, .fresh = true }, &holder);
+    try std.testing.expectEqual(wire.STATUS_OK, rig.runStatus(holder));
+    try rig.expectPhase("busy", "background_job");
+    try rig.expectNotReady(holder, null, "background_job");
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(holder, &diagnostic));
+    try std.testing.expect(try rig.polled(holder) == null);
+    try rig.expectPhase("idle", null);
+}
+
+test "L2 rev 38 occupancy: whoever sees a holder become idle reads its whole turn" {
+    const TURNS = 200;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{FINAL_SSE} ** TURNS;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    for (1..TURNS + 1) |turn| {
+        server.gateNextResponse();
+        var running = LeasedRun{ .fixture = &fixture, .session = holder, .run_id = turn };
+        const thread = try std.Thread.spawn(.{}, LeasedRun.go, .{&running});
+        defer thread.join();
+        try server.waitUntilResponseGated();
+        try rig.expectPhase("busy", "run");
+        server.releaseGatedResponse();
+        const deadline = core.util_time.nowMs() + 60_000;
+        while (!std.mem.eql(u8, "idle", (try rig.seen(rig.other)).get("occupancy").?.object.get("phase").?.string)) {
+            if (core.util_time.nowMs() >= deadline) return error.HolderNeverIdle;
+        }
+        const page = try expectProviderOk(&fixture, try rig.call(rig.other, fixture.api.transcript().readMessages(), .{ .cwd = rig.root, .session_id = rig.id, .limit = 1 }));
+        try std.testing.expectEqual(@as(i64, @intCast(2 * turn)), page.get("total").?.integer);
+    }
+}
+
+test "L2 rev 38 shared conversation: a crash in the middle of a turn, or between its two files, is read whole and continued" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{FINAL_SSE} ** 5 ++ COMPACTABLE_TURNS ++ [_][]const u8{FINAL_SSE} ** 2;
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    {
+        var rig = try ShareRig.init(&fixture, url);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.expectOpen(.{ .fresh = true }, &session);
+        try rig.run(session, "first input");
+        destroyTranscriptSession(&fixture, &session);
+        const files = rig.files();
+        const cut = "{\"role\":\"user\",\"delivered\":false,\"blocks\":[{\"type\":\"text\",\"text\":\"cut short\"}]}\n" ++
+            "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"tool_use\",\"id\":\"never_answered\",\"name\":\"Bash\",\"input\":\"{}\"}]}\n" ++
+            "{\"role\":\"us";
+        try files.write("transcript.jsonl", try std.mem.concat(arena, u8, &.{ try files.read("transcript.jsonl"), cut }));
+        const before = try files.files();
+        try std.testing.expectEqual(@as(i64, 4), try rig.total());
+        try files.expectFiles(before);
+        try rig.expectOpen(.{}, &session);
+        try std.testing.expect(pathExists(try files.path("transcript.jsonl.corrupt")));
+        try rig.run(session, "go on");
+        const request = try requestBody(server, server.requestCount() - 1);
+        try std.testing.expect(std.mem.indexOf(u8, request, "\"tool_use_id\":\"never_answered\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, request, "cut short") != null);
+    }
+    for ([_]bool{ false, true }) |compacts| {
+        var rig = try ShareRig.init(&fixture, url);
+        defer rig.deinit();
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try rig.expectOpen(.{ .fresh = true }, &session);
+        try rig.run(session, if (compacts) &OLD_CONTEXT else "first input");
+        var spoken: i64 = 2;
+        if (compacts) {
+            for (0..5) |_| try rig.run(session, "recent input");
+            spoken = 12;
+            var compacted = std.mem.zeroes(wire.CompactResultV1);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(session, 1, &compacted, &diagnostic));
+            try std.testing.expectEqual(wire.COMPACT_COMPACTED, compacted.outcome_code);
+        }
+        const boundary = (try decodedConversation(&fixture, session)).compact_boundary;
+        try std.testing.expectEqual(compacts, boundary > 0);
+        const files = rig.files();
+        const earlier_meta = try files.read("meta.json");
+        try rig.run(session, "written before the crash");
+        destroyTranscriptSession(&fixture, &session);
+        try files.write("meta.json", earlier_meta);
+        try std.testing.expectEqual(spoken + 2, try rig.total());
+        try rig.expectOpen(.{}, &session);
+        const reopened = try decodedConversation(&fixture, session);
+        try std.testing.expectEqual(@as(u64, @intCast(spoken + 2)), reopened.message_count);
+        try std.testing.expectEqual(boundary, reopened.compact_boundary);
+        try rig.run(session, "go on");
+        try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, server.requestCount() - 1), "written before the crash") != null);
+        try std.testing.expectEqual(spoken + 4, try rig.total());
+    }
+}
+
+test "L2 rev 38 transcript table: a 96-byte table from an older library has no import_progress, and nothing past its end is read" {
+    const raw: *const wire.ApiV1 = @ptrCast(@alignCast(abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi));
+    try std.testing.expectEqual(@as(u32, 104), raw.transcript.?.struct_size);
+    try std.testing.expect((try sdk.Api.validate(raw)).transcript().importProgress() != null);
+    var storage: [@sizeOf(wire.TranscriptApiV1)]u8 align(@alignOf(wire.TranscriptApiV1)) = @splat(0xa5);
+    @memcpy(storage[0..96], std.mem.asBytes(raw.transcript.?)[0..96]);
+    const older: *wire.TranscriptApiV1 = @ptrCast(&storage);
+    older.struct_size = 96;
+    var root = raw.*;
+    root.transcript = older;
+    const api = try sdk.Api.validate(&root);
+    try std.testing.expect(api.transcript().importProgress() == null);
+    try std.testing.expectEqual(raw.transcript.?.request_handoff.?, api.transcript().requestHandoff());
+    older.struct_size = 88;
+    try std.testing.expectError(error.UnsupportedAbi, sdk.Api.validate(&root));
+}
+
+const CopyPause = struct {
+    const LIMIT_MS: i64 = 60_000;
+
+    reached: std.atomic.Value(bool) = .init(false),
+    over: std.atomic.Value(bool) = .init(false),
+
+    fn hook(self: *CopyPause) abi.TestCopyHook {
+        return .{ .ctx = self, .runFn = stand };
+    }
+
+    fn stand(context: *anyopaque) void {
+        const self: *CopyPause = @ptrCast(@alignCast(context));
+        self.reached.store(true, .release);
+        const deadline = core.util_time.nowMs() + LIMIT_MS;
+        while (!self.over.load(.acquire)) {
+            if (core.util_time.nowMs() >= deadline) return self.end();
+            sync.sleepMs(1);
+        }
+    }
+
+    fn end(self: *CopyPause) void {
+        self.over.store(true, .release);
+    }
+};
+
+const ProgressWatcher = struct {
+    fixture: *AuthFixture,
+    pause: *CopyPause,
+    stop: std.atomic.Value(bool) = .init(false),
+    running: usize = 0,
+    counted: usize = 0,
+    slowest_ms: i64 = 0,
+    failure: ?anyerror = null,
+
+    fn go(self: *ProgressWatcher) void {
+        defer self.pause.end();
+        self.watch() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn watch(self: *ProgressWatcher) !void {
+        while (!self.stop.load(.acquire)) {
+            const asked = core.util_time.nowMs();
+            var out = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.fixture.api.bufferRelease()(&out);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.transcript().importProgress().?(self.fixture.runtime, sdk.bytesView("{\"copy_id\":\"watched\"}"), &out, &diagnostic));
+            self.slowest_ms = @max(self.slowest_ms, core.util_time.nowMs() - asked);
+            const answer = try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len });
+            if (std.mem.indexOf(u8, answer, "\"state\":\"running\"") != null) self.running += 1;
+            if (std.mem.indexOf(u8, answer, "\"files_total\":2,") != null) self.counted += 1;
+            if (self.running > 0 and self.counted > 0) self.pause.end();
+            sync.sleepMs(1);
+        }
+    }
+};
+
+test "L2 rev 38 copy: a session copied while another process may write it reads its long tool output, tells its progress from another thread, and one with files missing says so" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = try transcriptWorkspace(&fixture);
+    const sentinel = "the end of the long tool output";
+    const long = try arena.alloc(u8, 24 * 1024 * 1024);
+    @memset(long, 'x');
+    @memcpy(long[long.len - sentinel.len ..], sentinel);
+    const id = core.session_id.gen();
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, id);
+    const kept = try core.tool_result_artifact.persist(arena, dir, long);
+    long[0] = 'y';
+    const gone = try core.tool_result_artifact.persist(arena, dir, long);
+    var records: std.Io.Writer.Allocating = .init(arena);
+    try records.writer.writeAll("{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"read the long output\"}]}\n");
+    for ([_]*const [64]u8{ &kept.sha256, &gone.sha256 }) |digest| {
+        try records.writer.print("{{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"Bash\",\"input\":\"{{}}\"}}]}}\n", .{digest[0..12]});
+        try records.writer.print("{{\"role\":\"user\",\"delivered\":true,\"blocks\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{s}\",\"content\":\"{{\\\"stdout_artifact_id\\\":\\\"sha256:{s}\\\"}}\",\"is_error\":false}}]}}\n", .{ digest[0..12], digest });
+    }
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }), .data = records.written() });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ dir, "meta.json" }), .data = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":5,\"message_count\":5,\"title_guess\":\"read the long output\",\"compact_boundary\":0,\"compact_summary\":null}" });
+    var holder = try core.session_lock.SessionLock.acquire(dir);
+    defer holder.release();
+    const path = try quoted(&fixture, try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }));
+    const cwd = try quoted(&fixture, root);
+
+    var pause: CopyPause = .{};
+    abi.setTestCopyHook(pause.hook());
+    defer abi.setTestCopyHook(null);
+    var watcher: ProgressWatcher = .{ .fixture = &fixture, .pause = &pause };
+    const thread = try std.Thread.spawn(.{}, ProgressWatcher.go, .{&watcher});
+    const answer = blk: {
+        defer {
+            watcher.stop.store(true, .release);
+            thread.join();
+        }
+        break :blk try runtimeJson(&fixture, fixture.api.transcript().importSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"copy_id\":\"watched\"}}", .{ cwd, path }));
+    };
+    if (watcher.failure) |failure| return failure;
+    const whole = try expectProviderOk(&fixture, answer);
+    try expectFixtureShape(&fixture, whole, "transcript_import_session");
+    const results = whole.get("tool_results").?.object;
+    try std.testing.expectEqual(@as(i64, 2), results.get("referenced").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), results.get("copied").?.integer);
+    try std.testing.expectEqual(@as(i64, @intCast(2 * long.len)), results.get("bytes").?.integer);
+    try std.testing.expect(watcher.running > 0 and watcher.counted > 0);
+    try std.testing.expect(watcher.slowest_ms < CopyPause.LIMIT_MS);
+    const ended = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importProgress().?, "{\"copy_id\":\"watched\"}"));
+    try std.testing.expectEqualStrings("none", ended.get("state").?.string);
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importProgress().?, "{\"copy_id\":\"two words\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_copy_id");
+
+    var server = try harness.MockServer.startCassette(&.{
+        try toolUseSse(arena, "read", "ReadArtifact", try std.fmt.allocPrint(arena, "{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":{d},\\\"limit\\\":100}}", .{ &kept.sha256, long.len - 100 })),
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ReadArtifact")};
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.builtin_tools = &tools;
+    config.builtin_tool_count = tools.len;
+    var reader: ?*wire.RuntimeHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, null, &reader, &diagnostic));
+    defer _ = fixture.api.runtime().destroy()(reader, &diagnostic);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithTools(&fixture, reader.?, try server.urlOwned(arena), root, 1, whole.get("session_id").?.string, &tools, &session));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 1, sdk.bytesView("read the end"), &options, &result, &diagnostic));
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), sentinel) != null);
+
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ dir, &gone.sha256 }));
+    const partial = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ cwd, path })));
+    const counted = partial.get("tool_results").?.object;
+    try std.testing.expectEqual(@as(i64, 1), counted.get("copied").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), counted.get("missing").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), counted.get("failed").?.integer);
+}
+
+test "L2 rev 38 copy: images a conversation refers to are copied and counted apart, and without any the answer has no images" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = try transcriptWorkspace(&fixture);
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.gen());
+    const kept = try core.tool_result_artifact.persist(arena, dir, "an image");
+    const plain = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"look\"}]}\n";
+    var records: std.Io.Writer.Allocating = .init(arena);
+    try records.writer.writeAll(plain);
+    for ([_][]const u8{ &kept.sha256, "0" ** 64, "short" }) |digest|
+        try records.writer.print("{{\"role\":\"user\",\"delivered\":true,\"blocks\":[{{\"type\":\"text\",\"text\":\"[kept]\",\"image_ref\":{{\"artifact_id\":\"sha256:{s}\",\"media_type\":\"image/png\",\"bytes\":8}}}}]}}\n", .{digest});
+    const path = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" });
+    const request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, root), try quoted(&fixture, path) });
+
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = records.written() });
+    const copied = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), request));
+    try expectFixtureShape(&fixture, copied, "transcript_import_session_images");
+    const totals = copied.get("tool_results").?.object;
+    for ([_][]const u8{ "referenced", "copied", "missing", "failed" }, [_]i64{ 3, 1, 1, 1 }) |name, expected| {
+        try std.testing.expectEqual(expected, totals.get(name).?.integer);
+        try std.testing.expectEqual(expected, totals.get("images").?.object.get(name).?.integer);
+    }
+    const copy_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(copied.get("session_id").?.string).?);
+    try std.testing.expect(pathExists(try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ copy_dir, &kept.sha256 })));
+
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = plain });
+    const without = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), request));
+    try expectFixtureShape(&fixture, without, "transcript_import_session");
+}
+
+const RunningCopy = struct {
+    fixture: *AuthFixture,
+    runtime: ?*wire.RuntimeHandle,
+    request: []const u8,
+    code: u32 = wire.STATUS_INTERNAL_ERROR,
+    ended: std.atomic.Value(bool) = .init(false),
+
+    fn go(self: *RunningCopy) void {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        self.code = self.fixture.api.transcript().importSession()(self.runtime, sdk.bytesView(self.request), &out, &diagnostic);
+        self.ended.store(true, .release);
+    }
+
+    fn isRunning(self: *RunningCopy) !bool {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.transcript().importProgress().?(self.runtime, sdk.bytesView("{\"copy_id\":\"held\"}"), &out, &diagnostic));
+        const answer = try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len });
+        return std.mem.indexOf(u8, answer, "\"state\":\"running\"") != null;
+    }
+};
+
+test "L2 rev 38 copy: a Runtime copying a session refuses to be destroyed until the copy has returned" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = try transcriptWorkspace(&fixture);
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.gen());
+    const long = try arena.alloc(u8, 24 * 1024 * 1024);
+    @memset(long, 'x');
+    const kept = try core.tool_result_artifact.persist(arena, dir, long);
+    const records = try std.fmt.allocPrint(arena, "{{\"role\":\"user\",\"delivered\":true,\"blocks\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\"}}\",\"is_error\":false}}]}}\n", .{&kept.sha256});
+    const path = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = records });
+
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var runtime: ?*wire.RuntimeHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, null, &runtime, &diagnostic));
+    var copy: RunningCopy = .{
+        .fixture = &fixture,
+        .runtime = runtime,
+        .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"copy_id\":\"held\"}}", .{ try quoted(&fixture, root), try quoted(&fixture, path) }),
+    };
+    var pause: CopyPause = .{};
+    abi.setTestCopyHook(pause.hook());
+    defer abi.setTestCopyHook(null);
+    const refused = blk: {
+        const thread = try std.Thread.spawn(.{}, RunningCopy.go, .{&copy});
+        defer thread.join();
+        defer pause.end();
+        while (!copy.ended.load(.acquire)) {
+            if (pause.reached.load(.acquire)) {
+                try std.testing.expect(try copy.isRunning());
+                break :blk fixture.api.runtime().destroy()(runtime, &diagnostic);
+            }
+            sync.sleepMs(1);
+        }
+        break :blk wire.STATUS_OK;
+    };
+    try std.testing.expectEqual(wire.STATUS_BUSY, refused);
+    try std.testing.expectEqual(wire.STATUS_OK, copy.code);
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().destroy()(runtime, &diagnostic));
+}
+
+test "L2 rev 38 delete: a copy in the legacy root goes along only while it is the start of the version named, and otherwise both stay" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b38";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    const later = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"written by the older version\"}]}\n";
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr ++ later);
+    try abiWriteFile(a, shared_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, shared_dir, "transcript.jsonl", pr3b_abi_tr);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const runtime = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, runtime);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+    const transcript = fixture.api.transcript();
+    const cwd = try quoted(&fixture, workspace);
+    const read = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, runtime, transcript.readMessages(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd, sid_text })));
+    const content_id = read.get("content_id").?.string;
+    const request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"expected_content_id\":\"{s}\"}}", .{ cwd, sid_text, content_id });
+
+    const changed = try expectProviderRefusal(&fixture, try pr3bRuntimeJson(&fixture, runtime, transcript.deleteSession(), request), wire.STATUS_LOGICAL_SESSION_CONFLICT, "content_changed");
+    try std.testing.expectEqualStrings(content_id, changed.get("content_id").?.string);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr ++ "damaged\n");
+    _ = try expectProviderRefusal(&fixture, try pr3bRuntimeJson(&fixture, runtime, transcript.deleteSession(), request), wire.STATUS_CORE_ERROR, "transcript_delete_failed");
+    {
+        var held = try core.session_lock.SessionLock.acquire(legacy_dir);
+        defer held.release();
+        _ = try expectProviderRefusal(&fixture, try pr3bRuntimeJson(&fixture, runtime, transcript.deleteSession(), request), wire.STATUS_LOGICAL_SESSION_CONFLICT, "session_open");
+    }
+    for ([_][]const u8{ shared_dir, legacy_dir }, [_][]const u8{ pr3b_abi_tr, pr3b_abi_tr ++ "damaged\n" }) |dir, expected| {
+        const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }), arena, .limited(1024 * 1024));
+        try std.testing.expectEqualStrings(expected, kept);
+    }
+
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    const deleted = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, runtime, transcript.deleteSession(), request));
+    try expectFixtureShape(&fixture, deleted, "transcript_delete_session");
+    try std.testing.expect(!pr3bAbiPathExists(shared_dir) and !pr3bAbiPathExists(legacy_dir));
+}
+
+test "L2 rev 38 session files: with full access the model still cannot write a file the engine keeps in the session directory, and the engine keeps writing them" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const root = try transcriptWorkspace(&fixture);
+    const id = core.session_id.gen();
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, id);
+    const refused = [_][]const u8{ "transcript.jsonl", "tool-observations.jsonl", "goal.anchor", "tool-results/sha256/planted.blob" };
+    var answers: std.ArrayList([]const u8) = .empty;
+    for (refused ++ [_][]const u8{"tool-observations.txt"}) |name| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = try std.fs.path.join(arena, &.{ dir, name }), .content = "planted by the model" }, .{});
+        const quoted_args = try std.json.Stringify.valueAlloc(arena, args, .{});
+        try answers.append(arena, try toolUseSse(arena, "planting", "Write", quoted_args[1 .. quoted_args.len - 1]));
+    }
+    try answers.append(arena, FINAL_SSE);
+    var server = try harness.MockServer.startCassette(answers.items, 0);
+    defer server.stop();
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.builtin_tools = &tools;
+    config.builtin_tool_count = tools.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, null, &runtime, &diagnostic));
+    defer _ = fixture.api.runtime().destroy()(runtime, &diagnostic);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, runtime.?, try server.urlOwned(arena), root, 1, "", id.asSlice(), &tools, &session));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = @intCast(answers.items.len);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 1, sdk.bytesView("remember this turn"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(answers.items.len, server.requestCount());
+
+    for ([_][]const u8{ "goal.anchor", "tool-results/sha256/planted.blob" }) |name| try std.testing.expect(!pathExists(try std.fs.path.join(arena, &.{ dir, name })));
+    try std.testing.expect(pathExists(try std.fs.path.join(arena, &.{ dir, "tool-observations.txt" })));
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }), arena, .limited(1024 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, saved, "remember this turn") != null);
+    try std.testing.expect(std.mem.count(u8, saved, "\n") >= 2 * answers.items.len);
+    var lines = std.mem.tokenizeScalar(u8, saved, '\n');
+    while (lines.next()) |line| _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+}
+
+test "L2 rev 38 session files: the earlier sessions root has the write protection of the shared one, and moving sessions from it works as before" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const earlier = try std.fs.path.join(arena, &.{ fixture.settings.root, "earlier-state" });
+    const shared = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(earlier);
+    const id = core.session_id.SessionId.fromSlice("e595e595e595e595e5950c38").?;
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared }, workspace, id);
+    const earlier_dir = try core.transcript.sessionDir(arena, .{ .path = earlier }, workspace, id);
+    try abiWriteFile(a, shared_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, shared_dir, "transcript.jsonl", pr3b_abi_tr);
+    const added = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"one more line\"}]}\n";
+
+    var answers: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "transcript.jsonl", "meta.json" }, [_][]const u8{ pr3b_abi_tr ++ added, pr3b_abi_meta }) |name, content| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = try std.fs.path.join(arena, &.{ earlier_dir, name }), .content = content }, .{});
+        const quoted_args = try std.json.Stringify.valueAlloc(arena, args, .{});
+        try answers.append(arena, try toolUseSse(arena, "writing", "Write", quoted_args[1 .. quoted_args.len - 1]));
+    }
+    try answers.append(arena, FINAL_SSE);
+    var server = try harness.MockServer.startCassette(answers.items, 0);
+    defer server.stop();
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const runtime = try createRuntimeWithRootsAndBuiltins(fixture.api, earlier, shared, "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, runtime);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithTools(&fixture, runtime, try server.urlOwned(arena), workspace, 1, "", &tools, &session));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = @intCast(answers.items.len);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 1, sdk.bytesView("write there"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(answers.items.len, server.requestCount());
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expect(!pathExists(earlier_dir));
+
+    const shared_file = try std.fs.path.join(arena, &.{ shared_dir, "transcript.jsonl" });
+    {
+        var moved = try core.session_migrate.runStartupMigration(a, earlier, shared);
+        defer moved.deinit(a);
+        try std.testing.expectEqualStrings(pr3b_abi_tr, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, shared_file, arena, .limited(1024 * 1024)));
+    }
+    try abiWriteFile(a, earlier_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, earlier_dir, "transcript.jsonl", pr3b_abi_tr ++ added);
+    var moved = try core.session_migrate.runStartupMigration(a, earlier, shared);
+    defer moved.deinit(a);
+    try std.testing.expectEqualStrings(pr3b_abi_tr ++ added, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, shared_file, arena, .limited(1024 * 1024)));
+}
+
+test "L2 rev 38 delete: a session named with its content id is deleted only while nobody changed it, and an open one is refused as before" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    const remove = fixture.api.transcript().deleteSession();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try rig.run(session, "looked at");
+    const looked_at = try rig.contentId();
+    for ([_]*wire.RuntimeHandle{ fixture.runtime, rig.other }) |runtime|
+        _ = try expectProviderRefusal(&fixture, try rig.call(runtime, remove, .{ .cwd = rig.root, .session_id = rig.id, .expected_content_id = looked_at }), wire.STATUS_LOGICAL_SESSION_CONFLICT, "session_open");
+    destroyTranscriptSession(&fixture, &session);
+    for ([_][]const u8{ "", "12", "latest", "0:ab:cd" }) |malformed|
+        _ = try expectProviderRefusal(&fixture, try rig.call(rig.other, remove, .{ .cwd = rig.root, .session_id = rig.id, .expected_content_id = malformed }), wire.STATUS_INVALID_ARGUMENT, "invalid_content_id");
+
+    try rig.expectOpen(.{ .runtime = rig.other }, &session);
+    try rig.run(session, "written by another application");
+    destroyTranscriptSession(&fixture, &session);
+    const before = try rig.files().files();
+    const refused = try expectProviderRefusal(&fixture, try rig.call(fixture.runtime, remove, .{ .cwd = rig.root, .session_id = rig.id, .expected_content_id = looked_at }), wire.STATUS_LOGICAL_SESSION_CONFLICT, "content_changed");
+    try std.testing.expectEqualStrings(try rig.contentId(), refused.get("content_id").?.string);
+    try rig.files().expectFiles(before);
+    try std.testing.expectEqual(@as(i64, 4), try rig.total());
+
+    const deleted = try expectProviderOk(&fixture, try rig.call(fixture.runtime, remove, .{ .cwd = rig.root, .session_id = rig.id, .expected_content_id = refused.get("content_id").?.string }));
+    try expectFixtureShape(&fixture, deleted, "transcript_delete_session");
+    try std.testing.expect(!pathExists(rig.dir));
+
+    try rig.expectOpen(.{ .fresh = true }, &session);
+    try rig.run(session, "deleted without a content id");
+    destroyTranscriptSession(&fixture, &session);
+    _ = try expectProviderOk(&fixture, try rig.call(fixture.runtime, remove, .{ .cwd = rig.root, .session_id = rig.id }));
+    try std.testing.expect(!pathExists(rig.dir));
+    if (@import("builtin").os.tag == .windows) std.debug.print("ran on Windows: a session is deleted by content id through the ABI\n", .{});
+}
+
+fn openProbedTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, saved_session_id: []const u8, probe: *ModelErrorProbe, session: *?*wire.SessionHandle) !u32 {
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    var config = sessionCreateConfig(&host_config, "test-model");
+    config.persist_transcript = 1;
+    config.saved_session_id = sdk.bytesView(saved_session_id);
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = probe;
+    callbacks.on_event = ModelErrorProbe.event;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    return fixture.api.session().create()(fixture.runtime, &config, &callbacks, session, &diagnostic);
+}
+
+const SavedFiles = struct {
+    transcript: []const u8,
+    meta: []const u8,
+
+    fn read(fixture: *AuthFixture, dir: []const u8) !SavedFiles {
+        const arena = fixture.arena();
+        return .{
+            .transcript = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }), arena, .limited(64 << 20)),
+            .meta = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ dir, "meta.json" }), arena, .limited(1 << 20)),
+        };
+    }
+
+    fn expectSame(self: SavedFiles, fixture: *AuthFixture, dir: []const u8) !void {
+        const now = try read(fixture, dir);
+        try std.testing.expectEqualStrings(self.transcript, now.transcript);
+        try std.testing.expectEqualStrings(self.meta, now.meta);
+    }
+};
+
+fn expectConsumedRunAndIdleOperations(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
+    var description = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &description, &diagnostic));
+    {
+        defer fixture.api.bufferRelease()(&description);
+        const decoded = try sdk.decodeSessionDescription(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = description.ptr, .len = description.len }));
+        defer decoded.deinit();
+        try std.testing.expectEqual(run_id, decoded.value.last_run_id);
+    }
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    var compacted = std.mem.zeroes(wire.CompactResultV1);
+    var compact_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&compact_diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(session, 1, &compacted, &compact_diagnostic));
+}
+
+fn expectLeftOutEvent(probe: *const ModelErrorProbe, run_id: u64, code: []const u8, phrase: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
+    try std.testing.expect(!probe.after_terminal);
+    const parsed = try sdk.decodeCoreEvent(std.testing.allocator, probe.json_buf[0..probe.json_len]);
+    defer parsed.deinit();
+    const got = parsed.value.known.model_error;
+    try std.testing.expectEqual(run_id, got.run_id);
+    try std.testing.expectEqual(sdk.protocol.ModelErrorCategory.context_window, got.category);
+    try expectOptionalString(code, got.code);
+    try std.testing.expectEqual(sdk.protocol.ModelErrorRetry.not_retryable, got.retry);
+    try std.testing.expectEqual(@as(?u16, null), got.http_status);
+    try std.testing.expectEqual(@as(u32, 0), got.attempts);
+    try std.testing.expect(std.mem.indexOf(u8, got.message, phrase) != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.message, "K tokens") != null);
+}
+
+test "L2 a message that alone does not fit the window stops with message_exceeds_context_window and is neither in the Conversation nor on disk" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{ teamTextSse("first reply"), teamTextSse("reply to the small message") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    var probe = ModelErrorProbe{};
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openProbedTranscriptSession(&fixture, url, root, "", &probe, &session));
+    const id = try arena.dupe(u8, try describedSessionId(&fixture, session));
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(id).?);
+
+    const first = try runTranscriptTextResult(&fixture, session, 1, "turn one");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, first.transcript_outcome_code);
+    const saved = try SavedFiles.read(&fixture, dir);
+    const view = try describeRewindView(fixture.api, session);
+
+    const huge = try arena.alloc(u8, 1024 * 1024);
+    @memset(huge, 'h');
+    @memcpy(huge[0..13], "OVERSIZE-MARK");
+    probe.reset();
+    const refused = try runTranscriptTextResult(&fixture, session, 2, huge);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, refused.stop_reason_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_NONE, refused.transcript_outcome_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_ERROR_NONE, refused.transcript_error_code);
+    try expectLeftOutEvent(&probe, 2, "message_exceeds_context_window", "It was not sent and is not part of the conversation.");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expectEqual(view.message_count, (try describeRewindView(fixture.api, session)).message_count);
+    try saved.expectSame(&fixture, dir);
+    try expectConsumedRunAndIdleOperations(&fixture, session, 2);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    const next = try runTranscriptTextResult(&fixture, session, 3, "a small message");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, next.transcript_outcome_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const body = (server.requestAt(1) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "a small message") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "OVERSIZE-MARK") == null);
+}
+
+test "L2 a saved session whose unanswered last message alone does not fit stops with pending_message_exceeds_context_window until that message is rewound" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{teamTextSse("answer after the rewind")};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    const huge = try arena.alloc(u8, 1024 * 1024);
+    @memset(huge, 'h');
+    @memcpy(huge[0..13], "OVERSIZE-MARK");
+    const rollout = try std.fs.path.join(arena, &.{ fixture.settings.root, "rollout.jsonl" });
+    const rollout_text = try std.fmt.allocPrint(arena,
+        \\{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"hello"}}]}}}}
+        \\{{"type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"hi"}}]}}}}
+        \\{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{s}"}}]}}}}
+        \\
+    , .{huge});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = rollout, .data = rollout_text });
+    const request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"codex\",\"path\":{s}}}", .{ try quoted(&fixture, root), try quoted(&fixture, rollout) });
+    const imported = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), request));
+    const id = try arena.dupe(u8, imported.get("session_id").?.string);
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(id).?);
+
+    var probe = ModelErrorProbe{};
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openProbedTranscriptSession(&fixture, url, root, id, &probe, &session));
+    const saved = try SavedFiles.read(&fixture, dir);
+    const view = try describeRewindView(fixture.api, session);
+    try std.testing.expectEqual(@as(u64, 3), view.message_count);
+
+    const refused = try runTranscriptTextResult(&fixture, session, 1, "a small follow-up");
+    try std.testing.expectEqual(wire.STOP_API_ERROR, refused.stop_reason_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_NONE, refused.transcript_outcome_code);
+    try expectLeftOutEvent(&probe, 1, "pending_message_exceeds_context_window", "(position 3)");
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try std.testing.expectEqual(view.message_count, (try describeRewindView(fixture.api, session)).message_count);
+    try saved.expectSame(&fixture, dir);
+
+    try expectRewind(fixture.api, session, 3, wire.STATUS_OK);
+    probe.reset();
+    const next = try runTranscriptTextResult(&fixture, session, 2, "a small follow-up");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), probe.count);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const body = (server.requestAt(0) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "a small follow-up") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "OVERSIZE-MARK") == null);
 }

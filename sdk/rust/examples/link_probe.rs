@@ -18,6 +18,7 @@ fn main() {
     let mcp = unsafe { &*raw.mcp };
     let goal = unsafe { &*raw.goal };
     let team = unsafe { &*raw.team };
+    let transcript = unsafe { &*raw.transcript };
 
     macro_rules! assert_slot {
         ($safe:expr, $raw:expr) => {
@@ -28,6 +29,10 @@ fn main() {
     assert_slot!(api.buffer_release(), raw.buffer_release);
     assert_slot!(api.runtime().create(), runtime.create);
     assert_slot!(api.runtime().destroy(), runtime.destroy);
+    assert_slot!(
+        api.runtime().describe_directories(),
+        runtime.describe_directories
+    );
     assert_slot!(api.session().create(), session.create);
     assert_slot!(api.session().destroy(), session.destroy);
     assert_slot!(api.session().run_input(), session.run_input);
@@ -67,6 +72,29 @@ fn main() {
     assert_slot!(api.goal().clear(), goal.clear);
     assert_slot!(api.team().describe(), team.describe);
     assert_slot!(api.team().poll(), team.poll);
+    assert_slot!(
+        api.session_control().rename_session(),
+        session_control.rename_session
+    );
+    assert_slot!(api.session_control().handoff(), session_control.handoff);
+    assert_slot!(api.transcript().rename_session(), transcript.rename_session);
+    assert_slot!(api.transcript().set_archived(), transcript.set_archived);
+    assert_slot!(
+        api.transcript().migrate_sessions(),
+        transcript.migrate_sessions
+    );
+    assert_slot!(
+        api.transcript().session_occupancy(),
+        transcript.session_occupancy
+    );
+    assert_slot!(
+        api.transcript().request_handoff(),
+        transcript.request_handoff
+    );
+    assert_slot!(
+        api.transcript().import_progress(),
+        transcript.import_progress
+    );
     assert!(unsafe {
         metask_agentcore_sys::metask_agentcore_get_api(
             metask_agentcore_sys::METASK_AGENTCORE_ABI_V1 + 1,

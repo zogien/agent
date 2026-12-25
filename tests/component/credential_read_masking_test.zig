@@ -237,15 +237,16 @@ fn expectNote(result: []const u8, exit_code: u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, result, SECRET) == null);
 }
 
-test "L2 credential read: an attribute lookup runs in full access and its output reaches the model" {
+test "L2 credential read: an attribute lookup of a password item runs in full access with its output hidden" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var env = try FakeEnv.init(a);
     defer env.deinit(a);
     var got = try runBash(a, "security find-generic-password -s example", .bypass_permissions);
     defer got.deinit(a);
-    try std.testing.expect(std.mem.indexOf(u8, got.result, SECRET) != null);
-    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) != null);
+    try expectNote(got.result, 0);
+    try std.testing.expect(std.mem.indexOf(u8, got.result, SECRET) == null);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) == null);
 }
 
 test "L2 credential read: a password passed to gh in the same command runs in full access, and nothing keeps it" {
@@ -294,7 +295,7 @@ test "L2 credential read: the classes ask by mode, and the credential-to-file cl
         }
     }
     const auto = cc.permission.createContext(.auto, std.testing.allocator);
-    try std.testing.expectEqual(Decision.allow, try decide(&auto, attributes));
+    try std.testing.expectEqual(Decision.ask, try decide(&auto, attributes));
     try std.testing.expectEqual(Decision.ask, try decide(&auto, reads));
     const full = cc.permission.createContext(.bypass_permissions, std.testing.allocator);
     try std.testing.expectEqual(Decision.allow, try decide(&full, attributes));
@@ -380,6 +381,111 @@ test "L2 credential read on Windows: a PowerShell credential cmdlet's output is 
     const result = try cc.tools_bash.execute(&ctx, "{\"command\":\"Get-StoredCredential -Target example -AsPlainText\"}");
     defer a.free(result);
     try std.testing.expect(std.mem.startsWith(u8, result, NOTE));
+}
+
+const ENV_SCRIPT = "export BUILD_MARK=built-ok\n";
+const BUILD_MARK = "built-ok";
+
+fn writeEnvScript(env: *FakeEnv) !void {
+    try env.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/env.sh", .data = ENV_SCRIPT });
+}
+
+fn waitForJob(jobs: *cc.job_registry.JobRegistry, job_id: []const u8) !void {
+    var waited: usize = 0;
+    while (waited < 500) : (waited += 1) {
+        jobs.reapExited();
+        const job = jobs.get(job_id) orelse return error.JobNotFound;
+        if (job.status != .running) return;
+        cc.util_time.sleepMs(10);
+    }
+    return error.JobStillRunning;
+}
+
+test "L2 credential read, dynamic evaluator: a sourced environment script with a dynamic path runs in full access and auto, and its output and build log reach the model" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    const commands = [_][]const u8{
+        ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\" > \"$HOME/build.log\" && cat \"$HOME/build.log\"",
+        ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\" | tee \"$HOME/tee.log\"",
+        "eval \"$(cat \"$HOME/env.sh\")\" && bash -c \"echo $BUILD_MARK\"",
+    };
+    for ([_]Mode{ .bypass_permissions, .auto }) |mode| {
+        for (commands) |command| {
+            errdefer std.debug.print("mode={s} command={s}\n", .{ @tagName(mode), command });
+            var got = try runBash(a, command, mode);
+            defer got.deinit(a);
+            try std.testing.expect(std.mem.indexOf(u8, got.result, NOTE) == null);
+            try std.testing.expect(std.mem.indexOf(u8, got.result, BUILD_MARK) != null);
+            try std.testing.expect(std.mem.indexOf(u8, got.second_request, BUILD_MARK) != null);
+        }
+    }
+    const log_path = try std.fmt.allocPrint(a, "{s}/build.log", .{env.home});
+    defer a.free(log_path);
+    const log = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log_path, a, .limited(64));
+    defer a.free(log);
+    try std.testing.expectEqualStrings(BUILD_MARK ++ "\n", log);
+}
+
+test "L2 credential read, dynamic evaluator: a credential command stored in a variable and evaluated is still hidden" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    var got = try runBash(a, "X=\"security find-generic-password -s example -w\"; . \"$HOME/env.sh\"; eval \"$X\"", .bypass_permissions);
+    defer got.deinit(a);
+    try expectNote(got.result, 0);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) == null);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, NOTE) != null);
+}
+
+test "L2 credential read, dynamic evaluator: a sourced environment script in a background Bash call: BashOutput returns its output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    const started = try cc.tools_bash.execute(&ctx, "{\"command\":\". \\\"$HOME/env.sh\\\" && echo \\\"$BUILD_MARK\\\"\",\"run_in_background\":true}");
+    defer a.free(started);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, started, .{});
+    defer parsed.deinit();
+    const job_id = parsed.value.object.get("job_id").?.string;
+    try waitForJob(&jobs, job_id);
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job_id});
+    defer a.free(args);
+    const output = try cc.tools_bash_output.execute(&ctx, args);
+    defer a.free(output);
+    try std.testing.expect(std.mem.indexOf(u8, output, NOTE) == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, BUILD_MARK) != null);
+}
+
+test "L2 credential read, dynamic evaluator: a Monitor that sources an environment script with a dynamic path is not hidden and writes its lines" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    const started = try cc.tools_monitor.execute(&ctx, "{\"command\":\". \\\"$HOME/env.sh\\\" && echo \\\"$BUILD_MARK\\\"\",\"description\":\"watch\"}");
+    defer a.free(started);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, started, .{});
+    defer parsed.deinit();
+    const job_id = parsed.value.object.get("job_id").?.string;
+    try std.testing.expect(!(jobs.get(job_id) orelse return error.JobNotFound).output_hidden);
+    try waitForJob(&jobs, job_id);
+    const spool = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, jobs.get(job_id).?.stdout_path, a, .limited(1 << 16));
+    defer a.free(spool);
+    try std.testing.expect(std.mem.indexOf(u8, spool, BUILD_MARK) != null);
 }
 
 test "L2 credential-to-file write approved in full access runs once and keeps its output out of the run" {

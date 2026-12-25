@@ -459,43 +459,166 @@
     ]
   },
   "transcript_list_sessions": {
-    "project_dir": "/home/me/.metacodes/projects/9f2c4e1a0b3d5c7e",
+    "project_dir": "/home/me/.metask/sessions/projects/9f2c4e1a0b3d5c7e",
     "sessions": [
       {
         "session_id": "0196b2c0a1f2000000000001",
+        "display_label": "fix the flaky test",
         "title": "fix the flaky test",
+        "title_guess": "fix the flaky test",
+        "auto_title": "",
+        "custom_title": "",
+        "title_source": "guess",
         "model": "claude-sonnet-4-5",
+        "created_at_ms": 1767225600000,
         "last_modified_ns": 1767225600000000000,
         "message_count": 4,
+        "byte_size": 4096,
+        "archived": false,
         "format_version": 1,
         "writer_product": "metacodes",
+        "creator_product": "metacodes",
         "kernel_version": "0.18.2-dev"
       }
     ]
   },
   "transcript_resolve_session_id": {
     "session_id": "0196b2c0a1f2000000000001",
+    "display_label": "fix the flaky test",
     "title": "fix the flaky test",
+    "title_guess": "fix the flaky test",
+    "auto_title": "",
+    "custom_title": "",
+    "title_source": "guess",
     "model": "claude-sonnet-4-5",
+    "created_at_ms": 1767225600000,
     "last_modified_ns": 1767225600000000000,
     "message_count": 4,
+    "byte_size": 4096,
+    "archived": false,
     "format_version": 1,
     "writer_product": "metacodes",
+    "creator_product": "metacodes",
     "kernel_version": "0.18.2-dev"
   },
   "transcript_import_session": {
     "session_id": "0196b2c0a1f2000000000002",
+    "display_label": "rename the flag",
     "title": "rename the flag",
+    "title_guess": "rename the flag",
+    "auto_title": "",
+    "custom_title": "",
+    "title_source": "guess",
     "model": "imported:codex",
+    "created_at_ms": 1767225600000,
     "last_modified_ns": 1767225600000000000,
     "message_count": 4,
+    "byte_size": 4096,
+    "archived": false,
     "format_version": 1,
     "writer_product": "metacodes",
-    "kernel_version": "0.18.2-dev"
+    "creator_product": "metacodes",
+    "kernel_version": "0.18.2-dev",
+    "tool_results": {
+      "referenced": 12,
+      "copied": 10,
+      "missing": 1,
+      "failed": 1,
+      "bytes": 48211456
+    }
+  },
+  "transcript_import_session_images": {
+    "session_id": "0196b2c0a1f2000000000002",
+    "display_label": "rename the flag",
+    "title": "rename the flag",
+    "title_guess": "rename the flag",
+    "auto_title": "",
+    "custom_title": "",
+    "title_source": "guess",
+    "model": "imported:codex",
+    "created_at_ms": 1767225600000,
+    "last_modified_ns": 1767225600000000000,
+    "message_count": 4,
+    "byte_size": 4096,
+    "archived": false,
+    "format_version": 1,
+    "writer_product": "metacodes",
+    "creator_product": "metacodes",
+    "kernel_version": "0.18.2-dev",
+    "tool_results": {
+      "referenced": 12,
+      "copied": 10,
+      "missing": 1,
+      "failed": 1,
+      "bytes": 48211456,
+      "images": {
+        "referenced": 3,
+        "copied": 2,
+        "missing": 1,
+        "failed": 0
+      }
+    }
+  },
+  "runtime_describe_directories": {
+    "shared_sessions_root": {
+      "path": "/home/user/.metask/sessions",
+      "source": "default_shared",
+      "error": null
+    },
+    "metacodes_sessions_root": {
+      "path": "/home/user/.metask/sessions",
+      "source": "default_shared",
+      "error": null
+    },
+    "metacodes_sessions_in_use": {
+      "state": "unverified",
+      "path": "/home/user/.metask/sessions",
+      "basis": "permissions",
+      "reason": null
+    },
+    "unmoved_legacy_sessions": "none"
+  },
+  "transcript_import_progress": {
+    "state": "running",
+    "files_done": 3,
+    "files_total": 12,
+    "bytes_done": 12582912,
+    "bytes_total": 48211456
+  },
+  "transcript_rename_session": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "title": "Renamed session",
+    "custom_title": "Renamed session",
+    "auto_title": "",
+    "title_source": "user",
+    "display_label": "Renamed session"
+  },
+  "transcript_set_archived": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "archived": true
+  },
+  "transcript_migrate_sessions": {
+    "outcome": "completed",
+    "migrated": [
+      {
+        "session_id": "0196b2c0a1f2000000000001",
+        "blobs_copied": 3,
+        "bytes_copied": 98304
+      }
+    ],
+    "missing_meta": [],
+    "skipped_locked": [],
+    "unmapped_orphans": [],
+    "failed": []
   },
   "transcript_delete_session": {
     "session_id": "0196b2c0a1f2000000000001",
     "deleted": true
+  },
+  "transcript_delete_session_legacy_retained": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "deleted": true,
+    "legacy_retained": "/home/user/.metacodes/projects/3f2a9c1d5e7b8a04/0196b2c0a1f2000000000001"
   },
   "transcript_export_session": {
     "session_id": "0196b2c0a1f2000000000001",
@@ -514,8 +637,81 @@
       }
     ]
   },
+  "transcript_session_occupancy": {
+    "sessions": [
+      {
+        "session_id": "0196b2c0a1f2000000000001",
+        "exists": true,
+        "deleted": false,
+        "occupancy": {
+          "state": "held",
+          "self": false,
+          "product": "metawork",
+          "pid": 4821,
+          "phase": "idle",
+          "busy_reason": null,
+          "phase_since_ms": 1767225600000,
+          "wakeups": 0,
+          "handoff": "supported"
+        },
+        "handoff_request": null,
+        "handoff_reply": null,
+        "message_count": 4,
+        "last_modified_ns": 1767225600000000000,
+        "transcript_bytes": 1184,
+        "compact_boundary": 0,
+        "title": "fix the flaky test",
+        "title_source": "guess",
+        "archived": false,
+        "format_version": 1,
+        "writer_product": "metawork"
+      }
+    ]
+  },
+  "transcript_request_handoff": {
+    "outcome": "requested",
+    "request_id": "9f2c41d07a5be813",
+    "holder": {
+      "state": "held",
+      "self": false,
+      "product": "metawork",
+      "pid": 4821,
+      "phase": "idle",
+      "busy_reason": null,
+      "phase_since_ms": 1767225600000,
+      "wakeups": 0,
+      "handoff": "supported"
+    }
+  },
+  "session_handoff_poll": {
+    "request": {
+      "request_id": "9f2c41d07a5be813",
+      "requester_product": "metawork",
+      "requested_at_ms": 1767225600000
+    }
+  },
+  "session_handoff_prepare_yield": {
+    "ready": true,
+    "wakeups": 0,
+    "content_id": "1184:5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"
+  },
+  "session_handoff_not_ready": {
+    "ready": false,
+    "reason": "background_job"
+  },
+  "session_handoff_confirm_synced": {
+    "synced": true,
+    "wrote": "none",
+    "content_id": "1184:5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"
+  },
+  "session_handoff_changed_elsewhere": {
+    "synced": false,
+    "reason": "changed_elsewhere",
+    "content_id": "1184:5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"
+  },
   "transcript_read_messages": {
     "session_id": "0196b2c0a1f2000000000001",
+    "content_id": "1184:5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3",
     "total": 4,
     "offset": 0,
     "next_offset": 2,
@@ -789,6 +985,25 @@
     "protocol": "anthropic_messages",
     "message": "Not sent on Anthropic Messages: temperature, response_format."
   },
+  "session_rename_session": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "title": "Renamed session",
+    "custom_title": "Renamed session",
+    "auto_title": "",
+    "title_source": "user",
+    "display_label": "Renamed session"
+  },
+  "session_title_updated": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "title": "Fix Windows Zig test timeout",
+    "display_label": "Fix Windows Zig test timeout",
+    "title_source": "auto",
+    "usage": {
+      "input_tokens": 412,
+      "output_tokens": 18,
+      "cost_usd": 0.00018
+    }
+  },
   "teamwork_snapshot": {
     "run_id": "approved1",
     "state": "approved",
@@ -1037,7 +1252,51 @@
       "session_id"
     ],
     "no_matching_session": [
+      "kind",
+      "query",
+      "total"
+    ],
+    "ambiguous_session": [
+      "kind",
+      "query",
+      "total",
+      "cross_source",
+      "candidates",
+      "truncated_count"
+    ],
+    "no_sessions": [
+      "kind"
+    ],
+    "empty_query": [
+      "kind"
+    ],
+    "conflicting_resolve_request": [
       "query"
+    ],
+    "invalid_scope": [
+      "scope"
+    ],
+    "invalid_match_mode": [
+      "match_mode"
+    ],
+    "invalid_sort": [
+      "sort"
+    ],
+    "invalid_custom_title": [],
+    "invalid_source_state_dir": [
+      "source_state_dir"
+    ],
+    "invalid_session_id": [
+      "session_id"
+    ],
+    "session_not_persisted": [],
+    "transcript_rename_failed": [
+      "session_id",
+      "cause"
+    ],
+    "transcript_archive_failed": [
+      "session_id",
+      "cause"
     ],
     "transcript_unreadable": [
       "session_id",
@@ -1135,6 +1394,46 @@
       "message",
       "hint"
     ],
+    "invalid_copy_id": [
+      "copy_id"
+    ],
+    "copy_id_in_use": [
+      "copy_id"
+    ],
+    "insufficient_space": [],
+    "content_changed": [
+      "session_id",
+      "content_id"
+    ],
+    "too_many_sessions": [],
+    "invalid_request_id": [
+      "request_id"
+    ],
+    "unexpected_request_id": [],
+    "missing_request_id": [],
+    "handoff_unwritable": [
+      "session_id",
+      "cause"
+    ],
+    "request_pending": [
+      "session_id"
+    ],
+    "handoff_unsupported": [
+      "session_id"
+    ],
+    "holder_busy": [
+      "session_id",
+      "phase",
+      "busy_reason"
+    ],
+    "handoff_in_progress": [
+      "session_id"
+    ],
+    "invalid_content_id": [
+      "content_id"
+    ],
+    "missing_content_id": [],
+    "not_syncing": [],
     "no_plan": [
       "domain"
     ],

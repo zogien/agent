@@ -944,6 +944,7 @@ pub const Gateway = struct {
             // (§4.3), so the truncated answer stays on the gateway: the
             // message names the cause and quotes none of it.
             .max_tokens_exhausted => {
+                if (outcome.tool_calls_truncated) return self.emitStep(arena, state, .{ .kind = .failed, .reason = "skill_error", .message = "the Skill's tool calls were cut off at the model's output-token limit several times in a row and were not run", .usage = step_usage });
                 const message = std.fmt.allocPrint(arena, "the Skill's output was still cut off at the model's output-token limit after {d} continuations", .{outcome.continuations}) catch return error.OutOfMemory;
                 return self.emitStep(arena, state, .{ .kind = .failed, .reason = "skill_error", .message = message, .usage = step_usage });
             },
@@ -1311,11 +1312,11 @@ fn activeWindowJson(arena: std.mem.Allocator, conversation: *const Conversation)
 }
 
 /// Rebuild the loop's conversation from a continuation. The summary, when
-/// there is one, leads as a synthetic assistant turn: that is the projection
-/// the loop makes of `compact_summary` anyway (one assistant text message
-/// before the active window), so the model sees the same conversation — and
-/// being an ordinary message now, it is part of what the next compaction
-/// summarizes, instead of being replaced and lost with the originals gone.
+/// there is one, leads as a synthetic assistant turn, which the loop's request
+/// projection sends as the user text it makes of `compact_summary` itself, so
+/// the model sees the same conversation — and being an ordinary message now,
+/// it is part of what the next compaction summarizes, instead of being
+/// replaced and lost with the originals gone.
 fn restoreConversation(arena: std.mem.Allocator, conversation: *Conversation, messages: std.json.Array, summary: ?[]const u8) !void {
     const allocator = conversation.allocator;
     if (summary) |text| {

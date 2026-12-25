@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import ctypes
 import inspect
 import json
@@ -12,7 +14,7 @@ import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, TypedDict, Union
+from typing import Any, Callable, Dict, Iterator, List, Literal, NamedTuple, Optional, Sequence, TypedDict, Union
 
 from . import _native as n
 
@@ -88,6 +90,53 @@ DEFAULT_MAX_TURNS = 400
 # a tool starts runs inside that tool's callback, so its callbacks cannot
 # close the parent Session either.
 _CALLBACK = threading.local()
+
+_CLOSING_NOTICES = {
+    b'{"background_host_calls_closing":{"reason":"destroy"}}': "session closing",
+    b'{"background_host_calls_closing":{"reason":"stop_background"}}': "background jobs stopped",
+}
+
+
+class _ClosingNotice(NamedTuple):
+    thread: int
+    reason: str
+
+
+class _HostCall:
+    def __init__(self, session: int) -> None:
+        self.session = session
+        self.status = n.HOST_FAILED
+        self.data = b""
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+
+    def finish(self, status: int, data: bytes) -> None:
+        with self._lock:
+            if self._done.is_set():
+                return
+            self.status = status
+            self.data = data
+            self._done.set()
+
+    def wait(self) -> None:
+        self._done.wait()
+
+
+_LIVE_RUNTIMES: Dict[int, "Runtime"] = {}
+_LIVE_RUNTIMES_LOCK = threading.Lock()
+
+
+def _close_live_runtimes() -> None:
+    with _LIVE_RUNTIMES_LOCK:
+        runtimes = [runtime for runtime in _LIVE_RUNTIMES.values() if runtime._pid == os.getpid()]
+    for runtime in runtimes:
+        try:
+            runtime.close()
+        except BaseException:
+            pass
+
+
+atexit.register(_close_live_runtimes)
 
 
 class _InCallback:
@@ -548,7 +597,78 @@ def _runtime_settings(arena: n.ViewArena, settings: RuntimeSettings):
     return ctypes.pointer(arena.keep(native))
 
 
-class Runtime:
+class _NativeHandle:
+    _kind: str
+
+    def _open_handle(self) -> None:
+        self._handle = ctypes.c_void_p()
+        self._handle_lock = threading.Lock()
+        self._handle_idle = threading.Condition(self._handle_lock)
+        self._handle_callers: List[int] = []
+        self._closer: Optional[int] = None
+
+    def _enter_handle(self) -> Union[ctypes.c_void_p, str]:
+        with self._handle_lock:
+            if self._closer is not None:
+                return "the %s is closing" % self._kind
+            if not self._handle:
+                return "the %s is closed" % self._kind
+            self._handle_callers.append(threading.get_ident())
+            return self._handle
+
+    def _leave_handle(self) -> None:
+        with self._handle_lock:
+            self._handle_callers.remove(threading.get_ident())
+            if not self._handle_callers:
+                self._handle_idle.notify_all()
+
+    @contextlib.contextmanager
+    def _borrow_handle(self) -> Iterator[ctypes.c_void_p]:
+        handle = self._enter_handle()
+        if isinstance(handle, str):
+            raise RuntimeError(handle)
+        try:
+            yield handle
+        finally:
+            self._leave_handle()
+
+    @contextlib.contextmanager
+    def _sole_handle(self, timeout: Optional[float], deadline: Optional[float]) -> Iterator[Optional[ctypes.c_void_p]]:
+        me = threading.get_ident()
+
+        def wait_until(done: Callable[[], bool]) -> None:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not self._handle_idle.wait_for(done, remaining):
+                raise TimeoutError("a call on the %s did not return within %ss; the %s stays open" % (self._kind, timeout, self._kind))
+
+        with self._handle_lock:
+            if me == self._closer or me in self._handle_callers:
+                raise RuntimeError("%s.close() cannot be called while this thread is inside another call on the %s" % (self._kind, self._kind))
+        try:
+            with self._handle_lock:
+                wait_until(lambda: self._closer is None)
+                if self._handle:
+                    self._closer = me
+                    wait_until(lambda: not self._handle_callers)
+                handle = self._handle or None
+            yield handle
+        finally:
+            with self._handle_lock:
+                if self._closer == me:
+                    self._closer = None
+                    self._handle_idle.notify_all()
+
+    def _destroy_handle(self, destroy: Callable[..., int], handle: ctypes.c_void_p, diagnostic: n.OwnedBytes) -> int:
+        statuses: List[int] = []
+        try:
+            statuses.extend(map(destroy, (handle,), (ctypes.byref(diagnostic),)))
+        finally:
+            if statuses == [n.STATUS_OK]:
+                self._handle = ctypes.c_void_p()
+        return statuses[0]
+
+
+class Runtime(_NativeHandle):
     """An AgentCore Runtime: the tool catalog sessions select from.
 
     ``tools`` names the built-in tools (``Read``, ``Write``, ``Edit``,
@@ -556,6 +676,8 @@ class Runtime:
     ``WebSearch``, ``WebFetch``, ``AskUserQuestion``, ``ExecuteCode``); ``host_tools`` adds
     :class:`Tool` objects implemented in Python.
     """
+
+    _kind = "Runtime"
 
     def __init__(
         self,
@@ -587,11 +709,16 @@ class Runtime:
         if unknown:
             raise ValueError("unknown built-in tools: %s" % ", ".join(unknown))
         self._lib = n.load(library)
+        self._open_handle()
         self.tools = tuple(tools)
         self.host_tools = tuple(host_tools)
         self._arena = n.ViewArena()
         self._results: Dict[int, Any] = {}
         self._results_lock = threading.Lock()
+        self._pid = os.getpid()
+        self._host_calls: List[_HostCall] = []
+        self._closing_sessions: Dict[int, _ClosingNotice] = {}
+        self._host_calls_lock = threading.Lock()
         self._release_fn = n.HostReleaseFn(self._release_result)
         tool_structs = []
         stream_structs = []
@@ -650,7 +777,8 @@ class Runtime:
         self._lib.check("runtime.create", status, diagnostic)
         self._handle = handle
         self._sessions: List["Session"] = []
-        self._transcript_lock = threading.Lock()
+        with _LIVE_RUNTIMES_LOCK:
+            _LIVE_RUNTIMES[id(self)] = self
 
     def _publish(self, owned: n.OwnedBytes, data: bytes) -> None:
         if not data:
@@ -670,28 +798,77 @@ class Runtime:
             with self._results_lock:
                 self._results.pop(address, None)
 
+    def _close_host_calls(self, session: int, reason: str) -> None:
+        with self._host_calls_lock:
+            self._closing_sessions[session] = _ClosingNotice(threading.get_ident(), reason)
+            pending = [call for call in self._host_calls if call.session == session]
+        for call in pending:
+            call.finish(n.HOST_FAILED, reason.encode("utf-8"))
+
+    def _reopen_host_calls(self, session: int) -> None:
+        with self._host_calls_lock:
+            notice = self._closing_sessions.get(session)
+            if notice is not None and notice.thread == threading.get_ident():
+                del self._closing_sessions[session]
+
     def _make_execute(self, host_tool: Union[Tool, StreamTool]) -> Callable[..., int]:
-        def invoke(run: Any, arguments: n.BytesView, out: Any, handler: Callable[[dict], bytes]) -> int:
-            with _InCallback(run.contents.session if run else None):
-                context = ToolContext(
-                    n.view_bytes(run.contents.session_id).decode(),
-                    run.contents.run_id,
-                    n.view_bytes(run.contents.job_id).decode() or None,
-                )
-                token = _tool_context.set(context)
+        def call_handler(session: Optional[int], context: Optional[ToolContext], raw: bytes, handler: Callable[[dict], bytes]) -> Any:
+            with _InCallback(session):
+                token = _tool_context.set(context) if context is not None else None
                 try:
-                    parsed = json.loads(n.view_bytes(arguments) or b"{}")
-                    self._publish(out.contents, handler(parsed))
-                    return n.HOST_OK
+                    return n.HOST_OK, handler(json.loads(raw.decode("utf-8")) if raw else {})
                 except ToolError as error:
-                    self._publish(out.contents, str(error).encode("utf-8"))
-                    return error.status
-                except Exception as error:
-                    message = "%s: %s" % (type(error).__name__, error)
-                    self._publish(out.contents, message.encode("utf-8"))
-                    return n.HOST_FAILED
+                    return error.status, str(error).encode("utf-8")
+                except Exception as error:  # the model sees the message as a tool error
+                    return n.HOST_FAILED, ("%s: %s" % (type(error).__name__, error)).encode("utf-8")
                 finally:
-                    _tool_context.reset(token)
+                    if token is not None:
+                        _tool_context.reset(token)
+
+        def run_in_background(session: int, context: ToolContext, raw: bytes, handler: Callable[[dict], bytes]) -> Any:
+            call = _HostCall(session)
+            with self._host_calls_lock:
+                notice = self._closing_sessions.get(session)
+                if notice is None:
+                    self._host_calls.append(call)
+            if notice is not None:
+                return n.HOST_FAILED, notice.reason.encode("utf-8")
+
+            def handle() -> None:
+                result = (n.HOST_FAILED, b"the Host tool handler did not return")
+                try:
+                    result = call_handler(session, context, raw, handler)
+                finally:
+                    call.finish(*result)
+
+            try:
+                try:
+                    threading.Thread(target=handle, name="metacodes-host-tool", daemon=True).start()
+                except Exception as error:
+                    call.finish(n.HOST_FAILED, ("%s: %s" % (type(error).__name__, error)).encode("utf-8"))
+                call.wait()
+            finally:
+                with self._host_calls_lock:
+                    self._host_calls.remove(call)
+            return call.status, call.data
+
+        def invoke(run: Any, arguments: n.BytesView, out: Any, handler: Callable[[dict], bytes], own_thread: bool = True) -> int:
+            session = run.contents.session if run else None
+            context = None
+            if run:
+                job = n.view_bytes(run.contents.job_id)
+                context = ToolContext(
+                    session_id=n.view_bytes(run.contents.session_id).decode("utf-8"),
+                    run_id=run.contents.run_id,
+                    job_id=job.decode("utf-8") if job else None,
+                )
+            raw = n.view_bytes(arguments)
+            if own_thread and context is not None and context.job_id is not None:
+                status, data = run_in_background(session, context, raw, handler)
+            else:
+                status, data = call_handler(session, context, raw, handler)
+            self._publish(out.contents, data)
+            return status
 
         if isinstance(host_tool, StreamTool):
             code = ("text_utf8", "json", "binary").index(host_tool.media_type) + 1
@@ -709,7 +886,8 @@ class Runtime:
                     return b""
 
                 try:
-                    status = invoke(run, arguments, out, write_stream)
+                    # The ABI binds the sink to this callback thread.
+                    status = invoke(run, arguments, out, write_stream, own_thread=False)
                     media[0] = code if status == n.HOST_OK else 0
                     return status
                 finally:
@@ -727,90 +905,121 @@ class Runtime:
 
         return execute
 
-    def _transcript(self, slot, operation: str, **request: Any) -> dict:
-        arena = n.ViewArena()
-        result, diagnostic = n.OwnedBytes(), n.OwnedBytes()
-        with self._transcript_lock:
-            status = slot(self._handle, arena.view(json.dumps(request)), ctypes.byref(result), ctypes.byref(diagnostic))
-        document = self._lib.take_bytes(result)
-        try:
-            self._lib.check("transcript." + operation, status, diagnostic)
-        except n.AgentCoreError as error:
-            if document:
-                error.failure = json.loads(document)
-            raise
-        return json.loads(document)
+    def _transcript(self, slot: Any, operation: str, **request: Any) -> dict:
+        return self._transcript_call("transcript." + operation, slot, request)
 
-    def list_sessions(self, cwd: str) -> dict:
-        return self._transcript(self._lib.api.transcript.contents.list_sessions, "list_sessions", cwd=_string(cwd))
+    def list_sessions(self, cwd: str, **options: Any) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.list_sessions, "list_sessions",
+                                cwd=_string(cwd), **options)
 
-    def resolve_session_id(self, cwd: str, query: str) -> dict:
+    def resolve_session_id(self, cwd: str, query: str = "", **options: Any) -> dict:
         return self._transcript(self._lib.api.transcript.contents.resolve_session_id, "resolve_session_id",
-                                cwd=_string(cwd), query=_string(query))
+                                cwd=_string(cwd), query=_string(query), **options)
 
-    def read_messages(self, cwd: str, session_id: str, offset: int = 0, limit: int = 100) -> dict:
+    def read_messages(self, cwd: str, session_id: str, offset: int = 0, limit: int = 100, **options: Any) -> dict:
         if type(offset) is not int or type(limit) is not int:
             raise TypeError("offset and limit must be integers")
         return self._transcript(self._lib.api.transcript.contents.read_messages, "read_messages",
-                                cwd=_string(cwd), session_id=_string(session_id), offset=offset, limit=limit)
+                                cwd=_string(cwd), session_id=_string(session_id), offset=offset, limit=limit, **options)
 
-    def delete_session(self, cwd: str, session_id: str) -> dict:
+    def delete_session(self, cwd: str, session_id: str, expected_content_id: Optional[str] = None) -> dict:
+        options = {} if expected_content_id is None else {"expected_content_id": _string(expected_content_id)}
         return self._transcript(self._lib.api.transcript.contents.delete_session, "delete_session",
-                                cwd=_string(cwd), session_id=_string(session_id))
+                                cwd=_string(cwd), session_id=_string(session_id), **options)
 
     def export_session(self, cwd: str, session_id: str, dest_dir: str) -> dict:
         return self._transcript(self._lib.api.transcript.contents.export_session, "export_session",
                                 cwd=_string(cwd), session_id=_string(session_id), dest_dir=_string(dest_dir))
 
-    def import_session(self, cwd: str, source: str, path: str, report_id: Optional[str] = None) -> dict:
-        options = {} if report_id is None else {"report_id": _string(report_id)}
+    def import_session(self, cwd: str, source: str, path: str, report_id: Optional[str] = None, copy_id: Optional[str] = None) -> dict:
+        options = {key: _string(value) for key, value in (("report_id", report_id), ("copy_id", copy_id)) if value is not None}
         return self._transcript(self._lib.api.transcript.contents.import_session, "import_session",
                                 cwd=_string(cwd), source=_string(source), path=_string(path), **options)
 
+    def import_progress(self, copy_id: str) -> dict:
+        slot = n.optional_slot(self._lib.api.transcript.contents, "import_progress")
+        if slot is None:
+            raise RuntimeError("transcript.import_progress is unavailable in this library")
+        return self._transcript(slot, "import_progress", copy_id=_string(copy_id))
+
+    def rename_session(self, cwd: str, session_id: str, custom_title: str) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.rename_session, "rename_session",
+                                cwd=_string(cwd), session_id=_string(session_id), custom_title=_string(custom_title))
+
+    def set_archived(self, cwd: str, session_id: str, archived: bool = True) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.set_archived, "set_archived",
+                                cwd=_string(cwd), session_id=_string(session_id), archived=archived)
+
+    def migrate_sessions(self, source_state_dir: str, **options: Any) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.migrate_sessions, "migrate_sessions",
+                                source_state_dir=_string(source_state_dir), **options)
+
+    def session_occupancy(self, cwd: str, session_ids: Sequence[str]) -> dict:
+        return self._transcript(self._lib.api.transcript.contents.session_occupancy, "session_occupancy",
+                                cwd=_string(cwd), session_ids=list(session_ids))
+
+    def request_handoff(self, cwd: str, session_id: str, action: str = "request", request_id: Optional[str] = None) -> dict:
+        options = {} if request_id is None else {"request_id": _string(request_id)}
+        return self._transcript(self._lib.api.transcript.contents.request_handoff, "request_handoff",
+                                cwd=_string(cwd), session_id=_string(session_id), action=_string(action), **options)
+
     def session(self, model: str, **options: Any) -> "Session":
         """Create a :class:`Session`; see its constructor for ``options``."""
-        session = Session(self, model, **options)
-        self._sessions.append(session)
-        return session
+        return Session(self, model, **options)
 
     def connect_configured(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        if not self._handle:
-            raise RuntimeError("the Runtime is closed")
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.mcp.contents.connect_configured(
-            self._handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.mcp.contents.connect_configured(
+                handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
         data = self._lib.take_bytes(output)
         self._lib.check("mcp.connect_configured", status, diagnostic)
         return json.loads(data.decode("utf-8"))
 
     def describe_mcp(self) -> Dict[str, Any]:
-        if not self._handle:
-            raise RuntimeError("the Runtime is closed")
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.mcp.contents.describe(self._handle, ctypes.byref(output), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.mcp.contents.describe(handle, ctypes.byref(output), ctypes.byref(diagnostic))
         data = self._lib.take_bytes(output)
         self._lib.check("mcp.describe", status, diagnostic)
         return json.loads(data.decode("utf-8"))
 
+    def _transcript_call(self, operation: str, fn: Any, request: Dict[str, Any]) -> Dict[str, Any]:
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._borrow_handle() as handle:
+            status = fn(handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
+        data = self._lib.take_bytes(output)
+        self._lib.check(operation, status, diagnostic, data)
+        return json.loads(data.decode("utf-8"))
+
+    def describe_directories(self) -> Dict[str, Any]:
+        return self._transcript_call("runtime.describe_directories", self._lib.api.runtime.contents.describe_directories, {})
+
     def close(self, timeout: Optional[float] = None) -> None:
         """Close every Session (see :meth:`Session.close`; ``timeout`` applies
-        to each), then destroy the Runtime. The handle is kept when AgentCore
-        refuses, so ``close()`` can be retried."""
+        to each), wait (``timeout`` seconds again) for the calls other threads
+        have made on the Runtime, then destroy it. New calls raise RuntimeError
+        from the start of that wait. The handle is kept on a timeout and when
+        AgentCore refuses, so ``close()`` can be retried."""
         if not self._handle:
             return
         for session in list(self._sessions):
             session.close(timeout)
-        diagnostic = n.OwnedBytes()
-        with self._transcript_lock:
-            if not self._handle:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._sole_handle(timeout, deadline) as handle:
+            if handle is None:
                 return
-            status = self._lib.api.runtime.contents.destroy(self._handle, ctypes.byref(diagnostic))
+            diagnostic = n.OwnedBytes()
+            status = self._destroy_handle(self._lib.api.runtime.contents.destroy, handle, diagnostic)
             if status == n.STATUS_OK:
-                self._handle = ctypes.c_void_p()
+                with _LIVE_RUNTIMES_LOCK:
+                    _LIVE_RUNTIMES.pop(id(self), None)
         self._lib.check("runtime.destroy", status, diagnostic)
 
     def __enter__(self) -> "Runtime":
@@ -985,7 +1194,7 @@ def _model_capabilities(arena: n.ViewArena, entries: Sequence[ModelCapability]):
     return models, len(models)
 
 
-class Session:
+class Session(_NativeHandle):
     """One agent conversation. Runs are synchronous and one at a time.
 
     ``provider`` is ``anthropic``, ``openai``, ``gemini`` or ``bedrock``. ``base_url`` is the
@@ -999,6 +1208,8 @@ class Session:
     returns its answer (for example ``request.allow_once()``), or ``None``
     when no answer is available.
     """
+
+    _kind = "Session"
 
     def __init__(
         self,
@@ -1023,6 +1234,8 @@ class Session:
         prompt_profile: Optional[Sequence[dict]] = None,
         persist_transcript: bool = False,
         saved_session_id: str = "",
+        auto_title: Optional[bool] = None,
+        sync_gate: bool = False,
         model_capabilities: Sequence[ModelCapability] = (),
         durable_budget: Optional[dict] = None,
         run_journal_mode: str = "ephemeral",
@@ -1034,6 +1247,10 @@ class Session:
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_ui_request: Optional[Callable[[UiRequest], Union[Dict[str, Any], Literal[3, 4], None]]] = None,
     ) -> None:
+        if type(sync_gate) is not bool:
+            raise TypeError("sync_gate must be a boolean")
+        if auto_title is not None and type(auto_title) is not bool:
+            raise TypeError("auto_title must be a boolean or None")
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
             raise TypeError("diagnostic_events and extended_events must be booleans")
         if not isinstance(background_host_tools, bool):
@@ -1074,14 +1291,13 @@ class Session:
         self._on_event = on_event
         self._on_ui_request = on_ui_request
         self._run_lock = threading.Lock()
-        # Held around update_credential's call and around destroy, so a
-        # credential update never races the handle's release.
-        self._handle_lock = threading.Lock()
+        self._open_handle()
         self._next_run_id = 1
         self._active_run_id = 0
         self._active_run: Optional[_RunAbort] = None
         self._abort_lock = threading.Lock()
         self._next_input_id = 1
+        self._input_lock = threading.Lock()
         self._state: Optional[_RunState] = None
         self._run_on_event: Optional[Callable[[Dict[str, Any]], None]] = None
         self._callback_error: Optional[BaseException] = None
@@ -1131,6 +1347,9 @@ class Session:
             raise TypeError("persist_transcript must be a boolean")
         config.persist_transcript = persist_transcript
         config.saved_session_id = arena.view(_string(saved_session_id))
+        if auto_title is not None:
+            config.auto_title_code = n.AUTO_TITLE_ON if auto_title else n.AUTO_TITLE_OFF
+        config.sync_gate_code = n.SYNC_GATE_ON if sync_gate else n.SYNC_GATE_OFF
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)
@@ -1151,20 +1370,22 @@ class Session:
         diagnostic = n.OwnedBytes()
         if initial_goal_json:
             control = self._lib.api.session_control.contents
-            if control.struct_size < n.SessionControlApi.initialize.offset + ctypes.sizeof(ctypes.c_void_p) or not control.initialize:
+            if n.optional_slot(control, "initialize") is None:
                 raise RuntimeError("Session initialization is unavailable in this library")
             initialize = n.SessionInitializeConfig(struct_size=ctypes.sizeof(n.SessionInitializeConfig))
             initialize.create_config = ctypes.pointer(config)
             initialize.initial_goal_json = arena.view(initial_goal_json)
-            status = self._lib.api.session_control.contents.initialize(runtime._handle, ctypes.byref(initialize), ctypes.byref(callbacks), ctypes.byref(handle), None, ctypes.byref(diagnostic))
+            with runtime._borrow_handle() as runtime_handle:
+                status = control.initialize(runtime_handle, ctypes.byref(initialize), ctypes.byref(callbacks), ctypes.byref(handle), None, ctypes.byref(diagnostic))
         else:
-            status = self._lib.api.session.contents.create(
-                runtime._handle,
-                ctypes.byref(config),
-                ctypes.byref(callbacks),
-                ctypes.byref(handle),
-                ctypes.byref(diagnostic),
-            )
+            with runtime._borrow_handle() as runtime_handle:
+                status = self._lib.api.session.contents.create(
+                    runtime_handle,
+                    ctypes.byref(config),
+                    ctypes.byref(callbacks),
+                    ctypes.byref(handle),
+                    ctypes.byref(diagnostic),
+                )
         self._lib.check("session.create", status, diagnostic)
         self._handle = handle
         if search_request is not None:
@@ -1176,14 +1397,16 @@ class Session:
                 self._lib.take_diagnostic(destroyed)
                 self._handle = ctypes.c_void_p()
                 raise
+        runtime._sessions.append(self)
 
     def _set_route(self, route: Dict[str, Any]) -> Dict[str, Any]:
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.set_route(
-            self._handle, arena.view(json.dumps(route)), ctypes.byref(output), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.set_route(
+                handle, arena.view(json.dumps(route)), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
         data = self._lib.take_bytes(output)
         self._lib.check("session.set_route", status, diagnostic)
         return json.loads(data.decode("utf-8"))
@@ -1191,6 +1414,11 @@ class Session:
     # Callbacks run on AgentCore threads; ctypes takes the GIL for them.
 
     def _event(self, _ctx: Any, _run: Any, view: n.BytesView) -> int:
+        if not _run:
+            reason = _CLOSING_NOTICES.get(n.view_bytes(view))
+            if reason is not None:
+                self._runtime._close_host_calls(self._handle.value, reason)
+                return n.EVENT_CONTINUE
         with _InCallback(self._handle.value):
             if _run:
                 self._resend_abort(_run.contents)
@@ -1314,11 +1542,14 @@ class Session:
                 record.delivered = True
 
     def _send_abort(self, run_id: int, reason: int) -> Optional[int]:
-        diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                return None
-            status = self._lib.api.session.contents.abort(self._handle, run_id, reason, ctypes.byref(diagnostic))
+        handle = self._enter_handle()
+        if isinstance(handle, str):
+            return None
+        try:
+            diagnostic = n.OwnedBytes()
+            status = self._lib.api.session.contents.abort(handle, run_id, reason, ctypes.byref(diagnostic))
+        finally:
+            self._leave_handle()
         if status in (n.STATUS_OK, n.STATUS_STALE_RUN, n.STATUS_TOO_LATE):
             self._lib.take_diagnostic(diagnostic)
         else:
@@ -1333,7 +1564,7 @@ class Session:
             if self._active_run is not None:
                 self._active_run.ended = True
             self._active_run = None
-        with self._handle_lock:
+        with self._input_lock:
             self._active_run_id = 0
         self._run_on_event = None
         self._state = None
@@ -1420,7 +1651,7 @@ class Session:
             bridge = None
             if constraints is not None or request_gate is not None:
                 table = self._lib.api.session.contents
-                if table.struct_size < 80 or not table.run_input_constrained:
+                if n.optional_slot(table, "run_input_constrained") is None:
                     raise RuntimeError("the AgentCore library has no per-Run constraints extension")
                 if constraints is not None and not isinstance(constraints, dict):
                     raise TypeError("constraints must be a dict")
@@ -1442,7 +1673,7 @@ class Session:
             self._state = _RunState()
             self._run_on_event = on_event
             self._callback_error = None
-            with self._handle_lock:
+            with self._input_lock:
                 self._next_input_id = 1
                 self._active_run_id = run_id
             with self._abort_lock:
@@ -1532,10 +1763,11 @@ class Session:
 
     def abort_shell(self, operation_id: int) -> None:
         table = self._lib.api.session.contents
-        if table.struct_size < 88 or not table.abort_shell:
+        if n.optional_slot(table, "abort_shell") is None:
             raise RuntimeError("the AgentCore library has no shell abort extension")
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session.contents.abort_shell(self._handle, int(operation_id), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = table.abort_shell(handle, int(operation_id), ctypes.byref(diagnostic))
         self._lib.check("session.abort_shell", status, diagnostic)
 
     def submit(self, text: str, *, input_id: Optional[int] = None) -> int:
@@ -1545,12 +1777,12 @@ class Session:
         submitted.text = arena.view(text)
         receipt = n.InputReceipt(struct_size=ctypes.sizeof(n.InputReceipt))
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
+        with self._input_lock, self._borrow_handle() as handle:
             if not self._active_run_id:
                 raise RuntimeError("no active Run")
             submitted.input_id = _integer64(self._next_input_id if input_id is None else input_id)
             status = self._lib.api.session.contents.submit_input(
-                self._handle, self._active_run_id, ctypes.byref(submitted), ctypes.byref(receipt), ctypes.byref(diagnostic)
+                handle, self._active_run_id, ctypes.byref(submitted), ctypes.byref(receipt), ctypes.byref(diagnostic)
             )
             self._lib.check("session.submit_input", status, diagnostic)
             self._next_input_id = max(self._next_input_id, submitted.input_id + 1)
@@ -1563,17 +1795,16 @@ class Session:
         of a Run already going, a retry, a compaction, a Skill, a request
         still waiting for a connection. A request already sent keeps the old
         key and is not interrupted. Safe from any thread and from this Session's own
-        callbacks (a host tool, ``on_event``, ``on_ui_request``). The provider,
+        callbacks (a host tool, ``on_event``, ``on_ui_request``); while
+        :meth:`close` is destroying the Session it raises RuntimeError. The provider,
         endpoint and model stay. ``api_key`` is 1 to 16384 bytes of printable
         ASCII; anything else raises AgentCoreError and keeps the previous key.
         """
         arena = n.ViewArena()
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
+        with self._borrow_handle() as handle:
             status = self._lib.api.session.contents.update_credential(
-                self._handle, arena.view(api_key), ctypes.byref(diagnostic)
+                handle, arena.view(api_key), ctypes.byref(diagnostic)
             )
         self._lib.check("session.update_credential", status, diagnostic)
 
@@ -1581,9 +1812,10 @@ class Session:
         """The Session's description as AgentCore reports it (JSON)."""
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.describe(
-            self._handle, ctypes.byref(output), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.describe(
+                handle, ctypes.byref(output), ctypes.byref(diagnostic)
+            )
         if status != n.STATUS_OK:
             self._lib.take_bytes(output)
         self._lib.check("session.describe", status, diagnostic)
@@ -1592,24 +1824,24 @@ class Session:
     def get_goal(self) -> Optional[dict]:
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            status = self._lib.api.goal.contents.get(self._handle, ctypes.byref(output), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.goal.contents.get(handle, ctypes.byref(output), ctypes.byref(diagnostic))
         document = self._lib.take_bytes(output)
         self._lib.check("goal.get", status, diagnostic)
         return json.loads(document)["goal"]
 
     def describe_team(self) -> Optional[dict]:
         output, diagnostic = n.OwnedBytes(), n.OwnedBytes()
-        with self._handle_lock:
-            status = self._lib.api.team.contents.describe(self._handle, ctypes.byref(output), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.team.contents.describe(handle, ctypes.byref(output), ctypes.byref(diagnostic))
         document = self._lib.take_bytes(output)
         self._lib.check("team.describe", status, diagnostic)
         return json.loads(document)["team"]
 
     def poll_team(self) -> Optional[str]:
         output, diagnostic = n.OwnedBytes(), n.OwnedBytes()
-        with self._handle_lock:
-            status = self._lib.api.team.contents.poll(self._handle, ctypes.byref(output), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.team.contents.poll(handle, ctypes.byref(output), ctypes.byref(diagnostic))
         document = self._lib.take_bytes(output)
         self._lib.check("team.poll", status, diagnostic)
         return json.loads(document)["input"]
@@ -1619,8 +1851,8 @@ class Session:
         goal = n.GoalSet(struct_size=ctypes.sizeof(n.GoalSet), objective=arena.view(_string(objective)),
                          token_budget=_integer64(token_budget))
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            status = self._lib.api.goal.contents.set(self._handle, ctypes.byref(goal), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.goal.contents.set(handle, ctypes.byref(goal), ctypes.byref(diagnostic))
         self._lib.check("goal.set", status, diagnostic)
 
     def update_goal(self, *, objective: Optional[str] = None, token_budget: Optional[int] = None,
@@ -1640,23 +1872,23 @@ class Session:
                 raise ValueError("unknown goal action")
             update.action_code = actions[action]
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            status = self._lib.api.goal.contents.update(self._handle, ctypes.byref(update), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.goal.contents.update(handle, ctypes.byref(update), ctypes.byref(diagnostic))
         self._lib.check("goal.update", status, diagnostic)
 
     def clear_goal(self) -> None:
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            status = self._lib.api.goal.contents.clear(self._handle, ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.goal.contents.clear(handle, ctypes.byref(diagnostic))
         self._lib.check("goal.clear", status, diagnostic)
 
     def set_prompt_profile(self, profile: Optional[Sequence[dict]]) -> None:
         arena = n.ViewArena()
         sections = _prompt_profile(arena, profile)
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
+        with self._borrow_handle() as handle:
             status = self._lib.api.session_control.contents.set_prompt_profile(
-                self._handle, sections, ctypes.byref(diagnostic)
+                handle, sections, ctypes.byref(diagnostic)
             )
         self._lib.check("session.set_prompt_profile", status, diagnostic)
 
@@ -1664,21 +1896,51 @@ class Session:
         arena = n.ViewArena()
         rules = _permission_rules(arena, allow, ask, deny)
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
+        with self._borrow_handle() as handle:
             status = self._lib.api.session_control.contents.update_permission_rules(
-                self._handle, rules, ctypes.byref(diagnostic)
+                handle, rules, ctypes.byref(diagnostic)
             )
         self._lib.check("session.update_permission_rules", status, diagnostic)
+
+    def rename_session(self, custom_title: str) -> Dict[str, Any]:
+        if not isinstance(custom_title, str):
+            raise TypeError("custom_title must be a string")
+        control = self._lib.api.session_control.contents
+        if n.optional_slot(control, "rename_session") is None:
+            raise RuntimeError("session.rename_session is unavailable in this library")
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._borrow_handle() as handle:
+            status = control.rename_session(
+                handle, arena.view(json.dumps({"custom_title": custom_title})), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
+        data = self._lib.take_bytes(output)
+        self._lib.check("session.rename_session", status, diagnostic, data)
+        return json.loads(data.decode("utf-8"))
+
+    def handoff(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        control = self._lib.api.session_control.contents
+        if n.optional_slot(control, "handoff") is None:
+            raise RuntimeError("session.handoff is unavailable in this library")
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._borrow_handle() as handle:
+            status = control.handoff(
+                handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
+        data = self._lib.take_bytes(output)
+        self._lib.check("session.handoff", status, diagnostic, data)
+        return json.loads(data.decode("utf-8"))
 
     def set_run_policy(self, policy: Dict[str, Any]) -> Dict[str, Any]:
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
+        with self._borrow_handle() as handle:
             status = self._lib.api.session_control.contents.set_run_policy(
-                self._handle, arena.view(json.dumps(policy)), ctypes.byref(output), ctypes.byref(diagnostic)
+                handle, arena.view(json.dumps(policy)), ctypes.byref(output), ctypes.byref(diagnostic)
             )
         data = self._lib.take_bytes(output)
         self._lib.check("session.set_run_policy", status, diagnostic)
@@ -1687,15 +1949,17 @@ class Session:
     def set_model(self, model: str) -> None:
         arena = n.ViewArena()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.set_model(
-            self._handle, arena.view(model), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.set_model(
+                handle, arena.view(model), ctypes.byref(diagnostic)
+            )
         self._lib.check("session.set_model", status, diagnostic)
         self.model = model
 
     def poll_events(self) -> None:
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.poll_events(self._handle, ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.poll_events(handle, ctypes.byref(diagnostic))
         self._lib.check("session.poll_events", status, diagnostic)
         self._raise_idle_callback_error()
 
@@ -1725,17 +1989,21 @@ class Session:
             record.parts = parts
             record.part_count = len(parts)
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.append_input(
-            self._handle, ctypes.byref(record), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.append_input(
+                handle, ctypes.byref(record), ctypes.byref(diagnostic)
+            )
         self._lib.check("session.append_input", status, diagnostic)
 
     def stop_background_work(self) -> None:
+        if self._handle and _in_callback_of(self._handle.value):
+            raise RuntimeError("Session.stop_background_work() cannot be called from one of the Session's own callbacks")
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
-            status = self._lib.api.jobs.contents.stop_all(self._handle, ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            try:
+                status = self._lib.api.jobs.contents.stop_all(handle, ctypes.byref(diagnostic))
+            finally:
+                self._runtime._reopen_host_calls(handle.value)
         self._lib.check("jobs.stop_all", status, diagnostic)
 
     def list_tasks(self) -> Dict[str, Any]:
@@ -1751,23 +2019,21 @@ class Session:
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
-            status = call(self._handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
-        if status != n.STATUS_OK:
-            self._lib.take_bytes(output)
-        self._lib.check(operation, status, diagnostic)
-        return json.loads(self._lib.take_bytes(output).decode("utf-8"))
+        with self._borrow_handle() as handle:
+            status = call(handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
+        data = self._lib.take_bytes(output)
+        self._lib.check(operation, status, diagnostic, data)
+        return json.loads(data.decode("utf-8"))
 
     def set_permission_mode(self, mode: str) -> None:
         permission_code = n.permission_mode_code(mode)
         if permission_code is None:
             raise ValueError("permission_mode must be one of %s" % ", ".join(n.PERMISSION_MODES))
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.update_permission_mode(
-            self._handle, permission_code, ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.update_permission_mode(
+                handle, permission_code, ctypes.byref(diagnostic)
+            )
         self._lib.check("session.update_permission_mode", status, diagnostic)
         self._raise_idle_callback_error()
 
@@ -1790,9 +2056,10 @@ class Session:
         if position >= 1 << 64:
             raise ValueError("position must fit in 64 bits")
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.rewind_to_user_message(
-            self._handle, position, ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.rewind_to_user_message(
+                handle, position, ctypes.byref(diagnostic)
+            )
         self._lib.check("session.rewind_to_user_message", status, diagnostic)
 
     def close(self, timeout: Optional[float] = None) -> None:
@@ -1802,7 +2069,12 @@ class Session:
         :meth:`run` on another thread) is aborted and waited for first, since
         AgentCore refuses to destroy a Session with an active Run. Abort is
         cooperative: a host tool or ``on_ui_request`` that blocks keeps the
-        Run, and so ``close()``, waiting. With ``timeout`` (seconds) a Run
+        Run, and so ``close()``, waiting. Calls on the Session already made
+        from other threads are waited for next; from the start of that wait
+        until AgentCore has answered, new calls raise RuntimeError. A
+        background sub-agent's Host tool call still pending when AgentCore
+        stops the background jobs is answered ``session closing`` without
+        waiting for its handler; a :func:`stream_tool` handler is waited for. With ``timeout`` (seconds) a Run or call
         that has not returned by then raises TimeoutError and the Session
         stays open; the abort stays requested, so that Run still ends
         ``aborted``. The handle is dropped only once AgentCore has destroyed
@@ -1824,13 +2096,14 @@ class Session:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("the active Run did not return within %ss; the Session stays open" % timeout)
         try:
-            if not self._handle:
-                return
-            diagnostic = n.OwnedBytes()
-            with self._handle_lock:
-                status = self._lib.api.session.contents.destroy(self._handle, ctypes.byref(diagnostic))
-                if status == n.STATUS_OK:
-                    self._handle = ctypes.c_void_p()
+            with self._sole_handle(timeout, deadline) as handle:
+                if handle is None:
+                    return
+                diagnostic = n.OwnedBytes()
+                try:
+                    status = self._destroy_handle(self._lib.api.session.contents.destroy, handle, diagnostic)
+                finally:
+                    self._runtime._reopen_host_calls(handle.value)
             if status == n.STATUS_OK:
                 if self in self._runtime._sessions:
                     self._runtime._sessions.remove(self)
