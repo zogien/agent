@@ -60,15 +60,18 @@ Every entry is about the Node package.
   `restoreSession({ checkpoint: data, ...options })`. The large tool results are files
   beside it that the Host copies itself: from `tool-results/sha256` below
   `session.describe().artifacts.root` and, when it is not null, `earlier_root`, into the
-  same place below the restored session's `artifacts.root`, before its first run. The
-  README's "Checkpoints" section has the code. `restoreSession` throws a `TypeError` for
-  an option it does not take.
+  same place below the restored session's `artifacts.root`, before its first run. Create
+  that directory with mode `0o700`: on macOS and Linux the library refuses one that other
+  users can open. The README's "Checkpoints" section has the code. `restoreSession`
+  throws a `TypeError` for an option it does not take.
 - **Snapshot directories written by 0.23.0-fork.2.** Restore one from its
   `checkpoint.bin`, then copy its `blobs/*.blob` files, whose names stay the same:
 
   ```js
   const session = runtime.restoreSession({ checkpoint: fs.readFileSync(path.join(snapshot, 'checkpoint.bin')), ...options });
-  fs.cpSync(path.join(snapshot, 'blobs'), path.join(session.describe().artifacts.root, 'tool-results', 'sha256'), { recursive: true });
+  const store = path.join(session.describe().artifacts.root, 'tool-results', 'sha256');
+  fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+  fs.cpSync(path.join(snapshot, 'blobs'), store, { recursive: true });
   ```
 
 - **Checkpoint limits.** The defaults of `limits` are now `hardBytes` 1 GiB,

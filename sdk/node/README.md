@@ -457,7 +457,8 @@ A checkpoint does not contain the large tool results the session moved to files.
 are in `tool-results/sha256` below the directories `describe().artifacts` names: `root`
 and, when it is not null, `earlier_root`. Copy those files with the checkpoint, and into
 the restored session's `artifacts.root` before its first run; without them the model can
-no longer read those results:
+no longer read those results. On macOS and Linux the library refuses a store that other
+users can open, so create it with mode `0o700`; a copy keeps the files' own `0o600`:
 
 ```js
 const { root, earlier_root } = session.describe().artifacts;
@@ -466,7 +467,10 @@ for (const from of [earlier_root, root].filter(Boolean).map((dir) => path.join(d
 
 // after restoreSession()
 const store = path.join(restored.describe().artifacts.root, 'tool-results', 'sha256');
-if (fs.existsSync(keptFiles)) fs.cpSync(keptFiles, store, { recursive: true });
+if (fs.existsSync(keptFiles)) {
+  fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+  fs.cpSync(keptFiles, store, { recursive: true });
+}
 ```
 
 `exportCheckpoint({ limits })`, `exportState({ limits })` and `limits` among the

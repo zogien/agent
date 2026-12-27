@@ -589,7 +589,9 @@ test('a checkpoint with its tool-result files restores readable artifacts in a f
   const options = { checkpoint: data, apiKey: 'new-key', baseUrl: provider.baseUrl, permissionMode: 'full_access' };
   const restored = fresh.restoreSession({ ...options, workspace: workspace(t) });
   assert.equal(restored.restoreReport.session_id, id);
-  fs.cpSync(saved, toolResultFiles(restored.describe().artifacts.root), { recursive: true });
+  const store = toolResultFiles(restored.describe().artifacts.root);
+  fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+  fs.cpSync(saved, store, { recursive: true });
   const run = await restored.run('read the saved artifact');
   assert.match(run.text, /"data":"portable-result"/);
   assert.equal(run.runId, 9007199254740994n);
