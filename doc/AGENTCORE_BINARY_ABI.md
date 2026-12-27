@@ -1,13 +1,13 @@
 # AgentCore binary library ABI v1
 
-The [Node SDK](../sdk/node/README.md) maps revision 39 to Node-API 8. Known
-protocol `u64` and `i64` fields are JavaScript `bigint`, including IDs in
-callbacks and permission replies. A portable Node checkpoint directory carries
-the ABI checkpoint stream and the logical Session's content-addressed tool
-results, read from and restored into the directories `describe` reports as
-`artifacts`: `root` holds `tool-results/sha256/` (null without an artifact
-store) and `earlier_root` is a saved Session's read-only fallback (else null).
-The host supplies workspace, credentials, permissions and tool
+The [Node SDK](../sdk/node/README.md) maps revision 39 to Node-API 8. `uint64_t`
+fields and parameters are JavaScript `bigint`; JSON documents are parsed as JSON,
+so the integers in them are numbers. `exportCheckpoint()` and `exportState()`
+return the ABI checkpoint stream as bytes. The logical Session's content-addressed
+tool results are not part of it: a Host copies them from and into the directories
+`describe` reports as `artifacts`, where `root` holds `tool-results/sha256/` (null
+without an artifact store) and `earlier_root` is a saved Session's read-only
+fallback (else null). The host supplies workspace, credentials, permissions and tool
 registrations on restore. Restore also takes the current host's model capabilities,
 durable budget and journal mode. The checkpoint supplies the prompt profile.
 Node maps the per-operation `limits` option on export and restore to
@@ -2062,7 +2062,6 @@ budget before anything changes (`CHECKPOINT_BUDGET_REQUIRED`). A Session
 without a goal keeps writing marker 8 or 9, readable by earlier libraries.
 Restore brings the goal back with its id and usage. The Node binding reads
 `goal->get` to populate both `session.getGoal()` and `session.describe().goal`.
-Its 64-bit goal fields use JavaScript `bigint`.
 
 ### Teams
 
@@ -4163,7 +4162,8 @@ names the files that did not parse.
 
 ### Saved sessions
 
-Node exposes the four transcript slots as Promise-returning Runtime methods.
+Node exposes the transcript slots as Promise-returning Runtime methods that take the
+request object as it is.
 Python exposes them as synchronous Runtime methods. On a structured refusal,
 both preserve the status and diagnostic in `AgentCoreError` and decode the
 failure object from `out_result_json` into its `failure` attribute.
@@ -4724,9 +4724,10 @@ Zig exposes `sessionControl().initialize()`, Rust `session_control().initialize(
 both return an absent function for the original table; `exportState()` /
 `export_state()` likewise probes the optional full-state exporter. Python declares the raw
 descriptor/slot and accepts creation `initial_goal_json`; Node's C binding and
-creation `initialGoalJson` use the same slot. Those two high-level SDKs retain
-their existing lack of a checkpoint convenience API; the opaque checkpoint
-control surface remains available to low-level hosts.
+creation `initialGoalJson` use the same slot. Node also wraps
+`export_checkpoint`, `export_state` and `restore`, without recording; Python
+has no checkpoint convenience API, and the opaque checkpoint control surface
+remains available to low-level hosts.
 
 ### Sharing saved sessions between applications
 

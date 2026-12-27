@@ -99,12 +99,32 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | Plugin inventory | `--dump-plugins`, Zig | versioned v1 | additive observation fields only where specified |
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
 
+Node's `new Runtime()` takes `settings` (`RuntimeConfigV1.settings`) with the
+process-wide `RuntimeSettingsV1` fields `stateDir`, `sessionsDir`, `logLevel`,
+`logModules`, `logFile` and `logStderr`; the first Runtime that gives any of
+them decides them for the process. `sessionsDir` is also taken beside
+`settings`.
+
+Node's `runtime.session()` takes `savedSessionId`
+(`SessionCreateConfigV1.saved_session_id`) to open a saved session and go on
+with it, and `runtime.readMessages()` reads one
+(`transcript->read_messages`).
+
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.
 The kernel and the CLI accept `full_access` and `full-access` too, for
 `bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
+
+Node's `runtime.session()` takes `promptProfile`
+(`SessionCreateConfigV1.prompt_profile`), and `session.setPromptProfile()`
+replaces or clears it while idle (`session_control->set_prompt_profile`).
+
+A Node tool handler throws `ToolError` to give the model its text without the
+`Name: ` prefix, and `onUiRequest` returns `UI_CANCELLED` or `UI_UNRENDERABLE`
+for a prompt nobody answered. A tool handler's `context.signal` and a prompt's
+`request.signal` abort when the call stops waiting for an answer.
 
 Use [SessionHost](#sessionhost-a-multi-session-service-for-network-hosts)
 behind your own transport, or use the [AgentCore SDK](#agentcore-binary-embedding)
@@ -129,8 +149,22 @@ for a rejection. Both statuses produce a model-visible `other` error.
 Hosts can correlate submitted input with its `input_adopted` event using Node
 `submit(text, { inputId })` or Python `submit(text, input_id=...)`.
 Node hosts can also assign a `compactId` and pass per-operation checkpoint
-`limits` to `exportCheckpoint` and `restoreSession`. Exports include generation,
-size, chunk count and SHA-256 digest. [Node SDK](../sdk/node/README.md#run-context-cancellation-and-checkpoints) · [Python SDK](../sdk/python/README.md#tools-written-in-python)
+`limits` to `exportCheckpoint`, `exportState` and `restoreSession`. [Node SDK](../sdk/node/README.md#checkpoints) · [Python SDK](../sdk/python/README.md#tools-written-in-python)
+
+Node's `session.run()` and `session.stream()` take text or an array of text and
+image parts (`RUN_INPUT_MULTIMODAL`) and `contextBlocks`
+(`RunOptionsV1.context_blocks`). Their result carries `runId` and the
+`RunResultV1` budget fields as `checkpointOutcome`, `compactionRecommended`,
+`durableUsageBytes` and `requiredCheckpointBytes`. The Run id, there and in tool,
+`hasPendingInput` and `requestGate` callbacks, and the two sizes are `bigint`,
+the ABI's `uint64_t`.
+
+Node's `session.exportCheckpoint()` and `session.exportState()` return a
+checkpoint's bytes with its `checkpointGeneration` and `digest`
+(`session_control->export_checkpoint`, `export_state`), and
+`runtime.restoreSession()` opens a session from them
+(`session_control->restore`) with the restore report as
+`session.restoreReport`.
 
 Node `streamTool` and Python `stream_tool` accept a media type and a handler
 that writes chunks to a per-call sink. Every successful call commits a
@@ -145,7 +179,8 @@ A tool deadline returns `HOST_FAILED` with detail `<name> timed out`. With
 `abortOnTimeout: true`, the native callback first aborts the Run with
 `ABORT_TIMEOUT`. A UI deadline or Run cancellation returns `UI_CANCELLED`.
 Node and Python Session and stream `abort(reason)` accept `ABORT_TIMEOUT`
-or the default `ABORT_USER_REQUEST`. Both end the Run with `aborted`.
+or the default `ABORT_USER_REQUEST`. Both end the Run with `aborted`. Node returns
+the status of `session->abort`.
 See the [streaming callback contract](AGENTCORE_BINARY_ABI.md#host-byte-zero-tool-result-streaming).
 
 ## Node Session controls
@@ -161,7 +196,7 @@ edits. Supply the current host's `modelCapabilities`, `durableBudget` and
 Use `runtime.resolveWorkspaceSkillCatalog({ workspace })` to discover skills.
 Pass the catalog and granted IDs as `skillCatalog` and `skillPolicy`, change
 the grants with `session.bindPolicy`, and invoke a skill with `session.runSkill`
-or a tagged skill input to `stream`. Release the host reference with
+or a `{ kind: 'skill' }` input to `stream`. Release the host reference with
 `runtime.releaseCatalog`. Sessions retain their bindings. [Workspace skills](../sdk/node/README.md#workspace-skills)
 
 Manage an idle Session's goal with `setGoal`, `getGoal`, `updateGoal` and

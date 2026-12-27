@@ -73,13 +73,8 @@ if (!fs.existsSync(path.join(nodeInclude, 'node_api.h'))) {
 }
 
 fs.mkdirSync(out, { recursive: true });
-const codec = path.join(out, 'protocol.o');
 const target = manifest?.target.zig_target || platform.target;
 const dataSections = platform.target === 'aarch64-windows-msvc' ? ['-fdata-sections'] : [];
-execFileSync(zig, ['build-obj', '-O', 'ReleaseSafe', '-target', target, '-fPIC', '-lc', '-fstrip',
-  ...dataSections,
-  '--dep', 'protocol', '-Mroot=' + path.join(here, 'src/protocol.zig'),
-  '-Mprotocol=' + path.join(repo, 'sdk/zig/protocol.zig'), '-femit-bin=' + codec], { stdio: 'inherit' });
 const args = [
   'cc', '-shared', '-target', target, '-O2', '-s', '-std=c11',
   ...dataSections,
@@ -88,7 +83,6 @@ const args = [
   '-I', path.join(repo, 'sdk'),
   '-o', path.join(out, 'metacodes.node'),
   path.join(here, 'src', 'addon.c'),
-  codec,
 ];
 if (platform.os === 'win32') {
   const source = ['addon.c', 'mcp_bridge.h'].map(file => fs.readFileSync(path.join(here, 'src', file), 'utf8')).join('\n');
@@ -113,12 +107,11 @@ if (bundle) {
   }
   const library = path.join(bundle, manifest.shared_library.path);
   fs.copyFileSync(library, path.join(out, path.basename(library)));
-  const bin = path.join(bundle, 'bin');
-  if (fs.existsSync(bin)) {
-    for (const name of fs.readdirSync(bin)) {
-      fs.copyFileSync(path.join(bin, name), path.join(out, name));
-      if (name === 'rg') fs.chmodSync(path.join(out, name), 0o755);
-    }
+  for (const file of manifest.files) {
+    if (path.posix.dirname(file.path) !== 'bin') continue;
+    const name = path.posix.basename(file.path);
+    fs.copyFileSync(path.join(bundle, 'bin', name), path.join(out, name));
+    if (name === 'rg') fs.chmodSync(path.join(out, name), 0o755);
   }
 }
 console.log(out);

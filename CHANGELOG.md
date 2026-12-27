@@ -12,6 +12,91 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+Upstream main at `2c9cad111`, which has AgentCore 0.24.0. The ABI stays at revision
+39, and the C, Zig, Rust and Python interfaces do not change. The Node package takes
+the calls and types of upstream's Node SDK; see Migration.
+
+### Added
+
+- Node: `session.exportState()` returns a checkpoint with every message, where
+  `exportCheckpoint()` keeps the summary of what a compaction folded.
+
+### Changed
+
+- Node: `session.exportCheckpoint()` returns the checkpoint as bytes,
+  `{ data, checkpointGeneration, digest }`, and `runtime.restoreSession({ checkpoint, ... })`
+  opens a session from them. Both are synchronous. The snapshot directory with its
+  manifest, blobs and lock file is gone, and so is `missingArtifacts` (upstream #1852).
+- Node: `session.abort()` and a stream's `abort()` return the library's status, such
+  as `'OK'` or `'TOO_LATE'`, instead of a Promise (upstream #1853).
+- Node: integers in the library's JSON are numbers. `bigint` is left for what the C
+  ABI passes as `uint64_t` (upstream #1854).
+- Node: images and texts in `run()` and `stream()` are the parts `appendInput()`
+  takes (upstream #1846).
+- Node: `settings` refuses a field it does not have, and takes relative `stateDir`,
+  `sessionsDir` and `logFile` paths. `savedSessionId` implies `persistTranscript`
+  (upstream #1850, #1853).
+- Node: `runtime.describeMcp()` returns the catalog itself instead of a Promise.
+- Node: saved-session calls take the ABI request with its own field names. They still
+  return Promises.
+- Node: a `ToolError` has the name `ToolError` and takes `{ cause }`.
+
+### Fixed
+
+- Node: a tool call that an abort ends tells the model that its outcome is unknown and
+  its effects may have happened, or that it had not started. Before, the model read
+  only that the tool failed (upstream #1820).
+- Node: `abort()` ends a waiting tool call or prompt also after an error has made the
+  Session unusable. Before, such a Run waited for the handler (upstream #1820).
+- Node: an abort while a `requestGate` call is queued ends the Run
+  `aborted`. Before, the Run failed with `CALLBACK_FAILED` and the Session could not be
+  used again.
+
+### Migration
+
+Every entry is about the Node package.
+
+- **Checkpoints.** Write `data` where the snapshot directory was, and pass it to
+  `restoreSession({ checkpoint: data, ...options })`. The large tool results are files
+  beside it that the Host copies itself: from `tool-results/sha256` below
+  `session.describe().artifacts.root` and, when it is not null, `earlier_root`, into the
+  same place below the restored session's `artifacts.root`, before its first run. The
+  README's "Checkpoints" section has the code. `restoreSession` throws a `TypeError` for
+  an option it does not take.
+- **Snapshot directories written by 0.23.0-fork.2.** Restore one from its
+  `checkpoint.bin`, then copy its `blobs/*.blob` files, whose names stay the same:
+
+  ```js
+  const session = runtime.restoreSession({ checkpoint: fs.readFileSync(path.join(snapshot, 'checkpoint.bin')), ...options });
+  fs.cpSync(path.join(snapshot, 'blobs'), path.join(session.describe().artifacts.root, 'tool-results', 'sha256'), { recursive: true });
+  ```
+
+- **Checkpoint limits.** The defaults of `limits` are now `hardBytes` 1 GiB,
+  `maxSectionBytes` 256 MiB and `chunkBytes` 1 MiB. Pass the old 64 MiB, 64 MiB and
+  64 KiB to keep them.
+- **`abort()`.** Use the returned string instead of awaiting `{ status }`, and await the
+  Run's own Promise to learn that it has ended. An unknown reason code throws a
+  `RangeError`.
+- **Numbers.** `result.usage`, `result.modelError`, events, `restoreReport`,
+  `describe()`, `getGoal()`, `describeMcp()` and saved-session results hold numbers where
+  they held `bigint`. `last_modified_ns` is past 2^53, so it is rounded; compare
+  `content_id` to tell versions apart. `runId` in `hasPendingInput` and in `requestGate`
+  is a `bigint`, where it was a number.
+- **Run input.** Write `{ kind: 'text' }` and `{ kind: 'image' }` for parts, and
+  `{ kind: 'skill' }` and `{ kind: 'goal_continuation' }` for tagged input, where it was
+  `type`. The old form throws a `TypeError`.
+- **Saved sessions.** Write request fields as the ABI does: `session_id`,
+  `include_archived`, `expected_content_id`, `dest_dir`, `report_id` and so on. The
+  library refuses the old names with `INVALID_ARGUMENT`.
+- **Limits checked by the library.** A `promptProfile`, `contextBlocks` or image that is
+  too large throws an error with `code` `RESOURCE_LIMIT`, where it was a `RangeError`.
+  `order` in a `promptProfile` entry is a number.
+- **`checkpointOutcome`** is `'none'`, `'budget_exhausted'` or `'resource_limit'`; the
+  library never ends a Run with `'budget_required'`.
+- **TypeScript.** `ToolContext` is `ToolCallContext`, `PromptSection` is
+  `PromptProfileEntry`, `CheckpointExport` is `Checkpoint`, and `CancelResult` is gone in
+  favour of `AbortStatus`.
+
 ## 0.23.0-fork.2 — 2026-12-25
 
 ### Added

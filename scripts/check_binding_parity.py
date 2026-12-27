@@ -30,7 +30,7 @@ NODE_DEFERRALS = {
         "provider": "add_custom describe list probe remove_custom set_default",
         "runtime": "lock_process_spawn unlock_process_spawn",
         "session": "request_background run_shell",
-        "session_control": "reload_hooks export_state export_increment rollback_for_retry set_reasoning_effort set_additional_directories",
+        "session_control": "reload_hooks export_increment rollback_for_retry set_reasoning_effort set_additional_directories",
         "skill": "set_overrides",
         "team": "deliver_message read_inbox take_spawn",
         "teamwork": "interview prepare snapshot start",
@@ -161,7 +161,7 @@ def node_apis(root):
     functions = set(re.findall(r"^export function (\w+)", types, re.M))
     result.update(functions.intersection(re.findall(r"^  (\w+),", exported, re.M),
                                          re.findall(r"^function (\w+)\(", source, re.M)))
-    for interface in ("RunResult", "CheckpointExport", "CheckpointLimits", "ToolContext"):
+    for interface in ("RunResult", "Checkpoint", "CheckpointLimits", "ToolCallContext"):
         body = scoped(types, "export interface " + interface)
         result.update(f"{interface}.{field}" for field in re.findall(r"^  (\w+)\??:", body, re.M))
     for cls in ("Runtime", "Session", "UiRequest", "ToolError"):
@@ -189,7 +189,8 @@ def check(root=ROOT):
     for language, apis in (("node", node_apis(root)), ("python", python_apis(root))):
         source_path = root / ("sdk/node/src/addon.c" if language == "node" else "sdk/python/src/metacodes/_client.py")
         source = source_path.read_text(encoding="utf-8")
-        access = r"g_api->(\w+)->(\w+)\s*\(" if language == "node" else r"\.api\.(\w+)\.contents\.(\w+)\s*\("
+        # A node slot is called, or passed to the function that calls it.
+        access = r"g_api->(\w+)->(\w+)\s*[()]" if language == "node" else r"\.api\.(\w+)\.contents\.(\w+)\s*\("
         calls = {f"{table}.{field}" for table, field in re.findall(access, source)}
         if language == "python":
             calls.update("transcript." + field for field in re.findall(
@@ -208,7 +209,7 @@ def check(root=ROOT):
         local, arrow = ((r"_api_v1 \*(\w+) = g_api->(\w+);", "->") if language == "node" else
                         (r"^ +(\w+) = self\._lib\.api\.(\w+)\.contents$", r"\."))
         for name, table in set(re.findall(local, source, re.M)):
-            calls.update(f"{table}.{field}" for field in re.findall(rf"\b{name}{arrow}(\w+)\(", source))
+            calls.update(f"{table}.{field}" for field in re.findall(rf"\b{name}{arrow}(\w+)" + ("[()]" if language == "node" else r"\("), source))
         manifest = json.loads((root / f"sdk/{language}/abi-coverage.json").read_text(encoding="utf-8"))
         for key in sorted(keys ^ manifest.keys()):
             errors.append(f"{language} {key}: " + ("missing from manifest" if key in keys else "absent from header"))

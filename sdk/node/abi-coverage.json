@@ -173,13 +173,15 @@
   "checkpoint_export_config_v1.reserved0": "Session.exportCheckpoint",
   "checkpoint_export_config_v1.sink": "Session.exportCheckpoint",
   "checkpoint_export_config_v1.struct_size": "Session.exportCheckpoint",
-  "checkpoint_export_result_v1.checkpoint_generation": "CheckpointExport.generation",
-  "checkpoint_export_result_v1.chunk_count": "CheckpointExport.chunkCount",
-  "checkpoint_export_result_v1.digest": "CheckpointExport.digest",
+  "checkpoint_export_result_v1.checkpoint_generation": "Checkpoint.checkpointGeneration",
+  "checkpoint_export_result_v1.chunk_count": {
+    "deferred": "The checkpoint is returned whole."
+  },
+  "checkpoint_export_result_v1.digest": "Checkpoint.digest",
   "checkpoint_export_result_v1.reserved": "Session.exportCheckpoint",
   "checkpoint_export_result_v1.reserved0": "Session.exportCheckpoint",
   "checkpoint_export_result_v1.struct_size": "Session.exportCheckpoint",
-  "checkpoint_export_result_v1.total_bytes": "CheckpointExport.totalBytes",
+  "checkpoint_export_result_v1.total_bytes": "Checkpoint.data",
   "checkpoint_limits_v1.chunk_bytes": "CheckpointLimits.chunkBytes",
   "checkpoint_limits_v1.hard_bytes": "CheckpointLimits.hardBytes",
   "checkpoint_limits_v1.max_blocks_per_message": "CheckpointLimits.maxBlocksPerMessage",
@@ -368,11 +370,11 @@
   "prompt_section_v1.reserved0": "Session.setPromptProfile",
   "prompt_section_v1.struct_size": "Session.setPromptProfile",
   "prompt_section_v1.text": "Session.setPromptProfile",
-  "run_context_v1.job_id": "ToolContext.jobId",
+  "run_context_v1.job_id": "ToolCallContext.jobId",
   "run_context_v1.reserved0": "RuntimeOptions.hostTools",
-  "run_context_v1.run_id": "ToolContext.runId",
+  "run_context_v1.run_id": "ToolCallContext.runId",
   "run_context_v1.session": "RuntimeOptions.hostTools",
-  "run_context_v1.session_id": "ToolContext.sessionId",
+  "run_context_v1.session_id": "ToolCallContext.sessionId",
   "run_context_v1.struct_size": "RuntimeOptions.hostTools",
   "run_input_part_v1.data": "Session.run",
   "run_input_part_v1.kind_code": "Session.run",
@@ -654,9 +656,7 @@
   "session_control.export_increment.arg5": {
     "deferred": "The SDK exposes no host option for this ABI member."
   },
-  "session_control.export_state": {
-    "deferred": "The SDK exposes no host option for this ABI member."
-  },
+  "session_control.export_state": "Session.exportState",
   "session_control.initialize": "SessionOptions.initialGoalJson",
   "session_control.poll_events": "Session.pollEvents",
   "session_control.rollback_for_retry": {

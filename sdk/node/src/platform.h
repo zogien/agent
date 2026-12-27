@@ -35,20 +35,11 @@ static inline int spawn_detached_thread(unsigned(__stdcall *entry)(void *), void
     return 0;
 }
 
-static wchar_t *wide_path(const char *path) {
-    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    if (count <= 0) return NULL;
-    wchar_t *wide = calloc((size_t)count, sizeof(*wide));
-    if (wide && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, count)) {
-        free(wide);
-        wide = NULL;
-    }
-    return wide;
-}
-
 static inline library_t open_library(const char *path, char *error, size_t error_size) {
-    wchar_t *wide = wide_path(path);
-    if (wide == NULL) {
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    wchar_t *wide = count > 0 ? (wchar_t *)calloc((size_t)count, sizeof(wchar_t)) : NULL;
+    if (wide == NULL || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, count)) {
+        free(wide);
         snprintf(error, error_size, "invalid library path %s", path);
         return NULL;
     }
@@ -73,39 +64,11 @@ static int pin_addon(void *address) {
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                               (LPCWSTR)address, &module) != 0;
 }
-typedef HANDLE path_lock_t;
-static int lock_path(const char *path, path_lock_t *out, int *error) {
-    wchar_t *wide = wide_path(path);
-    if (!wide) {
-        *error = (int)ERROR_INVALID_NAME;
-        return -1;
-    }
-    HANDLE handle = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
-    DWORD failure = GetLastError();
-    free(wide);
-    if (handle == INVALID_HANDLE_VALUE) {
-        *error = (int)failure;
-        return failure == ERROR_SHARING_VIOLATION ? 1 : -1;
-    }
-    *out = handle;
-    return 0;
-}
-static void unlock_path(path_lock_t lock, const char *path) {
-    (void)path;
-    CloseHandle(lock);
-}
-
 #else
 
 #include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <time.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 typedef pthread_mutex_t mutex_t;
 typedef pthread_cond_t cond_t;
@@ -180,41 +143,6 @@ static void cond_wait_ms(cond_t *c, mutex_t *m, unsigned ms) {
 static int pin_addon(void *address) {
     Dl_info info;
     return dladdr(address, &info) && dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL) != NULL;
-}
-typedef int path_lock_t;
-static int lock_path(const char *path, path_lock_t *out, int *error) {
-    for (;;) {
-        int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (fd < 0) {
-            if (errno == EINTR) continue;
-            *error = errno;
-            return -1;
-        }
-        int locked;
-        do locked = flock(fd, LOCK_EX | LOCK_NB);
-        while (locked && errno == EINTR);
-        if (locked) {
-            *error = errno;
-            close(fd);
-            return *error == EWOULDBLOCK ? 1 : -1;
-        }
-        struct stat held, named;
-        if (fstat(fd, &held) == 0 && stat(path, &named) == 0) {
-            if (held.st_dev == named.st_dev && held.st_ino == named.st_ino) {
-                *out = fd;
-                return 0;
-            }
-        } else if (errno != ENOENT) {
-            *error = errno;
-            close(fd);
-            return -1;
-        }
-        close(fd);
-    }
-}
-static void unlock_path(path_lock_t lock, const char *path) {
-    unlink(path);
-    close(lock);
 }
 #endif
 
