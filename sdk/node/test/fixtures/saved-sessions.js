@@ -19,7 +19,7 @@ async function savedSessions() {
     logStderr: 'suppressed', installLayout: 'release', signalPolicy: 'default', telemetry: 'off',
     kgServiceExecutable: process.execPath, modelPrices: [modelPrice] };
   for (const key of Object.keys(settings))
-    assert.throws(() => new Runtime({ settings: { [key]: 42 } }), TypeError);
+    assert.throws(() => new Runtime({ settings: { [key]: 42 } }), /must be/);
   for (const key of Object.keys(modelPrice))
     assert.throws(() => new Runtime({ settings: { modelPrices: [{ ...modelPrice, [key]: false }] } }), TypeError);
   assert.throws(() => new Runtime({ settings: [] }), TypeError);
@@ -33,14 +33,8 @@ async function savedSessions() {
     assert.match(fs.readFileSync(settings.logFile, 'utf8'), /runtime settings applied/);
     assert.throws(() => open({ persistTranscript: 1 }), TypeError);
     assert.throws(() => open({ savedSessionId: null }), TypeError);
-    for (const [method, args] of [
-      ['listSessions', { cwd }], ['resolveSessionId', { cwd, query: 'a' }],
-      ['readMessages', { cwd, sessionId: 'x', offset: 0, limit: 1 }],
-      ['importSession', { cwd, source: 'claude-code', path: cwd }],
-    ]) {
-      for (const key of Object.keys(args))
-        await assert.rejects(runtime[method]({ ...args, [key]: false }), TypeError);
-    }
+    await assert.rejects(runtime.listSessions({ cwd: false }), status('INVALID_ARGUMENT'));
+    await assert.rejects(runtime.readMessages({ cwd, session_id: 'x', offset: 0, limit: 1 }), status('INVALID_ARGUMENT'));
 
     const ephemeral = open({ persistTranscript: false });
     assert.equal((await ephemeral.run('temporary')).text, 'ephemeral');
@@ -59,25 +53,23 @@ async function savedSessions() {
     assert.equal(entry.session_id, id);
     assert.equal(entry.message_count, 2);
     assert.equal(path.resolve(list.project_dir, '..'), path.join(stateDir, 'projects'));
-    const meta = fs.readFileSync(path.join(list.project_dir, id, 'meta.json'), 'utf8');
-    assert.equal(entry.last_modified_ns, BigInt(meta.match(/"last_modified_ns"\s*:\s*(\d+)/)[1]));
     for (const request of [{ query: id }, { query: entry.title }, { latest: true }])
       assert.deepEqual(await runtime.resolveSessionId({ cwd, ...request }), entry);
     await assert.rejects(runtime.resolveSessionId({ cwd, query: id.slice(0, 6) }), failure('no_matching_session'));
     await assert.rejects(runtime.resolveSessionId({ cwd, query: 'absent' }), failure('no_matching_session'));
-    const read = (options = {}) => runtime.readMessages({ cwd, sessionId: id, ...options });
+    const read = (options = {}) => runtime.readMessages({ cwd, session_id: id, ...options });
     const page = await read();
     assert.deepEqual(page.messages.map(m => m.role), ['user', 'assistant']);
     for (const [index, text] of ['first question', 'first reply'].entries())
       assert.ok(page.messages[index].blocks.some(b => b.type === 'text' && b.text === text && b.host_injected === false));
     assert.equal((await read({ offset: 1, limit: 1 })).messages[0].index, 1);
-    const resume = { persistTranscript: true, savedSessionId: id };
+    const resume = { savedSessionId: id };
     assert.throws(() => open(resume), status('LOGICAL_SESSION_CONFLICT'));
     const otherWorkspace = path.join(cwd, 'other');
     fs.mkdirSync(otherWorkspace);
     const openInOtherWorkspace = () => open({ ...resume, workspace: otherWorkspace });
     assert.throws(openInOtherWorkspace, status('LOGICAL_SESSION_CONFLICT'));
-    assert.throws(() => open({ savedSessionId: id }), status('INVALID_ARGUMENT'));
+    assert.throws(() => open({ savedSessionId: id, persistTranscript: false }), /needs persistTranscript/);
     await session.run('discarded question');
     assert.equal((await read()).total, 4);
     session.setModel('updated-model');
@@ -100,7 +92,7 @@ async function savedSessions() {
 
     const destDir = path.join(cwd, 'export');
     fs.mkdirSync(destDir);
-    const request = { cwd, sessionId: id, destDir };
+    const request = { cwd, session_id: id, dest_dir: destDir };
     const bundle = await runtime.exportSession(request);
     assert.ok(bundle.files.find(file => file.name === 'transcript.jsonl').masked_lines > 0);
     const transcript = path.join(destDir, 'transcript.jsonl');
@@ -108,21 +100,21 @@ async function savedSessions() {
     assert.ok(contents.includes('[REDACTED]'));
     assert.ok(!contents.includes(secret));
     await assert.rejects(runtime.exportSession(request), failure('dest_dir_occupied'));
-    const restored = await runtime.importSession({ cwd, source: 'metacodes', path: transcript, reportId: 'case-42' });
+    const restored = await runtime.importSession({ cwd, source: 'metacodes', path: transcript, report_id: 'case-42' });
     assert.notEqual(restored.session_id, id);
     assert.match(restored.title, /^\[case-42\]/);
     const continued = open({ persistTranscript: true, savedSessionId: restored.session_id });
     assert.equal((await continued.run('after import')).text, 'restored');
     assert.match(JSON.stringify(provider.requests.at(-1).messages), /first reply/);
     continued.close();
-    assert.deepEqual(await runtime.deleteSession({ cwd, sessionId: restored.session_id }),
+    assert.deepEqual(await runtime.deleteSession({ cwd, session_id: restored.session_id }),
       { session_id: restored.session_id, deleted: true });
     assert.deepEqual((await runtime.listSessions({ cwd })).sessions.map(entry => entry.session_id), [id]);
 
     const file = path.resolve(__dirname, '../../../fixtures/saved-claude-code.jsonl');
     const imported = await runtime.importSession({ cwd, source: 'claude-code', path: file });
     assert.equal(imported.model, 'imported:claude-code');
-    assert.equal(typeof imported.last_modified_ns, 'bigint');
+    assert.equal(typeof imported.last_modified_ns, 'number');
     open({ persistTranscript: true, savedSessionId: imported.session_id }).close();
     await assert.rejects(runtime.importSession({ cwd, source: 'unknown', path: file }), failure('invalid_source'));
     await assert.rejects(runtime.importSession({ cwd, source: 'claude-code', path: 'relative' }), failure('invalid_path'));

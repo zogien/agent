@@ -26,6 +26,27 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 `attempts`. It is `null` on any other stop. The SDK attaches no meaning to
 `code`; whether it means "add funds" is yours to decide.
 
+`result.runId` is the id tool handlers see as `context.runId`.
+`result.durableUsageBytes` is the size of the session's durable state after the
+Run (`0n` when an abort ended the Run before it started), and
+`result.compactionRecommended` says that it reached the soft limit.
+When `stopReason` is `'checkpoint_budget_exhausted'` or
+`'checkpoint_resource_limit'`, `result.checkpointOutcome` (`'budget_exhausted'`
+or `'resource_limit'`, otherwise `'none'`) and `result.requiredCheckpointBytes`
+say what did not fit.
+
+Values that are `uint64_t` in the C ABI, such as Run ids and these two sizes, are
+`bigint`. `JSON.stringify` throws on a `bigint`, so give it a replacer to store a
+result:
+
+```js
+JSON.stringify(result, (key, value) => (typeof value === 'bigint' ? String(value) : value));
+```
+
+Events, `result.usage`, `result.modelError`, `describe()`, `getGoal()`,
+`describeMcp()` and the saved-session results are JSON from the library, so the
+integers in them are numbers: `BigInt(result.modelError.run_id) === result.runId`.
+
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `baseUrl` is the full endpoint; empty means the
@@ -51,7 +72,8 @@ The default tools are `Read`, `Glob` and `Grep`. Pass `tools: ['Read']` for a re
 Supply an absolute state directory in `settings.stateDir`, or set
 `METACODES_HOME` before creating the Runtime. Settings apply process-wide.
 Pass them on the first Runtime. Later Runtimes can omit them or pass equal
-settings. Different settings raise `AgentCoreError` with code `INVALID_ARGUMENT`.
+settings. Different settings raise `AgentCoreError` with code `INVALID_ARGUMENT`,
+and a field `settings` does not have throws a `TypeError`.
 `settings.sessionsDir`, or `new Runtime({ sessionsDir })`, keeps saved sessions
 apart from the state directory; `settings.writerProduct` names the product
 recorded in each saved session.
@@ -68,7 +90,7 @@ async function continueConversation(cwd, stateDir, model) {
 
     const { sessions } = await runtime.listSessions({ cwd });
     const saved = sessions.find(entry => entry.session_id === id);
-    const next = runtime.session(model, { ...options, savedSessionId: saved.session_id });
+    const next = runtime.session(model, { workspace: cwd, savedSessionId: saved.session_id });
     return await next.run('What was the milestone?');
   } finally {
     runtime.close();
@@ -76,33 +98,39 @@ async function continueConversation(cwd, stateDir, model) {
 }
 ```
 
-Use an absolute existing directory for `cwd`. `resolveSessionId({ cwd, query })`
-takes a whole ID or an exact title. `readMessages({ cwd, sessionId, offset, limit })` returns
-a page of messages, including each text block's `host_injected` flag. The
-default page starts at offset 0 and holds up to 100 messages.
-`importSession({ cwd, source, path })` reads an absolute file path and returns
-an entry you can reopen. Results preserve the wire keys. `last_modified_ns` is
-a `bigint`. Structured refusals expose their wire error on `error.failure.error`.
+`savedSessionId` opens that session under its own id and saves later runs to it; it
+implies `persistTranscript`. The model and every other option come from the new
+`session()` call. An id with no saved session for `workspace` throws with code
+`INVALID_ARGUMENT`, and one that is open anywhere with `LOGICAL_SESSION_CONFLICT`.
 
-`exportSession({ cwd, sessionId, destDir })` writes masked session files to
-an existing absolute directory. The result lists each file's size and masked-line
-count. Import its `transcript.jsonl` with `source: 'metacodes'` and an optional
-`reportId` to create a new session. Close a session before calling
-`deleteSession({ cwd, sessionId, expectedContentId })`; the optional
-`expectedContentId` refuses the delete when the session changed since
-`readMessages` or `describe().transcript` reported that `content_id`.
+The calls below run on a worker thread and return Promises. Each takes the
+request of the `transcript` table in
+[AGENTCORE_BINARY_ABI.md](https://github.com/zogien/agent/blob/main/doc/AGENTCORE_BINARY_ABI.md)
+with its field names, and resolves to its result. A refusal's wire error is on
+`error.refusal` and `error.failure`.
 
-`listSessions` also takes `query`, `includeArchived` and the other filters of the
-ABI request, and `resolveSessionId({ cwd, latest: true })` finds the newest session.
-`renameSession({ cwd, sessionId, customTitle })` and
-`setArchived({ cwd, sessionId, archived })` change a saved session no process
-holds; an open one takes `session.renameSession(title)`.
-`migrateSessions({ sourceStateDir, dryRun })` copies the sessions of another state
-directory. `sessionOccupancy({ cwd, sessionIds })` reports who holds a session,
-`requestHandoff({ cwd, sessionId, action: 'request' })` asks the holder to let go,
-and the holder answers through `session.handoff({ action: 'poll', … })`.
-`describeDirectories()` names the shared sessions directory. The request and
-result fields are in [AGENTCORE_BINARY_ABI.md](https://github.com/zogien/agent/blob/main/doc/AGENTCORE_BINARY_ABI.md).
+- `listSessions({ cwd })` also takes `query`, `include_archived` and the other
+  filters. `cwd` is an absolute existing directory.
+- `resolveSessionId({ cwd, query })` takes a whole ID or an exact title, and
+  `{ cwd, latest: true }` finds the newest session.
+- `readMessages({ cwd, session_id, offset, limit })` returns a page of messages,
+  by default the first 100. It also reads a session that is open.
+- `exportSession({ cwd, session_id, dest_dir })` writes masked session files to an
+  existing absolute directory. Import its `transcript.jsonl` with
+  `importSession({ cwd, source: 'metacodes', path, report_id })` to create a new
+  session; `report_id` is optional, and `importProgress({ copy_id })` follows an
+  import that was given a `copy_id`.
+- `deleteSession({ cwd, session_id, expected_content_id })` deletes a session that
+  is closed. The optional `expected_content_id` refuses the delete when the session
+  changed since `readMessages` or `describe().transcript` reported that `content_id`.
+- `renameSession({ cwd, session_id, custom_title })` and
+  `setArchived({ cwd, session_id, archived })` change a saved session no process
+  holds; an open one takes `session.renameSession(title)`.
+- `migrateSessions({ source_state_dir, dry_run })` copies the sessions of another
+  state directory, and `describeDirectories()` names the shared sessions directory.
+- `sessionOccupancy({ cwd, session_ids })` reports who holds a session,
+  `requestHandoff({ cwd, session_id, action: 'request' })` asks the holder to let go,
+  and the holder answers through `session.handoff({ action: 'poll', … })`.
 
 Create a persisted Session with `autoTitle: true` to have it titled after its
 first answer; `extendedEvents` delivers `session_title_updated`. `syncGate: true`
@@ -115,23 +143,25 @@ Pass a section edit list as `promptProfile` when creating a Session. Each edit
 names an `id` and an `op`. Use `add` for a new `host:<name>` section with
 `text` and a signed `order`, `replace` for a built-in section's text, or
 `remove` for a removable section. Set `interpolate: true` to expand
-`{{model}}`, `{{workspace_root}}` and `{{platform}}`. A profile admits 64
-sections, 64 KiB of UTF-8 text per section and 256 KiB of text in total.
+`{{model}}`, `{{workspace_root}}` and `{{platform}}`. A profile the library
+refuses throws with code `INVALID_ARGUMENT` or `RESOURCE_LIMIT` and changes nothing.
+The sections and the limits are in
+[doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#system-prompt-profiles-and-context-blocks).
 
 ```js
 session.setPromptProfile([{ op: 'replace', id: 'metacodes:identity', text: 'You are a shopkeeper.' }]);
 session.updatePermissionRules({ allow: ['Read'], ask: ['Write'], deny: ['Bash'] });
 await session.run([
-  { type: 'text', text: 'Describe this image.' },
-  { type: 'image', mediaType: 'image/png', data: pngBytes.toString('base64') },
+  { kind: 'text', text: 'Describe this image.' },
+  { kind: 'image', mediaType: 'image/png', data: pngBytes.toString('base64') },
 ]);
 ```
 
 Both setters require an idle Session. The next Run uses the new profile and
 rules. A checkpoint preserves the profile. Pass `null` to `setPromptProfile`
 to restore the kernel prompt. Each rules update replaces all three lists.
-`run` and `stream` accept 1–64 ordered parts. Image data uses standard base64
-with a limit of 5,000,000 encoded bytes per image.
+`run` and `stream` accept 1–64 ordered parts, the ones `appendInput()` takes. Image
+data uses standard base64 with a limit of 5,000,000 encoded bytes per image.
 
 Creation and restore both accept these host options.
 
@@ -202,13 +232,14 @@ const runtime = new Runtime({ tools: ['Read'], hostTools: [lookupOrder] });
 ```
 
 Handlers may be async. A thrown error or rejected promise is returned to the
-model as an ordinary tool error, and the run goes on. So is a result
+model as an ordinary tool error, `Name: message`, and the run goes on. So is a result
 `JSON.stringify` cannot encode, such as a BigInt, a cycle or a function. An
 `onUiRequest` answer that cannot be encoded is not answered: the run's promise
 rejects with that error.
 
 Import `ToolError`, `HOST_FAILED`, `HOST_REJECTED` and `UI_CANCELLED` alongside
-`Runtime`. Use `throw new ToolError(text)` to report `HOST_FAILED` or
+`Runtime`. Use `throw new ToolError(text)`, which also takes `{ cause }`, to report
+`HOST_FAILED` or
 `throw new ToolError(text, HOST_REJECTED)` to report a rejection.
 These are the two accepted tool statuses. Both pass the supplied UTF-8 detail
 to AgentCore, which reports code `other` to the model. Ordinary errors retain
@@ -287,15 +318,30 @@ every event of a Run arrives before its promise settles. `result.text` is the
 final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
 `session.abort()` stops the active run; a stream's `abort()` stops only the run
-that stream started, as described under host tools below. A run starts natively
-at the next turn of the event loop, so an abort in the same synchronous code as
-`run()` or `stream()` ends it `aborted` before it starts: it has no events (no
-`run_state`), `turns` is 0 and `transcriptOutcome` is `none`. An abort that
-arrives later but before the run's first request still ends it `aborted`
-without a request, after its `run_state` `starting` event.
+that stream started and does nothing once that run has ended or when the
+session refused to start it. Both return the library's status for that run
+(`session.abort()` between runs asks about the latest one): `'OK'` when the run
+is stopping, `'TOO_LATE'` when it has ended and no run came after it,
+`'STALE_RUN'` when a later run came or the library never saw it, and
+`'INVALID_STATE'` when the session is closed or an error has made it unusable;
+`'BUSY'` and `'SESSION_HANDOFF_IN_PROGRESS'` name what else the session is doing
+between runs. Both take a reason, `ABORT_USER_REQUEST` (the default) or
+`ABORT_TIMEOUT` for a host deadline; another number throws a `RangeError`, and
+anything else, such as the event of a listener, counts as no reason. The first
+reason given for a run stays. A run starts natively at the next turn of the
+event loop, so an abort in the same synchronous code as `run()` or `stream()`
+ends it `aborted` before it starts: it has no events (no `run_state`), `turns`
+is 0 and `transcriptOutcome` is `none`. An abort that arrives later but before
+the run's first request still ends it `aborted` without a request. An abort does
+not wait for the run's tool handlers or for `onUiRequest`: a tool call without an
+answer fails with a text that says its outcome is unknown, a prompt is cancelled,
+and a handler that has not been called yet is not called. The handler itself keeps
+running until it acts on its `signal`, and what it returns or throws after the
+abort is ignored. Terminating a Node Worker detaches its callbacks and lets native
+cleanup finish on the running thread.
 `session.submit(text, { inputId: 42 })`
 adds user input and returns its acceptance sequence. The `input_adopted`
-event carries `input_id: 42n`. IDs are nonzero unsigned 64-bit integers and
+event carries `input_id: 42`. IDs are nonzero unsigned 64-bit integers and
 must be unique within the Run. Omitting `inputId` assigns 1 for the first
 input or one more than the largest accepted ID. A new Run can reuse 42.
 `session.updateCredential(apiKey)` replaces the provider key in place,
@@ -352,7 +398,7 @@ const session = runtime.session('…', {
 });
 ```
 
-## Run context, cancellation and checkpoints
+## Run context
 
 `timeContext` defaults to `'system'` on both `run` and `stream`. Use
 `{ timeContext: 'utc_offset', utcOffsetMinutes: 345 }` for UTC+05:45, or
@@ -368,11 +414,6 @@ Pass `{ runId: 5n }` to `run` or `stream` to assign an ID. IDs are positive
 unsigned 64-bit integers and increase within the Session. The next automatic
 ID after 5 is 6. Both the tool context and the result expose the assigned ID.
 
-Each result carries `checkpointOutcome` (`none`, `budget_required`,
-`budget_exhausted` or `resource_limit`), `durableUsageBytes`,
-`requiredCheckpointBytes` and `compactionRecommended`. The recommendation
-becomes true when durable usage reaches the Session's soft budget.
-
 A host tool receives `handler(args, { sessionId, runId, jobId, callId, signal })`.
 `jobId` is `null` on the Run's own path. A background sub-agent's call carries
 the ID `listJobs()` reports for its job, and the `runId` of the Run that started
@@ -380,64 +421,76 @@ the job, which may have returned. It needs the Session's
 `backgroundHostTools: true` (the default) and is independent of the active Run:
 aborting that Run leaves the call alone, and its `timeoutMs` fails only the call
 even with `abortOnTimeout`.
-Forward the signal to cancellable work. `await stream.abort()` targets that
-stream's Run. `await session.abort()` targets the current Run. Both accept
-an optional ABI reason code, defaulting to the exported `ABORT_USER_REQUEST`.
-Pass `ABORT_TIMEOUT` for a host deadline. Both reasons yield `aborted`. The returned
-`status` is `cancelled` after an aborted terminal result, `already_finished`
-when the Run has finished, or `failed` with a diagnostic. If a handler never
-returns, cancelling releases the native waiter. Terminating a Node Worker
-detaches its callbacks and lets native cleanup finish on the running thread.
+Forward the signal to cancellable work.
 
-Protocol 64-bit integers, including Run IDs, token counts, byte counts and
-permission generations, are JavaScript `bigint`. Turn counts and tool counts
-are numbers. Use a JSON replacer that converts bigints to decimal strings when
-logging a complete event or session description.
+## Checkpoints
+
+A checkpoint is a session as bytes: the conversation, the model, the prompt profile,
+the goal and the answers given for the session. Keep it wherever your program keeps
+its data and restore it later, also in another process:
 
 ```js
-const { missingArtifacts } = await session.exportCheckpoint(snapshotDirectory);
-const restored = await otherRuntime.restoreSession(snapshotDirectory, {
-  workspace: freshWorkspace, provider: 'anthropic', apiKey,
-});
-const next = await restored.run('Continue');
+const { data, checkpointGeneration, digest } = session.exportState();
+session.close();
+
+const restored = runtime.restoreSession({ checkpoint: data, workspace: '.', apiKey, onUiRequest });
+await restored.run('Where were we?');
 ```
 
-Export also returns `generation`, `totalBytes`, `chunkCount` and `digest`.
-The lowercase hexadecimal digest is SHA-256 of the checkpoint payload up to
-its final 32 bytes, which store the digest itself.
+`exportState()` keeps every message; `exportCheckpoint()` keeps what the model
+still sees, so messages a compaction folded are left with their summary only.
+`digest` is the SHA-256 the library computed, in hex, and `checkpointGeneration`,
+a `bigint`, counts the session's exports. Both throw `BUSY` during a run. The bytes
+are opaque, and only the library reads them. They hold the conversation as it is, a
+secret someone typed included, but not the session's API key.
 
-Export an idle Session to a new directory with an existing parent. The v1
-directory contains `manifest.json`, `checkpoint.bin` and `blobs/<sha256>.blob`.
-It captures committed artifacts for this logical Session, including any retained
-from earlier turns, from the directories `describe().artifacts` reports; restore
-installs them into the restored Session's `artifacts.root`. `missingArtifacts`
-lists the `sha256:` artifact IDs that the
-checkpoint references but the Session store no longer holds; after restore,
-`ReadArtifact` reports those as not found. An export or restore holds an
-operating-system lock beside its target. Another live writer is refused, and a
-writer that exited without releasing it does not block a retry. Transfer the
-whole directory. Restore checks file sizes and
-digests, uses the supplied host options and resumes after the checkpoint's last
-Run ID. Register any host tools on the receiving Runtime. The restore report
-is available as `restored.restoreReport`. Artifact storage allows up to
-128 MiB per blob and 1 GiB of blobs per Session.
+`restoreSession()` takes the options of `runtime.session()` except those the
+checkpoint answers itself, such as the model, the prompt profile and the session id,
+and those about saving (`persistTranscript`, `autoTitle` and `syncGate`): a restored
+session does not save its conversation. It keeps its session id, so close the original
+first, or the same runtime answers `LOGICAL_SESSION_CONFLICT`. Register its host tools
+on the new Runtime. `restored.restoreReport` tells what became of the old session's
+grants: `health` is `'degraded'` when some no longer apply. Data that is not a whole
+checkpoint throws with a `CHECKPOINT_*` code.
 
-Pass `{ limits }` to `exportCheckpoint` or include `limits` in the
-`restoreSession` options to set the codec limits for that operation.
-Each omitted field uses its default, independently of `durableBudget`.
+A checkpoint does not contain the large tool results the session moved to files. They
+are in `tool-results/sha256` below the directories `describe().artifacts` names: `root`
+and, when it is not null, `earlier_root`. Copy those files with the checkpoint, and into
+the restored session's `artifacts.root` before its first run; without them the model can
+no longer read those results. On macOS and Linux the library refuses a store that other
+users can open, so create it with mode `0o700`; a copy keeps the files' own `0o600`:
+
+```js
+const { root, earlier_root } = session.describe().artifacts;
+for (const from of [earlier_root, root].filter(Boolean).map((dir) => path.join(dir, 'tool-results', 'sha256')))
+  if (fs.existsSync(from)) fs.cpSync(from, keptFiles, { recursive: true });
+
+// after restoreSession()
+const store = path.join(restored.describe().artifacts.root, 'tool-results', 'sha256');
+if (fs.existsSync(keptFiles)) {
+  fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+  fs.cpSync(keptFiles, store, { recursive: true });
+}
+```
+
+`exportCheckpoint({ limits })`, `exportState({ limits })` and `limits` among the
+`restoreSession` options set the codec limits for that operation. Each omitted field
+uses its default, independently of `durableBudget`.
 
 | Field | Default |
 | --- | ---: |
-| `hardBytes` | 64 MiB |
-| `maxSectionBytes` | 64 MiB |
+| `hardBytes` | 1 GiB |
+| `maxSectionBytes` | 256 MiB |
 | `maxStringBytes` | 16 MiB |
 | `maxMessages` | 1,000,000 |
 | `maxBlocksPerMessage` | 4,096 |
-| `chunkBytes` | 64 KiB |
+| `chunkBytes` | 1 MiB |
 
-Supply byte sizes in bytes. The first five fields accept unsigned bigints or
-safe integers. `chunkBytes` takes an unsigned 32-bit number. AgentCore
-allows up to 1 GiB for `hardBytes` and 1 MiB for `chunkBytes`.
+The first five fields accept unsigned bigints or safe integers. `chunkBytes` takes an
+unsigned 32-bit number. The defaults of `hardBytes` and `chunkBytes` are the most
+AgentCore allows.
+
+## Packaged files
 
 Glob and Grep use the packaged ripgrep before searching `PATH`. Set `RG_BIN` to choose a different executable.
 
@@ -466,7 +519,7 @@ try {
 }
 ```
 
-For streaming, pass `{ type: 'skill', ...input }` to `session.stream()`.
+For streaming, pass `{ kind: 'skill', ...input }` to `session.stream()`.
 An idle Session can replace its catalog and grants together with `bindPolicy`.
 After release the Session retains its binding. Use `bindPolicy(null, grants)`
 to update grants against the retained catalog. Resolving a new catalog requires
@@ -484,11 +537,11 @@ session.updateGoal({ tokenBudget: 20000n, action: 'pause' });
 ```
 
 `getGoal()` and `describe().goal` return the current goal or `null`.
-Budgets, token usage and millisecond timestamps and durations are `bigint`.
+`setGoal` and `updateGoal` take the budget as a `bigint` or a safe integer.
 A zero budget removes the cap. An update can replace the objective, change the
 budget and apply one action (`pause`, `activate`, `block` or `complete`)
 atomically. An active goal can also be continued with
-`session.stream({ type: 'goal_continuation' })`. The runtime supplies the
+`session.stream({ kind: 'goal_continuation' })`. The runtime supplies the
 input, accounts for usage and preserves the goal across checkpoint restore.
 Use `clearGoal()` to remove it.
 
@@ -506,7 +559,7 @@ const runtime = new Runtime({
 });
 try {
   await runtime.refreshMcp();
-  const catalog = await runtime.describeMcp();
+  const catalog = runtime.describeMcp();
   const tool = catalog.tools.find(entry => entry.canonical_name === 'lookup');
   if (!tool) throw new Error('lookup unavailable');
   const session = runtime.session(model, { workspace, mcpSelection: [

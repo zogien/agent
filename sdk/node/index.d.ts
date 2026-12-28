@@ -1,6 +1,8 @@
 // Type declarations for the `metacodes` Node package (index.js).
 
 export const ABI_REVISION: number;
+export const ABORT_USER_REQUEST: 1;
+export const ABORT_TIMEOUT: 2;
 export const PERMISSION_MODE_NAMES: Readonly<Record<number, string>>;
 export function permissionModeCode(name: string): number | null;
 export const BUILTIN_TOOLS: readonly string[];
@@ -19,8 +21,8 @@ export interface SessionTitleUpdated {
   display_label: string;
   title_source: 'user' | 'auto' | 'guess';
   usage?: {
-    input_tokens: bigint;
-    output_tokens: bigint;
+    input_tokens: number;
+    output_tokens: number;
     cost_usd: number;
   };
 }
@@ -45,7 +47,7 @@ export type TeamworkChange =
   | { kind: 'phase'; from: string; to: string };
 export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaType: string; data: string };
 
-export interface ToolContext {
+export interface ToolCallContext {
   sessionId: string;
   /** The Run that made the call; for a background sub-agent, the Run that started its job. */
   runId: bigint;
@@ -55,15 +57,13 @@ export interface ToolContext {
   signal: AbortSignal;
 }
 
-export type CancelResult = { status: 'cancelled' | 'already_finished' } | { status: 'failed'; diagnostic: string };
-
 export interface Tool<Args = Record<string, unknown>> {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
   timeoutMs?: number;
   abortOnTimeout?: boolean;
-  handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
+  handler: (args: Args, context: ToolCallContext) => unknown | Promise<unknown>;
 }
 
 export function tool<Args = Record<string, unknown>>(spec: {
@@ -72,12 +72,12 @@ export function tool<Args = Record<string, unknown>>(spec: {
   inputSchema?: Record<string, unknown>;
   timeoutMs?: number;
   abortOnTimeout?: boolean;
-  handler: (args: Args, context: ToolContext) => unknown | Promise<unknown>;
+  handler: (args: Args, context: ToolCallContext) => unknown | Promise<unknown>;
 }): Tool<Args>;
 
 export interface StreamTool<Args = Record<string, unknown>> extends Omit<Tool<Args>, 'handler'> {
   mediaType: 'text_utf8' | 'json' | 'binary';
-  handler(args: Args, context: ToolContext, sink: { write(chunk: Buffer | string): Promise<void> }): void | Promise<void>;
+  handler(args: Args, context: ToolCallContext, sink: { write(chunk: Buffer | string): Promise<void> }): void | Promise<void>;
 }
 
 export function streamTool<Args = Record<string, unknown>>(
@@ -85,18 +85,16 @@ export function streamTool<Args = Record<string, unknown>>(
 ): StreamTool<Args>;
 
 export const HOST_FAILED: 1;
-export const ABORT_USER_REQUEST: 1;
-export const ABORT_TIMEOUT: 2;
 export const HOST_REJECTED: 2;
 export const UI_CANCELLED: 3;
 export const UI_UNRENDERABLE: 4;
 
 export class ToolError extends Error {
-  constructor(text: string, status?: typeof HOST_FAILED | typeof HOST_REJECTED);
+  constructor(message?: string, options?: { cause?: unknown } | typeof HOST_FAILED | typeof HOST_REJECTED);
   readonly status: typeof HOST_FAILED | typeof HOST_REJECTED;
 }
 
-type UiAnswer = object | typeof UI_CANCELLED | typeof UI_UNRENDERABLE | null | undefined;
+export type UiAnswer = object | typeof UI_CANCELLED | typeof UI_UNRENDERABLE | null | undefined;
 
 export class UiRequest {
   readonly signal: AbortSignal;
@@ -119,7 +117,7 @@ export class UiRequest {
  * safe to display: redacted and bounded.
  */
 export interface ModelError {
-  run_id: bigint;
+  run_id: number;
   category:
     | 'authentication' | 'permission' | 'payment_required' | 'not_found' | 'invalid_request'
     | 'context_window' | 'rate_limited' | 'overloaded' | 'server_error' | 'timeout'
@@ -130,26 +128,27 @@ export interface ModelError {
   http_status: number | null;
   request_id: string | null;
   retry: 'retryable' | 'not_retryable' | 'unknown';
-  retry_after_ms: bigint | null;
+  retry_after_ms: number | null;
   attempts: number;
   truncated: boolean;
+}
+
+export interface ContextBlock {
+  label: string;
+  text: string;
 }
 
 export interface RunResult {
   runId: bigint;
   text: string;
   stopReason: string;
-  checkpointOutcome: 'none' | 'budget_required' | 'budget_exhausted' | 'resource_limit';
-  durableUsageBytes: bigint;
-  requiredCheckpointBytes: bigint;
-  compactionRecommended: boolean;
   turns: number;
   toolCalls: number;
   usage: {
-    input_tokens: bigint;
-    output_tokens: bigint;
-    cache_read_input_tokens: bigint;
-    cache_creation_input_tokens: bigint;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_input_tokens: number;
+    cache_creation_input_tokens: number;
   };
   segments: { disposition: string; group: number; text: string }[];
   inputAccepted: number;
@@ -160,6 +159,10 @@ export interface RunResult {
   transcriptError:
     | 'permission_denied' | 'no_space' | 'path_not_found'
     | 'path_too_long' | 'lock_busy' | 'out_of_memory' | 'io_error' | null;
+  checkpointOutcome: 'none' | 'budget_exhausted' | 'resource_limit';
+  compactionRecommended: boolean;
+  durableUsageBytes: bigint;
+  requiredCheckpointBytes: bigint;
 }
 
 export class AgentCoreError extends Error {
@@ -167,15 +170,13 @@ export class AgentCoreError extends Error {
   readonly status: number;
   readonly diagnostic: string;
   readonly failure?: { error: string; [key: string]: unknown };
+  readonly refusal?: { error: string; [key: string]: unknown };
 }
 
-export type PromptSection = {
-  op: 'add' | 'replace' | 'remove';
-  id: string;
-  text?: string;
-  order?: number | bigint;
-  interpolate?: boolean;
-};
+export type PromptProfileEntry =
+  | { op: 'add'; id: string; text: string; order?: number; interpolate?: boolean }
+  | { op: 'replace'; id: string; text: string; order?: 0; interpolate?: boolean }
+  | { op: 'remove'; id: string; text?: ''; order?: 0; interpolate?: false };
 
 export interface SkillInvocation {
   skillId: string;
@@ -183,10 +184,7 @@ export interface SkillInvocation {
   values?: readonly string[];
 }
 
-export type RunInput = string | ({ type: 'skill' } & SkillInvocation) | { type: 'goal_continuation' } | readonly (
-  | { type: 'text'; text: string }
-  | { type: 'image'; mediaType: string; data: string }
-)[];
+export type RunInput = string | readonly InputPart[] | ({ kind: 'skill' } & SkillInvocation) | { kind: 'goal_continuation' } | { kind: 'continue_history' };
 
 export interface DurableBudget {
   hardBytes: number | bigint;
@@ -204,7 +202,12 @@ export interface CompactResult {
   outcome: 'compacted' | 'no_change' | 'degraded' | 'aborted';
   beforeContextTokens: bigint;
   afterContextTokens: bigint;
-  usage: RunResult['usage'];
+  usage: {
+    input_tokens: bigint;
+    output_tokens: bigint;
+    cache_read_input_tokens: bigint;
+    cache_creation_input_tokens: bigint;
+  };
 }
 
 export interface ModelCapability {
@@ -226,10 +229,6 @@ export interface SessionOptions {
   team?: TeamConfig;
   skillCatalog?: SkillCatalog;
   skillPolicy?: readonly string[];
-  promptProfile?: readonly PromptSection[] | null;
-  persistTranscript?: boolean;
-  savedSessionId?: string;
-  modelCapabilities?: readonly { model: string; imageInput?: boolean; maxInputTokens?: number; maxTokens?: number }[];
   durableBudget?: DurableBudget;
   runJournalMode?: 'ephemeral' | 'durable_workspace';
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
@@ -239,6 +238,8 @@ export interface SessionOptions {
   workspace?: string;
   workspaceHome?: string;
   newSessionId?: string;
+  /** Opens this saved session of `workspace` instead of a fresh one; implies `persistTranscript`. */
+  savedSessionId?: string;
   initialGoalJson?: string;
   persistTranscript?: boolean;
   autoTitle?: boolean;
@@ -246,7 +247,7 @@ export interface SessionOptions {
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   backgroundHostTools?: boolean;
-  hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
+  hasPendingInput?: (run: { sessionId: string; runId: bigint }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
   shell?: 'disabled' | 'sandboxed' | 'unrestricted';
@@ -255,11 +256,34 @@ export interface SessionOptions {
   ask?: string[];
   deny?: string[];
   modelCapabilities?: readonly ModelCapability[];
+  /** Edits to the named sections of the system prompt, in order. */
+  promptProfile?: readonly PromptProfileEntry[] | null;
   webSearch?: WebSearchBackend;
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
   uiTimeoutMs?: number;
 }
+
+export interface Checkpoint {
+  data: Uint8Array;
+  checkpointGeneration: bigint;
+  /** SHA-256 of the checkpoint, in hex. */
+  digest: string;
+}
+
+/** What `runtime.session()` takes, without what the checkpoint itself holds. */
+export type RestoreOptions = Pick<SessionOptions,
+  | 'provider' | 'apiKey' | 'baseUrl' | 'workspace' | 'workspaceHome'
+  | 'diagnosticEvents' | 'extendedEvents' | 'backgroundHostTools' | 'hasPendingInput' | 'tools' | 'permissionMode'
+  | 'shell' | 'openaiProtocol' | 'allow' | 'ask' | 'deny' | 'modelCapabilities' | 'webSearch' | 'onEvent' | 'onUiRequest'
+  | 'uiTimeoutMs' | 'durableBudget' | 'runJournalMode' | 'mcpSelection' | 'team' | 'skillCatalog' | 'skillPolicy'
+> & { checkpoint: Uint8Array; limits?: CheckpointLimits };
+
+export type RestoreReport = Record<string, unknown> & {
+  health: 'complete' | 'degraded';
+  session_id: string;
+  checkpoint_generation: number;
+};
 
 export interface RunConstraints {
   policy?: Record<string, unknown> | null;
@@ -271,7 +295,7 @@ export interface RunConstraints {
 
 export interface RequestBound {
   sessionId: string;
-  runId: number;
+  runId: bigint;
   maxInputTokens: bigint;
   maxOutputTokens: bigint;
 }
@@ -282,16 +306,19 @@ export interface RunOptions {
   runId?: number | bigint;
   timeContext?: 'system' | 'utc_offset' | 'off';
   utcOffsetMinutes?: number;
-  contextBlocks?: readonly { label: string; text: string }[];
+  contextBlocks?: readonly ContextBlock[];
   maxTurns?: number;
   /** Revision 28: re-issues after a broken-off stream, beyond each request's own one (#461), 0 to 8 (default 0). */
   streamRetryBudget?: number;
   onEvent?: (event: AgentEvent) => void;
 }
 
+export type AbortReason = typeof ABORT_USER_REQUEST | typeof ABORT_TIMEOUT;
+export type AbortStatus = 'OK' | 'STALE_RUN' | 'TOO_LATE' | 'INVALID_STATE' | 'BUSY' | 'SESSION_HANDOFF_IN_PROGRESS';
+
 export interface EventStream extends AsyncIterable<AgentEvent> {
   result: Promise<RunResult>;
-  abort(reason?: number): Promise<CancelResult>;
+  abort(reason?: AbortReason | object): AbortStatus;
 }
 
 export interface SessionDescription extends Record<string, unknown> {
@@ -304,12 +331,12 @@ export interface SessionDescription extends Record<string, unknown> {
   max_tokens?: number;
   per_result_bytes?: number;
   per_turn_bytes?: number;
-  last_run_id: bigint;
-  last_compact_id: bigint;
-  checkpoint_generation: bigint;
-  policy_generation: bigint;
-  catalog_generation: bigint;
-  conversation: { message_count: bigint; compact_boundary: bigint };
+  last_run_id: number;
+  last_compact_id: number;
+  checkpoint_generation: number;
+  policy_generation: number;
+  catalog_generation: number;
+  conversation: { message_count: number; compact_boundary: number };
   artifacts?: { root: string | null; earlier_root: string | null };
 }
 
@@ -322,27 +349,14 @@ export interface CheckpointLimits {
   chunkBytes?: number;
 }
 
-export interface CheckpointExport {
-  generation: bigint;
-  totalBytes: bigint;
-  chunkCount: bigint;
-  digest: string;
-  missingArtifacts: string[];
-}
-
-export interface RestoreReport extends Record<string, unknown> {
-  session_id: string;
-  checkpoint_generation: bigint;
-  policy_generation: bigint;
-  catalog_generation: bigint;
-}
-
 export class Session {
   updateMcpSelection(selectors: readonly McpSelector[]): void;
   describeTeam(): TeamDescription | null;
   pollTeam(): string | null;
+  /** The library's report on a session `restoreSession()` made; null for any other. */
   readonly restoreReport: RestoreReport | null;
-  exportCheckpoint(directory: string, options?: { limits?: CheckpointLimits }): Promise<CheckpointExport>;
+  exportCheckpoint(options?: { limits?: CheckpointLimits }): Checkpoint;
+  exportState(options?: { limits?: CheckpointLimits }): Checkpoint;
   readonly runtime: Runtime;
   model: string;
   run(prompt: RunInput, options?: RunOptions): Promise<RunResult>;
@@ -350,17 +364,18 @@ export class Session {
   continueGoal(options?: RunOptions): Promise<RunResult>;
   bindPolicy(catalog: SkillCatalog | null, grantedSkillIds: readonly string[]): void;
   getGoal(): Goal | null;
-  setGoal(objective: string, tokenBudget?: bigint): void;
-  updateGoal(changes: { objective?: string; tokenBudget?: bigint; action?: 'pause' | 'activate' | 'complete' | 'block' }): void;
+  setGoal(objective: string, tokenBudget?: number | bigint): void;
+  updateGoal(changes: { objective?: string; tokenBudget?: number | bigint; action?: 'pause' | 'activate' | 'complete' | 'block' }): void;
   clearGoal(): void;
   stream(prompt: RunInput, options?: Omit<RunOptions, 'onEvent'>): EventStream;
-  abort(reason?: number): Promise<CancelResult>;
+  abort(reason?: AbortReason | object): AbortStatus;
   abortShell(operationId: number): void;
   submit(text: string, options?: { inputId?: number | bigint }): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): SessionDescription;
-  setPromptProfile(profile: readonly PromptSection[] | null): void;
+  /** Replaces the prompt profile while no Run is active; null clears it. */
+  setPromptProfile(profile: readonly PromptProfileEntry[] | null): void;
   updatePermissionRules(rules: Pick<SessionOptions, 'allow' | 'ask' | 'deny'>): void;
   compact(options?: { compactId?: number | bigint }): Promise<CompactResult>;
   abortCompact(): Promise<void>;
@@ -374,8 +389,8 @@ export class Session {
   stopBackgroundWorkAsync(): Promise<void>;
   closeAsync(): Promise<void>;
   pollEvents(): void;
-  appendInput(input: string | ({ kind: 'text'; text: string } | { kind: 'image'; mediaType: string; data: string })[]): void;
-  continueHistory(options?: RunOptions): Promise<RunResult>;
+  appendInput(input: string | readonly InputPart[]): void;
+  continueHistory(options?: Omit<RunOptions, 'contextBlocks'>): Promise<RunResult>;
   setModel(model: string): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */
@@ -414,7 +429,8 @@ export interface SavedSession {
   title_source: 'user' | 'auto' | 'guess';
   model: string;
   created_at_ms: number;
-  last_modified_ns: bigint;
+  /** Past 2 ** 53, so a rounded number. */
+  last_modified_ns: number;
   message_count: number;
   byte_size: number;
   archived: boolean;
@@ -428,7 +444,7 @@ export interface SessionOccupancy {
   session_id: string;
   exists: boolean;
   deleted: boolean;
-  last_modified_ns?: bigint;
+  last_modified_ns?: number;
   [field: string]: unknown;
 }
 
@@ -510,10 +526,10 @@ export type McpServer = {
 
 export interface McpCatalog {
   schema: string;
-  catalog_generation: bigint;
+  catalog_generation: number;
   catalog_fingerprint: string;
   servers: { server_binding_identity: string; namespace: string; negotiated_protocol: string; server_fingerprint: string;
-    cache_scope: string; fresh: boolean; ttl_remaining_ms: bigint; tool_offset: number; tool_count: number }[];
+    cache_scope: string; fresh: boolean; ttl_remaining_ms: number; tool_offset: number; tool_count: number }[];
   tools: { server_binding_identity: string; canonical_name: string; schema_fingerprint: string; permission_binding: string }[];
   issues: { issue_id: string; server_binding_identity: string; tool_name: string | null; kind: string; detail: string }[];
 }
@@ -522,11 +538,11 @@ export interface Goal {
   id: string;
   objective: string;
   status: 'active' | 'paused' | 'blocked' | 'complete' | 'usage_limited' | 'budget_limited';
-  token_budget: bigint | null;
-  tokens_used: bigint;
-  time_used_ms: bigint;
-  created_at_ms: bigint;
-  updated_at_ms: bigint;
+  token_budget: number | null;
+  tokens_used: number;
+  time_used_ms: number;
+  created_at_ms: number;
+  updated_at_ms: number;
 }
 
 export interface SkillCatalogQuery {
@@ -559,35 +575,35 @@ export interface SkillCatalog {
 export class Runtime {
   applyMcpConfiguration(config: { desiredRevision: number | bigint; servers: readonly McpServer[] }):
     Promise<{ disposition: 'applied' | 'superseded' | 'rejected'; desiredRevision: bigint; activeRevision: bigint; catalogGeneration: bigint }>;
-  listSessions(request: { cwd: string; scope?: string; query?: string; matchMode?: string; source?: string; sort?: string; includeArchived?: boolean }):
+  listSessions(request: { cwd: string; scope?: string; query?: string; match_mode?: string; source?: string; sort?: string; include_archived?: boolean }):
     Promise<{ project_dir: string; sessions: SavedSession[] }>;
-  resolveSessionId(request: { cwd: string; query?: string; latest?: boolean; includeArchived?: boolean }): Promise<SavedSession>;
-  readMessages(request: { cwd: string; sessionId: string; offset?: number; limit?: number; includeImageData?: boolean }): Promise<TranscriptPage>;
-  importSession(request: { cwd: string; source: string; path: string; reportId?: string; copyId?: string }): Promise<SavedSession>;
-  importProgress(request: { copyId: string }): Promise<{ state: string } & Record<string, unknown>>;
-  deleteSession(request: { cwd: string; sessionId: string; expectedContentId?: string }):
+  resolveSessionId(request: { cwd: string; query?: string; latest?: boolean; include_archived?: boolean }): Promise<SavedSession>;
+  readMessages(request: { cwd: string; session_id: string; offset?: number; limit?: number; include_image_data?: boolean }): Promise<TranscriptPage>;
+  importSession(request: { cwd: string; source: string; path: string; report_id?: string; copy_id?: string }): Promise<SavedSession>;
+  importProgress(request: { copy_id: string }): Promise<{ state: string } & Record<string, unknown>>;
+  deleteSession(request: { cwd: string; session_id: string; expected_content_id?: string }):
     Promise<{ session_id: string; deleted: true; legacy_retained?: string }>;
-  renameSession(request: { cwd: string; sessionId: string; customTitle: string }): Promise<Record<string, unknown>>;
-  setArchived(request: { cwd: string; sessionId: string; archived: boolean }): Promise<{ session_id: string; archived: boolean }>;
-  migrateSessions(request: { sourceStateDir: string; legacyBlobsOnly?: boolean; sessionCwdMap?: { sessionId: string; cwd: string }[]; dryRun?: boolean }):
+  renameSession(request: { cwd: string; session_id: string; custom_title: string }): Promise<Record<string, unknown>>;
+  setArchived(request: { cwd: string; session_id: string; archived: boolean }): Promise<{ session_id: string; archived: boolean }>;
+  migrateSessions(request: { source_state_dir: string; legacy_blobs_only?: boolean; session_cwd_map?: { session_id: string; cwd: string }[]; dry_run?: boolean }):
     Promise<{ outcome: string } & Record<string, unknown>>;
-  sessionOccupancy(request: { cwd: string; sessionIds: string[] }): Promise<{ sessions: SessionOccupancy[] }>;
-  requestHandoff(request: { cwd: string; sessionId: string; action: 'request' | 'cancel'; requestId?: string }): Promise<{ outcome: string } & Record<string, unknown>>;
+  sessionOccupancy(request: { cwd: string; session_ids: string[] }): Promise<{ sessions: SessionOccupancy[] }>;
+  requestHandoff(request: { cwd: string; session_id: string; action: 'request' | 'cancel'; request_id?: string }): Promise<{ outcome: string } & Record<string, unknown>>;
   describeDirectories(): Promise<Record<string, unknown>>;
-  exportSession(request: { cwd: string; sessionId: string; destDir: string }): Promise<{
+  exportSession(request: { cwd: string; session_id: string; dest_dir: string }): Promise<{
     session_id: string; dest_dir: string; total_bytes: number;
     files: Array<{ name: string; bytes: number; masked_lines: number }>;
   }>;
   refreshMcp(): Promise<bigint>;
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
-  describeMcp(): Promise<McpCatalog>;
+  describeMcp(): McpCatalog;
   constructor(options?: RuntimeOptions);
   readonly tools: string[];
   readonly hostTools: (Tool<any> | StreamTool<any>)[];
   resolveWorkspaceSkillCatalog(query?: SkillCatalogQuery): SkillCatalog;
   releaseCatalog(catalog: SkillCatalog): void;
   session(model: string, options?: SessionOptions): Session;
-  restoreSession(directory: string, options?: Omit<SessionOptions, 'promptProfile' | 'persistTranscript' | 'savedSessionId' | 'autoTitle' | 'syncGate'> & { limits?: CheckpointLimits }): Promise<Session>;
+  restoreSession(options: RestoreOptions): Session;
   close(): void;
 }
 
