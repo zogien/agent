@@ -12,8 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
-Synced through upstream `38ad6f40e`. The package stays at `0.23.0-fork.2`
-and the C ABI at revision 39. Node now uses the upstream binding. The npm
+Synced through upstream `38ad6f40e`, which is newer than AgentCore 0.24.0. The
+C ABI stays at revision 39. Node now uses the upstream binding. The npm
 package remains `@zogien/agent-sdk` with `Read`, `Glob` and `Grep` enabled by
 default, bundled ripgrep and `resolve().kgServiceExecutable` for TinyKG.
 
