@@ -145,7 +145,7 @@ pub fn addBundle(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     const types_file = "bindings/zig/src/types.zig";
     const protocol_file = "bindings/zig/src/protocol.zig";
     const root_file = "bindings/zig/src/root.zig";
-    for ([_][]const u8{ library, types_file, protocol_file, root_file }) |relative| {
+    for ([_][]const u8{ library, types_file, protocol_file, root_file, "bindings/zig/src/request_gate.zig" }) |relative| {
         verifyInput(b.graph.io, dir, relative, parsed.value.files) catch |err|
             std.process.fatal("AgentCore integrity check failed for '{s}' in '{s}': {t}", .{ relative, package_root, err });
     }

@@ -27,7 +27,9 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 The API key comes from `api_key=`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `base_url=` is the full endpoint; empty means the
-provider's official one. An OpenAI-compatible server is addressed with
+provider's official one, except that `anthropic` goes to Metask
+(`https://www.metask-ai.com/v1/messages`), so the key is sent there. An
+OpenAI-compatible server is addressed with
 `provider="openai"` and its full URL. A `base_url` ending in another
 protocol's endpoint path than the one `provider` and `openai_protocol` select,
 such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises
@@ -443,7 +445,13 @@ Runtime with the same state directory.
 
 Platform wheels carry `libmetask_agentcore` and ripgrep inside the package;
 the `Grep` and `Glob` tools use that ripgrep, even when another is on `PATH`,
-unless `RG_BIN` names a different one.
+unless `RG_BIN` names a different one. The Linux and macOS wheels also carry
+`metacodes-fs-helper`, which opens files for `Read`, `Write` and `Edit` inside
+the sandbox under `shell="sandboxed"`. The library finds it in the package;
+`PATH`, project files and the working directory never select it, and
+`METACODES_SANDBOX_HELPER` names a different one by absolute path. Windows has
+no sandbox backend, so its wheels carry no helper and refuse
+`shell="sandboxed"`.
 Otherwise the package looks, in order, at `Runtime(library=...)`,
 `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`, and the SDK from an
 existing upstream CLI install under `~/.local/opt/metacodes` or

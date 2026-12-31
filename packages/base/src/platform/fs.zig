@@ -573,6 +573,29 @@ const WIN32_FILE_ATTRIBUTE_DATA = extern struct {
     nFileSizeLow: u32,
 };
 extern "kernel32" fn GetFileAttributesExW(lpFileName: [*:0]const u16, fInfoLevelId: i32, lpFileInformation: *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) c_int;
+extern "kernel32" fn GetDiskFreeSpaceExW(
+    lpDirectoryName: ?[*:0]const u16,
+    lpFreeBytesAvailableToCaller: *u64,
+    lpTotalNumberOfBytes: ?*u64,
+    lpTotalNumberOfFreeBytes: ?*u64,
+) callconv(.winapi) c_int;
+
+pub fn freeDiskBytes(path_z: [*:0]const u8) ?u64 {
+    if (is_windows) {
+        const path = std.mem.span(path_z);
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(path, &wbuf) catch return null;
+        var available: u64 = 0;
+        if (GetDiskFreeSpaceExW(wide.ptr, &available, null, null) == 0) return null;
+        return available;
+    }
+    const statvfs_c = @cImport(@cInclude("sys/statvfs.h"));
+    var st: statvfs_c.struct_statvfs = undefined;
+    if (statvfs_c.statvfs(path_z, &st) != 0) return null;
+    const avail: u64 = std.math.cast(u64, st.f_bavail) orelse return null;
+    const block: u64 = std.math.cast(u64, st.f_frsize) orelse return null;
+    return std.math.mul(u64, avail, block) catch null;
+}
 
 pub const StatInfo = struct { mtime_ns: i128, size: u64 };
 
@@ -1536,6 +1559,7 @@ pub fn renameDirNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameDirError
 }
 
 pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceError!void {
+    if (builtin.is_test and rename_no_replace_unsupported_for_test) return error.Unsupported;
     if (is_windows) {
         var fbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
         var tbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
@@ -1570,9 +1594,26 @@ pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceEr
     return error.Unsupported;
 }
 
+pub var rename_no_replace_unsupported_for_test = false;
+
 pub fn renameFresh(from: [*:0]const u8, to: [*:0]const u8) bool {
     renameNoReplace(from, to) catch |err| switch (err) {
         error.Unsupported => return renameReplace(from, to) == 0,
+        else => return false,
+    };
+    return true;
+}
+
+pub fn renameNoOverwrite(from: [*:0]const u8, to: [*:0]const u8) bool {
+    renameNoReplace(from, to) catch |err| switch (err) {
+        error.Unsupported => return switch (pathKindNoFollow(to)) {
+            .missing => renameReplace(from, to) == 0,
+            .regular, .other => blk: {
+                setErrno(.EXIST);
+                break :blk false;
+            },
+            .unavailable => false,
+        },
         else => return false,
     };
     return true;
@@ -2139,6 +2180,10 @@ const S_IFDIR: u32 = 0o040000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFBLK: u32 = 0o060000;
 const S_IFIFO: u32 = 0o010000;
+
+pub fn isDirMode(mode: u32) bool {
+    return (mode & S_IFMT) == S_IFDIR;
+}
 
 pub const SpecialFile = enum {
     character_device,

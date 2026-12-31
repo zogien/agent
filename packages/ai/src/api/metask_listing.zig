@@ -4,6 +4,7 @@ const pfs = platform.fs;
 const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const catalog_fetch = @import("catalog_fetch.zig");
+const core_auth = @import("../core/auth.zig");
 const models_cache = @import("models_cache.zig");
 const profile_mod = @import("../provider/profile.zig");
 const metask_profile = @import("../provider/profiles/metask.zig");
@@ -179,8 +180,8 @@ pub fn requestGateway(buffer: []u8, base_url: []const u8) ?[]const u8 {
 }
 
 pub fn keyBaseUrl() []const u8 {
-    if (std.c.getenv("METASK_API_BASE_URL")) |raw| {
-        const trimmed = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+    if (core_auth.overrideFromEnv("METASK_API_BASE_URL")) |raw| {
+        const trimmed = std.mem.trimEnd(u8, raw, "/");
         if (trimmed.len > 0) return trimmed;
     }
     return metask_profile.BASE_URL;
@@ -347,7 +348,7 @@ test "a key route lists the Metask gateway, or the address --base-url would rout
     try testing.expectError(error.InsecureEndpoint, keyMessagesUrl(&buffer, "http://gateway.example.com"));
 }
 
-test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
+test "matchesKeyGateway matches the built-in and METASK_API_BASE_URL origins" {
     const paths = @import("platform").paths;
     const saved = if (std.c.getenv("METASK_API_BASE_URL")) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
     defer {
@@ -358,9 +359,9 @@ test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
     }
     paths.unsetEnv("METASK_API_BASE_URL");
     try testing.expectEqualStrings(metask_profile.BASE_URL, keyBaseUrl());
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/messages"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/chat/completions"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/messages"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/chat/completions"));
     try testing.expect(!matchesKeyGateway("https://api.openai.com/v1/chat/completions"));
     try testing.expect(!matchesKeyGateway("http://127.0.0.1:9000/v1/messages"));
     try testing.expect(!matchesKeyGateway(null));
@@ -369,7 +370,7 @@ test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
     try testing.expectEqualStrings("http://127.0.0.1:9000", keyBaseUrl());
     try testing.expect(matchesKeyGateway("http://127.0.0.1:9000/v1/messages"));
     try testing.expect(matchesKeyGateway("http://127.0.0.1:9000/v1/chat/completions"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/messages"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/messages"));
     try testing.expect(!matchesKeyGateway("http://127.0.0.1:9001/v1/messages"));
 }
 

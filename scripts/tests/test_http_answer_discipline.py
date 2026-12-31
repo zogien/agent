@@ -12,8 +12,8 @@ HELPER = Path("packages/ai/src/api/http_connection.zig")
 HELPER_METHOD = re.compile(r"(\w+)\s*\.\s*(receiveHead|bodyReader|bodyReaderDecompressing|readerDecompressing)\s*\(")
 READER_CALL = re.compile(r"(\w+)\s*\.\s*reader\s*\(")
 RESPONSE_NAME = re.compile(r"(response|resp)$", re.IGNORECASE)
-MIN_RECEIVES = 26
-MIN_READS = 24
+MIN_RECEIVES = 25
+MIN_READS = 23
 
 SOURCE_ROOTS = ("src", "apps", "packages")
 

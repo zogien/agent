@@ -138,14 +138,66 @@ pub fn importSession(copies: *session_copies.ActiveCopies, request_json: []const
         error.NoSpace => insufficientSpace(failure),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
-    const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
-    const label_info = (findDisplayLabelForSession(arena, sessions, imported_id.bytes[0..]) catch return auth.outOfMemory(failure)) orelse
-        return unreadable(failure);
-    const entry = sessions[label_info.entry_index];
+    var entry: transcript.SessionListEntry = undefined;
+    var label_info: session_query.DisplayLabelInfo = undefined;
+    if (transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena)) |sessions| {
+        if (findDisplayLabelForSession(arena, sessions, imported_id.bytes[0..]) catch return auth.outOfMemory(failure)) |found| {
+            entry = sessions[found.entry_index];
+            label_info = found;
+        } else {
+            entry = try importedFallbackEntry(arena, root, cwd.canonical, imported_id.bytes[0..]);
+            label_info = fallbackDisplayLabel(entry);
+        }
+    } else |_| {
+        entry = try importedFallbackEntry(arena, root, cwd.canonical, imported_id.bytes[0..]);
+        label_info = fallbackDisplayLabel(entry);
+    }
     var out = Writer.init();
     defer out.deinit();
     writeImported(&out, entry, label_info, tool_results) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn importedFallbackEntry(
+    arena: std.mem.Allocator,
+    root: transcript.StateRoot,
+    canonical_cwd: []const u8,
+    id: []const u8,
+) Error!transcript.SessionListEntry {
+    const project_dir = transcript.projectDir(arena, root, canonical_cwd) catch return .{ .id = id, .path = "", .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const session_dir = std.fmt.allocPrint(arena, "{s}/{s}", .{ project_dir, id }) catch return .{ .id = id, .path = "", .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const meta = transcript.readSessionMeta(session_dir, arena) catch return .{ .id = id, .path = session_dir, .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const title = if (meta.custom_title.len > 0) meta.custom_title else if (meta.auto_title.len > 0) meta.auto_title else meta.title_guess;
+    return .{
+        .id = id,
+        .path = session_dir,
+        .title = title,
+        .last_modified_ns = meta.last_modified_ns,
+        .message_count = meta.message_count,
+        .model = meta.model,
+        .format_version = meta.format_version,
+        .writer_product = meta.writer_product,
+        .kernel_version = meta.kernel_version,
+        .creator_product = meta.creator_product,
+        .title_guess = meta.title_guess,
+        .auto_title = meta.auto_title,
+        .custom_title = meta.custom_title,
+        .created_at_ms = meta.created_at_ms,
+        .archived = meta.archived,
+        .byte_size = meta.byte_size,
+    };
+}
+
+fn fallbackDisplayLabel(entry: transcript.SessionListEntry) session_query.DisplayLabelInfo {
+    const eff = session_query.entryEffectiveTitle(entry);
+    return .{
+        .entry_index = 0,
+        .display_label = eff.text,
+        .time_suffix = "",
+        .has_time_suffix = false,
+        .source = eff.text,
+        .title_source = eff.source,
+    };
 }
 
 fn importForeign(root: transcript.StateRoot, cwd: []const u8, source: session_import.Source, path: []const u8, writer_product: []const u8) !SessionId {
@@ -215,10 +267,11 @@ fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request
         transcript.readFormatInfo(dir, arena) catch .{ .format_version = transcript.FORMAT_VERSION + 1 }
     else
         .{ .format_version = transcript.FORMAT_VERSION + 1 };
-    const msg = transcript.formatUnsupportedDiagnostic(arena, info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+    const owned_msg = transcript.formatUnsupportedDiagnostic(allocator, info) catch null;
+    const msg = owned_msg orelse "saved session uses a newer format version than this build supports; upgrade before continuing";
     const fmt_ver = std.fmt.allocPrint(arena, "{d}", .{info.format_version}) catch "2";
     const max_ver = std.fmt.allocPrint(arena, "{d}", .{transcript.FORMAT_VERSION}) catch "1";
-    return provider.reject(
+    const err = provider.reject(
         failure,
         wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
         msg,
@@ -232,6 +285,8 @@ fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request
             .{ .key = "kernel_version", .value = info.kernel_version },
         },
     );
+    failure.owned_message = owned_msg;
+    return err;
 }
 
 fn mutationRoots(root: transcript.StateRoot) session_migrate.MutationRoots {
@@ -504,7 +559,7 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
-            "the saved session cannot be renamed",
+            renameFailureMessage(err),
             "transcript_rename_failed",
             &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } },
         ),
@@ -566,7 +621,7 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
-            "the saved session archive state cannot be updated",
+            archiveFailureMessage(err),
             "transcript_archive_failed",
             &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } },
         ),
@@ -742,13 +797,25 @@ pub fn exportSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     session_bundle.writeNew(allocator, &bundle, request.dest_dir) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.DestinationOccupied => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "dest_dir already holds a session file; an export never replaces one", "dest_dir_occupied", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
-        error.WriteFailed => provider.reject(failure, wire.STATUS_CORE_ERROR, "the session files cannot be written to dest_dir", "export_unwritable", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
+        error.NoSpace, error.WriteFailed => provider.reject(failure, wire.STATUS_CORE_ERROR, exportFailureMessage(err), "export_unwritable", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
     };
 
     var out = Writer.init();
     defer out.deinit();
     writeExported(&out, request, &bundle) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn renameFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the saved session cannot be renamed because the disk is full" else "the saved session cannot be renamed";
+}
+
+fn archiveFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the saved session archive state cannot be updated because the disk is full" else "the saved session archive state cannot be updated";
+}
+
+fn exportFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the session files cannot be written to dest_dir because the disk is full" else "the session files cannot be written to dest_dir";
 }
 
 fn isExistingDir(arena: std.mem.Allocator, path: []const u8) bool {
@@ -1306,4 +1373,74 @@ test "import_session refuses a copy id that is malformed or already used, and na
     defer allocator.free(full.result.?);
     try std.testing.expectEqual(wire.STATUS_CORE_ERROR, full.status);
     try std.testing.expectEqualStrings("{\"error\":\"insufficient_space\"}", full.result.?);
+}
+
+test "rename, archive, and export failures name a full disk explicitly" {
+    try std.testing.expect(std.mem.indexOf(u8, renameFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, archiveFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exportFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, renameFailureMessage(error.WriteFailed), "disk is full") == null);
+    try std.testing.expect(std.mem.indexOf(u8, archiveFailureMessage(error.WriteFailed), "disk is full") == null);
+    try std.testing.expect(std.mem.indexOf(u8, exportFailureMessage(error.WriteFailed), "disk is full") == null);
+}
+
+test "importSession keeps unsupported format refusal message owned after returning" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fs.path.join(a, &.{ base, "work" });
+    defer a.free(work_dir);
+    const state_dir = try std.fs.path.join(a, &.{ base, "state" });
+    defer a.free(state_dir);
+    const bundle_dir = try std.fs.path.join(a, &.{ base, "bundle" });
+    defer a.free(bundle_dir);
+
+    const util_fs = @import("metacodes-base").util.fs;
+    try util_fs.mkdirParents(work_dir);
+    try util_fs.mkdirParents(state_dir);
+    try util_fs.mkdirParents(bundle_dir);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "bundle/transcript.jsonl",
+        .data = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "bundle/meta.json",
+        .data = "{\"format_version\":99,\"writer_product\":\"future-client\",\"kernel_version\":\"9.9.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1}\n",
+    });
+    const transcript_path = try std.fs.path.join(a, &.{ bundle_dir, "transcript.jsonl" });
+    defer a.free(transcript_path);
+
+    state_root_mod.resetForTest();
+    defer state_root_mod.resetForTest();
+    try state_root_mod.setFlagOverride(state_dir);
+    try state_root_mod.setSessionsFlagOverride(state_dir);
+
+    const request = try std.json.Stringify.valueAlloc(a, .{
+        .cwd = work_dir,
+        .source = session_bundle.source_name,
+        .path = transcript_path,
+    }, .{});
+    defer a.free(request);
+
+    var copies: session_copies.ActiveCopies = .{};
+    var failure: Failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, importSession(&copies, request, &failure));
+    defer if (failure.result) |res| allocator.free(res);
+    defer if (failure.owned_message) |msg| allocator.free(msg);
+
+    try std.testing.expectEqual(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, failure.status);
+    const owned = failure.owned_message orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@intFromPtr(owned.ptr), @intFromPtr(failure.message.ptr));
+    try std.testing.expectEqual(owned.len, failure.message.len);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "format_version 99") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "future-client") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure.message, "9.9.0") != null);
+
+    const result_json = failure.result orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, result_json, "\"unsupported_transcript_format\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result_json, "\"format_version\":\"99\"") != null);
 }

@@ -199,8 +199,15 @@ function checkInstallation(work, abiRevision) {
   assert.equal(metadata.version, version);
   assert.equal(metadata.repository.url, config.repository);
   assert.deepEqual(metadata.optionalDependencies, optionalDependencies);
-  const bundle = requireInstalled(mainPackage).resolve();
-  new (requireInstalled(mainPackage).Runtime)({ tools: [] }).close();
+  const sdk = requireInstalled(mainPackage);
+  const bundle = sdk.resolve();
+  assert.deepEqual(sdk.candidateLibraryPaths(), [bundle.sharedLibrary]);
+  const runtime = new sdk.Runtime();
+  try {
+    assert.deepEqual(runtime.tools, ["Read", "Glob", "Grep"]);
+  } finally {
+    runtime.close();
+  }
   assert.equal(bundle.package, hostPackage.name);
   assert.equal(bundle.target, hostTarget);
   assert.equal(bundle.version, version);

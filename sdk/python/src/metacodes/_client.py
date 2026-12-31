@@ -121,6 +121,9 @@ class _HostCall:
     def wait(self) -> None:
         self._done.wait()
 
+    def answered(self) -> bool:
+        return self._done.is_set()
+
 
 _LIVE_RUNTIMES: Dict[int, "Runtime"] = {}
 _LIVE_RUNTIMES_LOCK = threading.Lock()
@@ -835,6 +838,8 @@ class Runtime(_NativeHandle):
                 return n.HOST_FAILED, notice.reason.encode("utf-8")
 
             def handle() -> None:
+                if call.answered():
+                    return
                 result = (n.HOST_FAILED, b"the Host tool handler did not return")
                 try:
                     result = call_handler(session, context, raw, handler)
@@ -1198,7 +1203,8 @@ class Session(_NativeHandle):
     """One agent conversation. Runs are synchronous and one at a time.
 
     ``provider`` is ``anthropic``, ``openai``, ``gemini`` or ``bedrock``. ``base_url`` is the
-    full endpoint (empty means the provider's official one); ``api_key``
+    full endpoint (empty means the provider's official one, or Metask's for
+    ``anthropic``); ``api_key``
     defaults to the provider's usual environment variable, then
     ``METACODES_API_KEY``. ``tools`` selects from the Runtime's tools (default:
     all of them, minus shell tools when ``shell`` is ``disabled``).

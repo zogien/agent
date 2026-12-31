@@ -114,8 +114,13 @@ async function startMockProvider(script) {
       requests.push(body);
       authorizations.push(request.headers.authorization || '');
       const index = requests.length;
-      const step = steps.shift() || ['text', 'script exhausted'];
-      if (step[0] === 'hold') await step[2]();
+      const next = steps.shift() || ['text', 'script exhausted'];
+      const step = typeof next === 'function' ? await next(body) : next;
+      if (step[0] === 'hold') {
+        response.setTimeout(5000, () => response.destroy());
+        step[1]();
+        return;
+      }
       if (step[0] === 'status') {
         const failure = JSON.stringify(step[3]);
         response.writeHead(step[1], { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(failure), ...step[2] });
@@ -130,9 +135,9 @@ async function startMockProvider(script) {
       else if (step[0] === 'tools') payload = toolsResponse(index, step[1]);
       else if (step[0] === 'echo') payload = textResponse(index, `saw: ${lastToolResult(body)}`);
       else if (step[0] === 'thinking_cut') payload = thinkingCutResponse(index, step[1]);
-      else payload = textResponse(index, step[1], step[0] === 'text' ? step[2] : undefined);
+      else payload = textResponse(index, step[1], step[2]);
       response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(payload) });
-      response.end(payload, step[0] === 'tool' ? step[3] : undefined);
+      response.end(payload);
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -146,4 +151,4 @@ async function startMockProvider(script) {
   };
 }
 
-module.exports = { lastToolResult, startMockProvider };
+module.exports = { startMockProvider };

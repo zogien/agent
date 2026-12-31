@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { stageMain } from "./stage-main.mjs";
 
 test("Zig resolves the requested target relative to the SDK and checks explicit bundles", t => {
-  const dir = mkdtempSync(path.join(tmpdir(), "agentcore-zig-"));
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "agentcore-zig-")));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = path.join(dir, "sdk");
   const version = "0.1.0-fork.1";

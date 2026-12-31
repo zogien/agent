@@ -12,93 +12,170 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
-Upstream main at `2c9cad111`, which has AgentCore 0.24.0. The ABI stays at revision
-39, and the C, Zig, Rust and Python interfaces do not change. The Node package takes
-the calls and types of upstream's Node SDK; see Migration.
+Synced through upstream `38ad6f40e`. The package stays at `0.23.0-fork.2`
+and the C ABI at revision 39. Node now uses the upstream binding. The npm
+package remains `@zogien/agent-sdk` with `Read`, `Glob` and `Grep` enabled by
+default, bundled ripgrep and `resolve().kgServiceExecutable` for TinyKG.
 
 ### Added
 
-- Node: `session.exportState()` returns a checkpoint with every message, where
-  `exportCheckpoint()` keeps the summary of what a compaction folded.
+- Node exposes Skill overrides and per-Skill grant states, team mail and spawn
+  operations, and transcript outcomes and diagnostics from manual compaction.
+  `exportState()` preserves messages that `exportCheckpoint()` summarizes.
+- Model and catalog requests honor HTTP, HTTPS, ALL and NO proxy environment
+  variables. Metask API keys can select chat-only models.
 
 ### Changed
 
-- Node: `session.exportCheckpoint()` returns the checkpoint as bytes,
-  `{ data, checkpointGeneration, digest }`, and `runtime.restoreSession({ checkpoint, ... })`
-  opens a session from them. Both are synchronous. The snapshot directory with its
-  manifest, blobs and lock file is gone, and so is `missingArtifacts` (upstream #1852).
-- Node: `session.abort()` and a stream's `abort()` return the library's status, such
-  as `'OK'` or `'TOO_LATE'`, instead of a Promise (upstream #1853).
-- Node: integers in the library's JSON are numbers. `bigint` is left for what the C
-  ABI passes as `uint64_t` (upstream #1854).
-- Node: images and texts in `run()` and `stream()` are the parts `appendInput()`
-  takes (upstream #1846).
-- Node: `settings` refuses a field it does not have, and takes relative `stateDir`,
-  `sessionsDir` and `logFile` paths. `savedSessionId` implies `persistTranscript`
-  (upstream #1850, #1853).
-- Node: `runtime.describeMcp()` returns the catalog itself instead of a Promise.
-- Node: saved-session calls take the ABI request with its own field names. They still
-  return Promises.
-- Node: a `ToolError` has the name `ToolError` and takes `{ cause }`.
+- Anthropic Messages defaults to `https://www.metask-ai.com/v1/messages`.
+  Requests with JSON deeper than 100 levels fail with `INVALID_ARGUMENT`.
+  Equally deep UI answers are unreadable and tool arguments fail with
+  `ArgumentsTooDeep` before execution.
+- Parallel host tools emit results as they finish. A PreToolUse hook killed by
+  a signal blocks the call. Windows jobs preserve negative exit codes, and
+  background shell output is capped at 256 MiB. Windows x64 bundles include
+  signed ripgrep, TinyKG and TinyKGd.
+- Refused turns stay in history but drop out of later model requests. Output
+  limits account for the model's context window. Earlier images omitted for
+  the request budget remain in the transcript. A provider cap below 16 MiB
+  can replace new images with placeholders and emit a notification.
+
+### Removed
+
+- Session descriptions no longer expose `artifacts` in any binding. Checkpoint
+  bytes still exclude external tool results.
 
 ### Fixed
 
-- Node: a tool call that an abort ends tells the model that its outcome is unknown and
-  its effects may have happened, or that it had not started. Before, the model read
-  only that the tool failed (upstream #1820).
-- Node: `abort()` ends a waiting tool call or prompt also after an error has made the
-  Session unusable. Before, such a Run waited for the handler (upstream #1820).
-- Node: an abort while a `requestGate` call is queued ends the Run
-  `aborted`. Before, the Run failed with `CALLBACK_FAILED` and the Session could not be
-  used again.
+- Worker termination releases pending Node callbacks and aborts active Runs.
+  Aborted tool calls distinguish unstarted work from unknown outcomes.
+  Python skips a background handler already answered during shutdown.
+- Invalid UTF-8 in tool results no longer prevents subsequent Runs or
+  checkpoint export. Stream bytes remain available through `ReadArtifact`.
+  Distinct read-only MCP lookups with identical results can make progress.
+- A later Run can connect to a slow-starting TinyKG service. Sandboxed file
+  operations can find the helper shipped beside the library or in the bundle.
+  I/O cancellation survives closing one of several Runtimes on macOS and Linux.
+- Session migration checks free space and reports blob copy failures.
+  A handoff blocked by a background job retries a pending save and can report
+  `turn_unsaved: true`. Newer-format import refusals retain their diagnostics.
 
 ### Migration
 
-Every entry is about the Node package.
+**Checkpoint recovery.** Remove reads of `session.describe().artifacts.root`
+and `earlier_root`. The Host must track the source store alongside the
+checkpoint. A successful restore alone does not make missing files readable
+by `ReadArtifact`. Before upgrading, retain the files from both locations if
+the old binding reports them.
 
-- **Checkpoints.** Write `data` where the snapshot directory was, and pass it to
-  `restoreSession({ checkpoint: data, ...options })`. The large tool results are files
-  beside it that the Host copies itself: from `tool-results/sha256` below
-  `session.describe().artifacts.root` and, when it is not null, `earlier_root`, into the
-  same place below the restored session's `artifacts.root`, before its first run. Create
-  that directory with mode `0o700`: on macOS and Linux the library refuses one that other
-  users can open. The README's "Checkpoints" section has the code. `restoreSession`
-  throws a `TypeError` for an option it does not take.
-- **Snapshot directories written by 0.23.0-fork.2.** Restore one from its
-  `checkpoint.bin`, then copy its `blobs/*.blob` files, whose names stay the same:
+1. Save `session.exportCheckpoint().data` or `session.exportState().data`,
+   `session.describe().session_id` and the source paths. For a session without
+   transcript persistence the blob directory is
+   `<state root>/agentcore/sessions/<session_id>/tool-results/sha256/`.
+   The root is `settings.stateDir`, then `METACODES_HOME`, then `.metacodes`
+   in `workspaceHome` or, if absent, `workspace`.
+2. With `persistTranscript`, look beside the saved conversation under
+   `<sessions root>/projects/<cwd hash>/<session_id>/tool-results/sha256/`.
+   The [saved-session contract](doc/AGENTCORE_BINARY_ABI.md) covers how
+   `settings.sessionsDir` and the environment select that root. Include any
+   legacy blobs from the non-persisting path too. For snapshot directories
+   from `0.23.0-fork.2`, use `checkpoint.bin` and `blobs/*.blob`.
+3. Close the original session. A restored session keeps its id but does not
+   persist its transcript or look beside the saved conversation. Before
+   restoring, copy the needed `*.blob` files without renaming them into
+   `<new state root>/agentcore/sessions/<session_id>/tool-results/sha256/`.
+   On macOS and Linux create **both** `tool-results` and `tool-results/sha256`
+   with mode `0700` first. Check existing directories too. Broader access
+   makes `ReadArtifact` report `ArtifactDirectoryUnsafe`. Use regular files
+   with mode `0600` and no hard links.
+4. Set an absolute `settings.stateDir` on the first Runtime in a fresh process
+   when moving to a new state root. Call
+   `runtime.restoreSession({ checkpoint: data, ...options })` with tools,
+   permissions and credentials supplied again. Inspect `restoreReport.skill`
+   for narrowed or invalidated grants. See [Checkpoints](sdk/node/README.md#checkpoints)
+   and the [cross-process test](tests/integration/checkpoint-artifacts.test.mjs).
 
-  ```js
-  const session = runtime.restoreSession({ checkpoint: fs.readFileSync(path.join(snapshot, 'checkpoint.bin')), ...options });
-  const store = path.join(session.describe().artifacts.root, 'tool-results', 'sha256');
-  fs.mkdirSync(store, { recursive: true, mode: 0o700 });
-  fs.cpSync(path.join(snapshot, 'blobs'), store, { recursive: true });
-  ```
+**Zig events.** Match `CoreEvent` tags `.teamwork_snapshot`, `.teamwork_event`
+and `.request_overrides_unsent` in place of the fork's corresponding raw
+`EVENT_TAG_*` constants.
 
-- **Checkpoint limits.** The defaults of `limits` are now `hardBytes` 1 GiB,
-  `maxSectionBytes` 256 MiB and `chunkBytes` 1 MiB. Pass the old 64 MiB, 64 MiB and
-  64 KiB to keep them.
-- **`abort()`.** Use the returned string instead of awaiting `{ status }`, and await the
-  Run's own Promise to learn that it has ended. An unknown reason code throws a
-  `RangeError`.
-- **Numbers.** `result.usage`, `result.modelError`, events, `restoreReport`,
-  `describe()`, `getGoal()`, `describeMcp()` and saved-session results hold numbers where
-  they held `bigint`. `last_modified_ns` is past 2^53, so it is rounded; compare
-  `content_id` to tell versions apart. `runId` in `hasPendingInput` and in `requestGate`
-  is a `bigint`, where it was a number.
-- **Run input.** Write `{ kind: 'text' }` and `{ kind: 'image' }` for parts, and
-  `{ kind: 'skill' }` and `{ kind: 'goal_continuation' }` for tagged input, where it was
-  `type`. The old form throws a `TypeError`.
-- **Saved sessions.** Write request fields as the ABI does: `session_id`,
-  `include_archived`, `expected_content_id`, `dest_dir`, `report_id` and so on. The
-  library refuses the old names with `INVALID_ARGUMENT`.
-- **Limits checked by the library.** A `promptProfile`, `contextBlocks` or image that is
-  too large throws an error with `code` `RESOURCE_LIMIT`, where it was a `RangeError`.
-  `order` in a `promptProfile` entry is a number.
-- **`checkpointOutcome`** is `'none'`, `'budget_exhausted'` or `'resource_limit'`; the
-  library never ends a Run with `'budget_required'`.
-- **TypeScript.** `ToolContext` is `ToolCallContext`, `PromptSection` is
-  `PromptProfileEntry`, `CheckpointExport` is `Checkpoint`, and `CancelResult` is gone in
-  favour of `AbortStatus`.
+**Host configuration.** Replace explicit `https://napi.metask-ai.com` URLs
+with `https://www.metask-ai.com`. Check keys and models on the new endpoint.
+A web search backend still using the old origin needs its own key and model.
+Sign in again for expired legacy OAuth credentials. Keep the shared library
+loaded for the life of the process on macOS and Linux because its SIGIO
+handler can remain installed after the last Runtime closes.
+
+**Node calls.** The examples below use the [current declarations](sdk/node/index.d.ts).
+
+- **Deadlines and cancellation.** Remove tool `timeoutMs`, `abortOnTimeout`
+  and session `uiTimeoutMs`. Set a Host timer and clear it when work finishes.
+  Use `context.signal` or `request.signal` to stop waiting when a Run ends.
+  To end the Run on timeout, call `session.abort(ABORT_TIMEOUT)`. Session and
+  stream `abort()` return a status string synchronously. Await the Run result
+  separately. MCP server timeouts still apply.
+- **Tools.** Replace `streamTool()` entries in `hostTools` with descriptors in
+  `hostStreamTools`. Write `Uint8Array` chunks to `context.sink.write()`, check
+  each synchronous status and return `{ status: 'ok', media: 'text_utf8' }`
+  (or `json` or `binary`). Report failure or rejection with a status string and
+  optional `detail`. Buffered handlers can throw `new ToolError(text, { cause })`.
+  Drop `HOST_FAILED`, `HOST_REJECTED`, `ToolError.status` and `context.callId`.
+- **Run input and numbers.** Use strings or arrays of parts tagged with
+  `kind: 'text'` or `kind: 'image'` in `run` and `stream`. Replace tagged Run
+  objects with `runSkill`, `continueGoal` or `continueHistory`. Use `bigint`
+  for Run ids, `submit(text, 42n)`, durable budgets and checkpoint limits
+  except `chunkBytes`. Use a number for `rewindToUserMessage(position)`.
+  JSON numbers such as `last_modified_ns` may round. Compare `content_id`
+  for equality. Check `checkpointOutcome` for `budget_exhausted` instead of
+  `budget_required`.
+- **Limits.** Check for `RESOURCE_LIMIT` on oversized prompt profiles, context
+  blocks or images. Use numeric `order` values in prompt profiles. Remove
+  unknown keys from `settings`. Checkpoint defaults for `hardBytes`,
+  `maxSectionBytes` and `chunkBytes` are 1 GiB, 256 MiB and 1 MiB. Set them
+  explicitly to keep the previous 64 MiB, 64 MiB and 64 KiB limits.
+- **Compaction.** Call `await session.compact(7n)` and synchronous
+  `session.abortCompact(7n)` with an optional operation id. Read `inputTokens`,
+  `outputTokens`, `cacheReadInputTokens` and `cacheCreationInputTokens` directly
+  on the result. The nested `usage` object is gone.
+- **Skills.** Use `const { catalog, descriptor } = await
+  runtime.resolveWorkspaceSkillCatalog({ workspaceRoot })`. Rename the query
+  field `workspace` to `workspaceRoot` and always supply it. Read metadata
+  from `descriptor`. Replace the id array with `skillPolicy: { grantedSkillIds }`.
+  Replace `bindPolicy(catalog, ids)` with `bindSkillPolicy(policy, catalog)`
+  and `releaseCatalog` with `releaseSkillCatalog`. Pass
+  `argumentsJson: JSON.stringify({ values })` to `runSkill`.
+- **Goals and teams.** Use `setGoal({ objective, tokenBudget: 5000n })` and
+  `updateGoal({ action: 'pause' })`. Pass a `bigint` for any updated budget.
+  Unwrap `getGoal().goal`, `describeTeam().team` and `pollTeam().input`.
+  Each inner value can be null.
+- **MCP.** Supply a [connector](sdk/node/README.md#host-mcp-servers) for every
+  transport, including stdio. Implement `open`, `request`, `requestToolStream`,
+  `notify` and `close` on it. Supply client name and version, negotiation policy
+  and timeout. Use 32-byte `Uint8Array` identities and fingerprints and
+  `bigint` limits and desired revisions. Wrap selectors in `{ selectors }` for
+  `mcpSelection` and `updateMcpSelection`. Read `describeMcp()` synchronously.
+- **Saved sessions.** Use ABI JSON names such as `session_id`, `dest_dir`
+  and `expected_content_id`. Runtime methods `listSessions`, `resolveSessionId`,
+  `readMessages`, `importProgress`, `deleteSession`, `renameSession`,
+  `setArchived`, `migrateSessions`, `sessionOccupancy`, `requestHandoff` and
+  `describeDirectories` now return directly. Replace Promise chains with
+  direct reads and `try/catch`. Keep awaiting `exportSession` and
+  `importSession`. Use `ImportSessionRequest` and `ImportSessionResult`. Only
+  `source: 'metacodes'` accepts `report_id`. Read structured refusals from
+  `error.refusal` instead of `error.failure`. Passing `savedSessionId` enables
+  transcript persistence.
+- **TypeScript.** Replace `StreamTool`, `SkillInvocation` and `DurableBudget`
+  with `HostStreamTool`, `SkillInput` and `DurableBudgetProfile`. Use
+  `ConstructorParameters<typeof Runtime>[0]` for the former `RuntimeOptions`
+  and `Parameters<Session['run']>[0]` for the former `RunInput`.
+  Migrate `ToolContext`, `PromptSection`, `CheckpointExport` and `CancelResult`
+  to `ToolCallContext`, `PromptProfileEntry`, `Checkpoint` and `AbortStatus`.
+  Replace `McpConnection` and `McpExchangeOptions` with `McpConnector` and
+  `McpRequest`. Narrow the JSON results that used to have `SessionDescription`,
+  `SavedSession`, `SessionOccupancy`, `TranscriptPage` or `TranscriptBlock`
+  types. Use the declared `allowOnce`, `allowSession`, `denyOnce` and
+  `denySession` helpers for those permission scopes. `allowTool` and
+  `denyTool` are absent from the declarations.
 
 ## 0.23.0-fork.2 — 2026-12-25
 

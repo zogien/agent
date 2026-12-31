@@ -535,9 +535,6 @@ pub const CALLBACK_FLAG_DIAGNOSTIC_EVENTS: u64 = 1;
 pub const CALLBACK_FLAG_EXTENDED_EVENTS: u64 = 2;
 pub const CALLBACK_FLAG_BACKGROUND_HOST_TOOLS: u64 = 4;
 pub const CALLBACK_FLAGS_ALL: u64 = CALLBACK_FLAG_DIAGNOSTIC_EVENTS | CALLBACK_FLAG_EXTENDED_EVENTS | CALLBACK_FLAG_BACKGROUND_HOST_TOOLS;
-pub const EVENT_TAG_REQUEST_OVERRIDES_UNSENT: [:0]const u8 = "request_overrides_unsent";
-pub const EVENT_TAG_TEAMWORK_SNAPSHOT: [:0]const u8 = "teamwork_snapshot";
-pub const EVENT_TAG_TEAMWORK_EVENT: [:0]const u8 = "teamwork_event";
 
 pub const EVENT_TAG_SESSION_TITLE_UPDATED: []const u8 = "session_title_updated";
 

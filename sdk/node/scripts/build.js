@@ -85,7 +85,7 @@ const args = [
   path.join(here, 'src', 'addon.c'),
 ];
 if (platform.os === 'win32') {
-  const source = ['addon.c', 'mcp_bridge.h'].map(file => fs.readFileSync(path.join(here, 'src', file), 'utf8')).join('\n');
+  const source = fs.readFileSync(path.join(here, 'src', 'addon.c'), 'utf8');
   fs.writeFileSync(path.join(out, 'host_api.h'), hostApiHeader(source));
   args.push('-I', out);
 } else {

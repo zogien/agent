@@ -96,7 +96,7 @@ the upstream provenance of earlier AgentCore releases.
 Do not copy individual files into a release. Consume the complete generated bundle
 and validate its manifest, hashes, target, ABI version, exact 144-byte root, all
 fifteen mandatory typed tables, function slots, and reserved fields. This
-revision 39 snapshot follows upstream commit `2c9cad111`. Replace the SDK,
+revision 39 snapshot follows upstream commit `38ad6f40e`. Replace the SDK,
 header and library together when migrating from revision 36.
 
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings

@@ -23,7 +23,6 @@
   "files": [
     "index.js",
     "location.js",
-    "mcp.js",
     "index.d.ts",
     "src/",
     "scripts/",
