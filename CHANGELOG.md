@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.24.0-fork.1 — 2026-12-31
+
 Synced through upstream `38ad6f40e`, which is newer than AgentCore 0.24.0. The
 C ABI stays at revision 39. Node now uses the upstream binding. The npm
 package remains `@zogien/agent-sdk` with `Read`, `Glob` and `Grep` enabled by
