@@ -22,6 +22,7 @@
 //! 用临时文件 + renameReplace 原子替换。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const ppaths = @import("platform").paths;
@@ -178,71 +179,12 @@ pub fn hashCwd(cwd: []const u8) [16]u8 {
     return ppaths.hashCwd(cwd);
 }
 
+pub const CwdHashes = ppaths.CwdHashes;
+const normalizeCanonicalSessionCwd = ppaths.normalizeCanonicalSessionCwd;
+
 pub fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8 {
-    if (raw_cwd.len == 0 or raw_cwd.len >= std.fs.max_path_bytes) return error.InvalidCwd;
-    if (std.mem.indexOfScalar(u8, raw_cwd, 0) != null) return error.InvalidCwd;
-    if (!std.fs.path.isAbsolute(raw_cwd)) return error.InvalidCwd;
-    var path_z: [std.fs.max_path_bytes + 1]u8 = undefined;
-    @memcpy(path_z[0..raw_cwd.len], raw_cwd);
-    path_z[raw_cwd.len] = 0;
-    var resolved_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const resolved_ptr = pfs.finalPath(path_z[0..raw_cwd.len :0].ptr, &resolved_buf) orelse return error.InvalidCwd;
-    return normalizeCanonicalSessionCwd(allocator, std.mem.span(resolved_ptr), @import("builtin").os.tag == .windows);
+    return ppaths.canonicalSessionCwd(allocator, raw_cwd);
 }
-
-fn normalizeCanonicalSessionCwd(allocator: std.mem.Allocator, resolved: []const u8, windows_style: bool) error{ InvalidCwd, OutOfMemory }![]u8 {
-    if (resolved.len == 0) return error.InvalidCwd;
-    var buf = if (windows_style)
-        pfs.plainWin32Path(allocator, resolved) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.UnsupportedVerbatimPath => error.InvalidCwd,
-        }
-    else
-        try allocator.dupe(u8, resolved);
-    errdefer allocator.free(buf);
-    if (!windows_style) {
-        if (buf.len > 1 and buf[buf.len - 1] == '/') {
-            var end = buf.len;
-            while (end > 1 and buf[end - 1] == '/') end -= 1;
-            buf = try allocator.realloc(buf, end);
-        }
-        return buf;
-    }
-
-    for (buf) |*ch| {
-        if (ch.* == '\\') ch.* = '/';
-    }
-    if (buf.len >= 2 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') {
-        buf[0] = std.ascii.toUpper(buf[0]);
-    }
-    if (buf.len > 3 and buf[buf.len - 1] == '/') {
-        var end = buf.len;
-        while (end > 3 and buf[end - 1] == '/') end -= 1;
-        buf = try allocator.realloc(buf, end);
-    }
-    return buf;
-}
-
-pub const CwdHashes = struct {
-    canonical: [16]u8,
-    legacy: [2][16]u8 = @splat(@splat(0)),
-    legacy_len: usize = 0,
-
-    pub fn legacySlice(self: *const CwdHashes) []const [16]u8 {
-        return self.legacy[0..self.legacy_len];
-    }
-
-    fn addLegacy(self: *CwdHashes, h: [16]u8) void {
-        if (std.mem.eql(u8, &h, &self.canonical)) return;
-        for (self.legacy[0..self.legacy_len]) |existing| {
-            if (std.mem.eql(u8, &existing, &h)) return;
-        }
-        if (self.legacy_len < self.legacy.len) {
-            self.legacy[self.legacy_len] = h;
-            self.legacy_len += 1;
-        }
-    }
-};
 
 pub const ResolvedSessionPath = struct {
     path: []u8,
@@ -256,20 +198,7 @@ pub const ResolvedSessionPath = struct {
 };
 
 pub fn sessionCwdHash(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}![16]u8 {
-    if (canonicalSessionCwd(allocator, raw_cwd)) |canon| {
-        defer allocator.free(canon);
-        return hashCwd(canon);
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidCwd => {},
-    }
-    if (normalizeCanonicalSessionCwd(allocator, raw_cwd, @import("builtin").os.tag == .windows)) |norm| {
-        defer allocator.free(norm);
-        return hashCwd(norm);
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidCwd => return hashCwd(raw_cwd),
-    }
+    return ppaths.sessionCwdHash(allocator, raw_cwd);
 }
 
 pub fn sessionCwdHashesForStyle(
@@ -278,60 +207,11 @@ pub fn sessionCwdHashesForStyle(
     resolved_cwd: ?[]const u8,
     windows_style: bool,
 ) error{OutOfMemory}!CwdHashes {
-    const canon_owned = if (resolved_cwd) |resolved|
-        normalizeCanonicalSessionCwd(allocator, resolved, windows_style) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidCwd => null,
-        }
-    else
-        normalizeCanonicalSessionCwd(allocator, raw_cwd, windows_style) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidCwd => null,
-        };
-    defer if (canon_owned) |c| allocator.free(c);
-
-    const canonical_hash = if (canon_owned) |c| hashCwd(c) else hashCwd(raw_cwd);
-    var out: CwdHashes = .{ .canonical = canonical_hash };
-    if (raw_cwd.len > 0) {
-        out.addLegacy(hashCwd(raw_cwd));
-    }
-    if (resolved_cwd) |resolved| {
-        if (resolved.len > 0) out.addLegacy(hashCwd(resolved));
-    }
-    if (windows_style) {
-        if (canon_owned) |c| {
-            const backslash = try allocator.dupe(u8, c);
-            defer allocator.free(backslash);
-            for (backslash) |*ch| {
-                if (ch.* == '/') ch.* = '\\';
-            }
-            out.addLegacy(hashCwd(backslash));
-        }
-    }
-    return out;
+    return ppaths.sessionCwdHashesForStyle(allocator, raw_cwd, resolved_cwd, windows_style);
 }
 
 pub fn sessionCwdHashes(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}!CwdHashes {
-    const is_windows = @import("builtin").os.tag == .windows;
-    const canon_opt: ?[]u8 = canonicalSessionCwd(allocator, raw_cwd) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidCwd => null,
-    };
-    defer if (canon_opt) |c| allocator.free(c);
-    if (canon_opt) |canon| {
-        var out: CwdHashes = .{ .canonical = hashCwd(canon) };
-        if (raw_cwd.len > 0) out.addLegacy(hashCwd(raw_cwd));
-        if (is_windows) {
-            const backslash = try allocator.dupe(u8, canon);
-            defer allocator.free(backslash);
-            for (backslash) |*ch| {
-                if (ch.* == '/') ch.* = '\\';
-            }
-            out.addLegacy(hashCwd(backslash));
-        }
-        return out;
-    }
-    return sessionCwdHashesForStyle(allocator, raw_cwd, null, is_windows);
+    return ppaths.sessionCwdHashes(allocator, raw_cwd);
 }
 
 pub fn projectDirForHash(allocator: std.mem.Allocator, state_root: StateRoot, cwd_hash: []const u8) error{OutOfMemory}![]u8 {
@@ -793,24 +673,42 @@ pub const Writer = struct {
         // compaction state; an append leaves that state as it is.
         const stage_error = failureOf(stageMetaFile(self.dir, locked_meta));
         errdefer discardStagedMeta(self.dir);
-        if (replaces) if (stage_error) |err| return err;
+        if (replaces) if (stage_error) |err| {
+            if (!self.needs_repair) taken_back.* = true;
+            return err;
+        };
         if (self.needs_repair) {
             try self.rewriteAll(conversation);
             self.needs_repair = false;
             self.seen_shrink_epoch = conversation.shrink_epoch;
         }
-        // 前缀破坏(/retry 回卷、compact replaceWithOwned)后 append-only 假设失效:
-        // flushed_count 单调 + O_APPEND 意味着"回卷再涨回同长度"的重生成回合永不落盘,
-        // resume 读回的是被丢弃的旧回合(R2/F1)。据 conversation.shrink_epoch 察觉,
-        // 原子全量重写(tmp + renameReplace,崩溃窗口只丢本次重写,不产生半文件)。
         if (self.seen_shrink_epoch != conversation.shrink_epoch) {
-            try self.rewriteAll(conversation);
+            self.rewriteAll(conversation) catch |err| {
+                taken_back.* = true;
+                return err;
+            };
             self.seen_shrink_epoch = conversation.shrink_epoch;
         }
-        if (!replaces) try self.appendNew(conversation, taken_back);
+        const meta_only = !replaces and self.flushed_count == conversation.messages.items.len and self.flushed_count > 0;
+        const compaction_changed = meta_only and self.compactionDiffersFromDisk(conversation);
+        if (compaction_changed) {
+            if (stage_error) |err| {
+                self.meta_owed = true;
+                taken_back.* = true;
+                return err;
+            }
+            installStagedMeta(self.dir) catch |err| {
+                discardStagedMeta(self.dir);
+                self.meta_owed = true;
+                taken_back.* = true;
+                return err;
+            };
+            self.meta_owed = false;
+            self.content = if (self.digest) |*digest| digest.with(conversation.compact_boundary, conversation.compact_summary) else null;
+            return null;
+        }
+        if (!replaces and !meta_only) try self.appendNew(conversation, taken_back);
 
-        // From here on the conversation is on the disk: whatever happens to
-        // meta.json, the transcript keeps it.
         const meta_error: ?anyerror = stage_error orelse failureOf(installStagedMeta(self.dir));
         if (meta_error) |err| {
             discardStagedMeta(self.dir);
@@ -822,6 +720,14 @@ pub const Writer = struct {
         self.meta_owed = false;
         self.content = if (self.digest) |*digest| digest.with(conversation.compact_boundary, conversation.compact_summary) else null;
         return null;
+    }
+
+    fn compactionDiffersFromDisk(self: *const Writer, conversation: *const Conversation) bool {
+        const read = readMetaJsonWithSize(self.dir, self.allocator, false) catch return conversation.compact_boundary != 0 or conversation.compact_summary != null;
+        var parsed = read.parsed;
+        defer parsed.deinit();
+        const saved = compactStateIn(&parsed.value.object);
+        return saved.boundary != conversation.compact_boundary or !optionalBytesEql(saved.summary, conversation.compact_summary);
     }
 
     fn contentOnDisk(self: *const Writer, conversation: *const Conversation) ?ContentId {
@@ -874,12 +780,12 @@ pub const Writer = struct {
         if (tmp_fd < 0) return errnoOpenError();
         errdefer pfs.unlinkPath(@ptrCast(tmp_path.ptr)) catch {};
         self.fd = tmp_fd;
-        self.digest = .{};
+        var next_digest: content_id.Transcript = .{};
         errdefer if (self.fd != FD_UNSET) {
             _ = pfs.close(self.fd);
             self.fd = FD_UNSET;
         };
-        for (conversation.messages.items) |*m| try self.writeMessage(m);
+        for (conversation.messages.items) |*m| try writeMessageTo(self.allocator, self.fd, m, &next_digest);
         pfs.fsyncChecked(self.fd) catch return errnoSyncError();
         _ = pfs.close(self.fd);
         self.fd = FD_UNSET;
@@ -887,16 +793,21 @@ pub const Writer = struct {
         const path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl\x00", .{self.dir});
         if (@import("builtin").is_test) if (testing_hooks.before_replace) |hook| try hook(self.fd);
         if (pfs.renameReplace(@ptrCast(tmp_path.ptr), @ptrCast(path.ptr)) != 0) return errnoRenameError();
+        self.digest = next_digest;
         self.flushed_count = conversation.messages.items.len;
     }
 
     fn writeMessage(self: *Writer, m: *const msg_mod.Message) !void {
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        try writeMessageTo(self.allocator, self.fd, m, if (self.digest) |*digest| digest else null);
+    }
+
+    fn writeMessageTo(allocator: std.mem.Allocator, fd: pfs.Fd, m: *const msg_mod.Message, digest: ?*content_id.Transcript) !void {
+        var aw: std.Io.Writer.Allocating = .init(allocator);
         defer aw.deinit();
         try renderMessageJson(&aw.writer, m);
         try aw.writer.writeByte('\n');
-        try writeAllFd(self.fd, aw.written());
-        if (self.digest) |*digest| digest.append(aw.written());
+        try writeAllFd(fd, aw.written());
+        if (digest) |d| d.append(aw.written());
     }
 
     pub fn renderMessageJson(w: *std.Io.Writer, m: *const msg_mod.Message) !void {
@@ -1245,9 +1156,11 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
     var scanner = std.json.Scanner.initCompleteInput(nesting.allocator(), record);
     defer scanner.deinit();
     if ((scanner.next() catch return null) != .object_begin) return null;
-    var line: BoundedBytes = .{};
+    var name: BoundedBytes = .{};
+    var args: BoundedBytes = .{};
     var value: BoundedBytes = .{};
     var named = false;
+    var saw_args = false;
     while (true) {
         const key = switch (scanner.next() catch return null) {
             .object_end => break,
@@ -1255,12 +1168,11 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
             else => return null,
         };
         if (std.mem.eql(u8, key, "invocation_name")) {
-            if (named or !readJsonString(&scanner, &value)) return null;
-            line.put("/");
-            line.put(value.slice());
+            if (named or !readJsonString(&scanner, &name)) return null;
             named = true;
         } else if (std.mem.eql(u8, key, "arguments")) {
-            if (!named or (scanner.next() catch return null) != .object_begin) return null;
+            if (saw_args or (scanner.next() catch return null) != .object_begin) return null;
+            saw_args = true;
             while (true) {
                 const argument_key = switch (scanner.next() catch return null) {
                     .object_end => break,
@@ -1274,13 +1186,17 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
                 if ((scanner.next() catch return null) != .array_begin) return null;
                 while ((scanner.peekNextTokenType() catch return null) != .array_end) {
                     if (!readJsonString(&scanner, &value)) return null;
-                    appendArgument(&line, &value);
+                    appendArgument(&args, &value);
                 }
                 _ = scanner.next() catch return null;
             }
         } else scanner.skipValue() catch return null;
     }
     if (!named or (scanner.next() catch return null) != .end_of_document) return null;
+    var line: BoundedBytes = .{};
+    line.put("/");
+    line.put(name.slice());
+    line.put(args.slice());
     return utf8.pagePrefix(printableTitle(line.slice(), buf), TITLE_MAX_BYTES);
 }
 
@@ -2014,6 +1930,7 @@ fn replaceTranscriptFile(session_dir: []const u8, original: []const u8, repaired
     var repair_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const repair_path = try std.fmt.bufPrint(&repair_buf, "{s}/transcript.jsonl.repair.tmp\x00", .{session_dir});
     try writeDurableFile(repair_path, repaired);
+    errdefer pfs.unlinkPath(@ptrCast(repair_path.ptr)) catch {};
     if (pfs.renameReplace(@ptrCast(repair_path.ptr), @ptrCast(path.ptr)) != 0) return error.RenameFailed;
 }
 
@@ -2023,6 +1940,7 @@ fn backUpTranscript(session_dir: []const u8, original: []const u8) !void {
     var backup_tmp_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const backup_tmp = try std.fmt.bufPrint(&backup_tmp_buf, "{s}/transcript.jsonl.corrupt.tmp\x00", .{session_dir});
     try writeDurableFile(backup_tmp, original);
+    errdefer pfs.unlinkPath(@ptrCast(backup_tmp.ptr)) catch {};
     if (pfs.renameReplace(@ptrCast(backup_tmp.ptr), @ptrCast(backup_path.ptr)) != 0) return error.RenameFailed;
 }
 
@@ -2032,29 +1950,27 @@ fn replaceMetaFile(session_dir: []const u8, original: []const u8, repaired: []co
     var backup_tmp_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const backup_tmp = try std.fmt.bufPrint(&backup_tmp_buf, "{s}/meta.json.corrupt.tmp\x00", .{session_dir});
     try writeDurableFile(backup_tmp, original);
+    errdefer pfs.unlinkPath(@ptrCast(backup_tmp.ptr)) catch {};
     if (pfs.renameReplace(@ptrCast(backup_tmp.ptr), @ptrCast(backup_path.ptr)) != 0) return error.RenameFailed;
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
     var repair_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const repair_path = try std.fmt.bufPrint(&repair_buf, "{s}/meta.json.repair.tmp\x00", .{session_dir});
     try writeDurableFile(repair_path, repaired);
+    errdefer pfs.unlinkPath(@ptrCast(repair_path.ptr)) catch {};
     if (pfs.renameReplace(@ptrCast(repair_path.ptr), @ptrCast(path.ptr)) != 0) return error.RenameFailed;
 }
 
 fn writeDurableFile(path: []const u8, bytes: []const u8) !void {
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0) return errnoOpenError();
+    errdefer pfs.unlinkPath(@ptrCast(path.ptr)) catch {};
     var close_needed = true;
     defer {
         if (close_needed) _ = pfs.close(fd);
     }
-    var written: usize = 0;
-    while (written < bytes.len) {
-        const n = pfs.write(fd, bytes[written..]);
-        if (n <= 0) return error.WriteFailed;
-        written += @intCast(n);
-    }
-    try pfs.fsyncChecked(fd);
+    try Writer.writeAllFd(fd, bytes);
+    pfs.fsyncChecked(fd) catch return errnoSyncError();
     _ = pfs.close(fd);
     close_needed = false;
 }
@@ -3648,6 +3564,9 @@ fn applyMetaPatchUnderLocks(
     return true;
 }
 
+const META_LOCK_RETRY_BUDGET_MS: u64 = 250;
+const META_LOCK_RETRY_STEP_MS: u64 = 10;
+
 fn mutateInactiveSessionDir(allocator: std.mem.Allocator, session_dir: []const u8, patch: MetaPatch) MetaMutationError!void {
     const dir_z = try allocator.dupeZ(u8, session_dir);
     defer allocator.free(dir_z);
@@ -3667,12 +3586,32 @@ fn mutateInactiveSessionDir(allocator: std.mem.Allocator, session_dir: []const u
 
     try checkWritableFormat(session_dir, allocator);
 
-    var held = session_lock.SessionLock.acquire(session_dir) catch |err| return mapSessionLockError(err);
-    defer held.release();
-
     var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{session_dir}) catch return error.PathTooLong;
-    var lock = file_lock.acquire(lock_path, .{}) catch |err| return mapFileLockError(err);
+    const deadline = util_time.nowMs() + META_LOCK_RETRY_BUDGET_MS;
+    var held: session_lock.SessionLock = .{};
+    var lock: file_lock.Lock = undefined;
+    while (true) {
+        held = session_lock.SessionLock.acquire(session_dir) catch |err| {
+            const mapped = mapSessionLockError(err);
+            if ((mapped == error.SessionOpen or mapped == error.LockBusy) and util_time.nowMs() < deadline) {
+                util_time.sleepMs(META_LOCK_RETRY_STEP_MS);
+                continue;
+            }
+            return mapped;
+        };
+        lock = file_lock.acquire(lock_path, .{}) catch |err| {
+            held.release();
+            const mapped = mapFileLockError(err);
+            if ((mapped == error.SessionOpen or mapped == error.LockBusy) and util_time.nowMs() < deadline) {
+                util_time.sleepMs(META_LOCK_RETRY_STEP_MS);
+                continue;
+            }
+            return mapped;
+        };
+        break;
+    }
+    defer held.release();
     defer lock.release();
 
     _ = try applyMetaPatchUnderLocks(allocator, session_dir, patch, null, null);
@@ -3789,12 +3728,12 @@ pub fn mergeRefreshedMeta(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const legacy = std.json.parseFromSliceLeaky(std.json.Value, arena, legacy_bytes, .{}) catch |err| return switch (err) {
+    const legacy = json_depth.parseFromSliceLeaky(std.json.Value, arena, legacy_bytes, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidLegacyMeta,
     };
     if (legacy != .object) return error.InvalidLegacyMeta;
-    const shared = std.json.parseFromSliceLeaky(std.json.Value, arena, shared_bytes, .{}) catch |err| return switch (err) {
+    const shared = json_depth.parseFromSliceLeaky(std.json.Value, arena, shared_bytes, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidSharedMeta,
     };
@@ -3826,7 +3765,10 @@ pub fn mergeRefreshedMeta(
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = merged }, .{}, &out.writer) catch return error.OutOfMemory;
+    json_depth.write(std.json.Value{ .object = merged }, .{}, &out.writer) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        error.JsonNestingTooDeep => error.InvalidSharedMeta,
+    };
     out.writer.writeAll("\n") catch return error.OutOfMemory;
     if (out.written().len > MAX_META_BYTES) return error.MetaTooLarge;
     return out.toOwnedSlice() catch error.OutOfMemory;
@@ -4110,7 +4052,16 @@ pub fn deleteSessionIfUnchanged(
         try marker.write();
         if (retained == null) retained = try allocator.dupe(u8, dir);
     };
+    if (legacy_distinct and removed) removeLegacyAgentcoreBlobs(allocator, legacy_root.?.path, id);
     return .{ .legacy_retained = retained };
+}
+
+fn removeLegacyAgentcoreBlobs(allocator: std.mem.Allocator, legacy_root: []const u8, id: SessionId) void {
+    const blob_dir_z = std.fmt.allocPrintSentinel(allocator, "{s}/agentcore/sessions/{s}", .{ legacy_root, id.asSlice() }, 0) catch return;
+    defer allocator.free(blob_dir_z);
+    const st = pfs.statNoFollow(blob_dir_z.ptr) catch return;
+    if (st.kind != .directory) return;
+    util_fs.removeTreeNoFollow(allocator, blob_dir_z, .{ .max_depth = 16 }) catch {};
 }
 
 fn anyIsNoDirectory(dirs: []const []const []u8) bool {
@@ -4735,6 +4686,51 @@ test "write then load roundtrip" {
     try std.testing.expectEqualStrings("hello", conv2.messages.items[0].blocks[0].text);
     try std.testing.expectEqualStrings("hi there", conv2.messages.items[1].blocks[0].text);
     try std.testing.expectEqualStrings("follow up", conv2.messages.items[2].blocks[0].text);
+}
+
+test "a session holding values nested 300 levels deep writes, loads and keeps them byte for byte" {
+    const a = std.testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const tmp_home = util_fs.testing.perPidDir(&home_buf, "cc-zig-transcript-deep");
+    util_fs.testing.rmrfBestEffort(tmp_home);
+    defer util_fs.testing.rmrfBestEffort(tmp_home);
+    const deep_input = try json_depth.nested(a, "{\"command\":\"true\",\"x\":", 300, "}");
+    defer a.free(deep_input);
+    var writer = try Writer.init(a, "/dummy", .{ .path = tmp_home }, "m", genSessionId());
+    defer writer.deinit();
+    {
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "go");
+        const tu = try a.alloc(msg_mod.Block, 1);
+        tu[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Bash"), .input = try a.dupe(u8, deep_input) } };
+        try conv.append(.{ .role = .assistant, .blocks = tu });
+        const blocks = try a.alloc(msg_mod.Block, 1);
+        blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = try a.dupe(u8, deep_input), .is_error = true } };
+        try conv.append(.{ .role = .user, .blocks = blocks });
+        writer.flush(&conv);
+    }
+    var loaded = Conversation.init(a);
+    defer loaded.deinit();
+    try loadTranscript(&loaded, writer.dir, a);
+    try std.testing.expectEqual(@as(usize, 3), loaded.messages.items.len);
+    try std.testing.expectEqualStrings(deep_input, loaded.messages.items[1].blocks[0].tool_use.input);
+    try std.testing.expectEqualStrings(deep_input, loaded.messages.items[2].blocks[0].tool_result.content);
+
+    const deep_block = try json_depth.nested(a, "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"citation\",\"source\":", 300, "}]}");
+    defer a.free(deep_block);
+    var parsed = try parseMessageLine(deep_block, a);
+    defer parsed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), parsed.blocks.len);
+    try std.testing.expectEqualStrings(deep_block["{\"role\":\"assistant\",\"blocks\":[".len .. deep_block.len - 2], parsed.blocks[0].unknown);
+}
+
+test "mergeRefreshedMeta: a meta.json nested 300 levels deep is refused, not written back" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"title\":\"t\",\"x\":", 300, "}");
+    defer a.free(deep);
+    try std.testing.expectError(error.InvalidSharedMeta, mergeRefreshedMeta(a, "{\"title\":\"old\"}", deep, false));
+    try std.testing.expectError(error.InvalidLegacyMeta, mergeRefreshedMeta(a, deep, "{\"title\":\"new\"}", false));
 }
 
 test "delivery watermark round-trip:消息级与块级 delivered 随 transcript 持久化,缺字段默认 false" {
@@ -6086,6 +6082,129 @@ test "a rewrite that cannot replace the transcript closes its file once, changes
     for ([_][]const u8{ "meta.json.tmp", "transcript.jsonl.tmp" }) |name| try std.testing.expectError(error.OpenFailed, readFileForTest(a, rig.writer.dir, name));
     _ = try rig.flush();
     try expectSavedWhole(&rig.writer, &rig.conversation);
+}
+
+test "pure-projection compaction persists meta.json when free space fits meta but not a transcript copy" {
+    const a = std.testing.allocator;
+    defer FullDisk.empty();
+    defer testing_hooks.meta_stops_at = null;
+    var rig: ContentRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    const payload = try a.alloc(u8, 4096);
+    defer a.free(payload);
+    @memset(payload, 'a');
+    for (0..16) |_| {
+        try rig.conversation.appendText(.user, payload);
+        try rig.conversation.appendText(.assistant, payload);
+    }
+    _ = try rig.flush();
+    const before_identity = try fileIdentity(a, rig.writer.dir, "transcript.jsonl");
+
+    var preview = try rig.conversation.cloneForCompactPreview(a, 4);
+    defer preview.deinit();
+    const Summarizer = struct {
+        allocator: std.mem.Allocator,
+        fn summarize(self: *@This(), _: []const msg_mod.Message) ?[]u8 {
+            return self.allocator.dupe(u8, "compacted summary text") catch null;
+        }
+    };
+    var summarizer = Summarizer{ .allocator = a };
+    _ = try preview.conversation.compactWithSummaryReport(4, &summarizer, Summarizer.summarize);
+    try std.testing.expect(rig.conversation.replaceWithOwnedIfSuffixUnchanged(&preview.suffix, &preview.conversation));
+
+    FullDisk.fill(16 * 1024);
+    const outcome = rig.writer.flushWithOutcome(&rig.conversation);
+    FullDisk.empty();
+    try std.testing.expectEqual(FlushOutcome.written, outcome);
+    try std.testing.expect(!rig.writer.needs_repair);
+    try std.testing.expectEqual(before_identity, try fileIdentity(a, rig.writer.dir, "transcript.jsonl"));
+    for ([_][]const u8{ "meta.json.tmp", "transcript.jsonl.tmp" }) |name| {
+        try std.testing.expectError(error.OpenFailed, readFileForTest(a, rig.writer.dir, name));
+    }
+
+    var reopened = Conversation.init(a);
+    defer reopened.deinit();
+    try loadTranscript(&reopened, rig.writer.dir, a);
+    try std.testing.expectEqual(rig.conversation.compact_boundary, reopened.compact_boundary);
+    try std.testing.expectEqualStrings("compacted summary text", reopened.compact_summary.?);
+
+    try rig.conversation.restoreCompactState(rig.conversation.compact_boundary, "second summary");
+    testing_hooks.meta_stops_at = .write;
+    const zero_space = rig.writer.flushWithOutcome(&rig.conversation);
+    testing_hooks.meta_stops_at = null;
+    try std.testing.expectEqual(FlushOutcome{ .failed = .no_space }, zero_space);
+    try std.testing.expect(!rig.writer.needs_repair);
+    try std.testing.expectError(error.OpenFailed, readFileForTest(a, rig.writer.dir, "meta.json.tmp"));
+}
+
+test "failed meta-only compaction marks meta_owed so settleMeta persists meta.json once space returns" {
+    const a = std.testing.allocator;
+    defer testing_hooks.meta_stops_at = null;
+    var rig: ContentRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    for (0..4) |_| {
+        try rig.conversation.appendText(.user, "question");
+        try rig.conversation.appendText(.assistant, "answer");
+    }
+    const before = try rig.flush();
+
+    try rig.conversation.restoreCompactState(4, "deferred summary");
+    testing_hooks.meta_stops_at = .write;
+    const failed = rig.writer.flushWithOutcome(&rig.conversation);
+    testing_hooks.meta_stops_at = null;
+    try std.testing.expectEqual(FlushOutcome{ .failed = .no_space }, failed);
+    try std.testing.expect(rig.writer.meta_owed);
+    try std.testing.expect(!rig.writer.needs_repair);
+    try std.testing.expect(rig.writer.contentId().?.eql(before));
+    try std.testing.expect(before.eql(try rig.onDisk()));
+
+    rig.writer.settleMeta(&rig.conversation);
+    try std.testing.expect(!rig.writer.meta_owed);
+    const settled = rig.writer.contentId().?;
+    try std.testing.expect(!settled.eql(before));
+    try std.testing.expect(settled.eql(try rig.onDisk()));
+
+    var reopened = Conversation.init(a);
+    defer reopened.deinit();
+    try loadTranscript(&reopened, rig.writer.dir, a);
+    try std.testing.expectEqual(@as(usize, 4), reopened.compact_boundary);
+    try std.testing.expectEqualStrings("deferred summary", reopened.compact_summary.?);
+
+    try rig.conversation.restoreCompactState(4, "retried after rename error");
+    testing_hooks.meta_stops_at = .rename;
+    const rename_failed = rig.writer.flushWithOutcome(&rig.conversation);
+    testing_hooks.meta_stops_at = null;
+    try std.testing.expectEqual(FlushOutcome{ .failed = .permission_denied }, rename_failed);
+    try std.testing.expect(rig.writer.meta_owed);
+    try std.testing.expect(!rig.writer.needs_repair);
+
+    rig.writer.settleMeta(&rig.conversation);
+    try std.testing.expect(!rig.writer.meta_owed);
+
+    var reopened_after_rename = Conversation.init(a);
+    defer reopened_after_rename.deinit();
+    try loadTranscript(&reopened_after_rename, rig.writer.dir, a);
+    try std.testing.expectEqualStrings("retried after rename error", reopened_after_rename.compact_summary.?);
+}
+
+test "writeDurableFile removes its tmp file on write failure" {
+    const a = std.testing.allocator;
+    defer FullDisk.empty();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+
+    try writeTestFile(a, dir, "transcript.jsonl", "original\n");
+    FullDisk.fill(4);
+    try std.testing.expectError(error.NoSpace, replaceTranscriptFile(dir, "original\n", "repaired longer text\n"));
+    FullDisk.empty();
+    try std.testing.expectError(error.OpenFailed, readFileForTest(a, dir, "transcript.jsonl.corrupt.tmp"));
+    try std.testing.expectError(error.OpenFailed, readFileForTest(a, dir, "transcript.jsonl.repair.tmp"));
 }
 
 test "a meta.json.tmp left by a crash is never taken for the new meta.json" {
@@ -7920,4 +8039,18 @@ test "a delete that names the version it means removes only that version, wherev
     try std.testing.expect(outcome.legacy_retained == null);
     try std.testing.expect(!hasTranscriptFile(rig.writer.dir));
     try std.testing.expect(isSessionDeleted(shared, id.asSlice()));
+}
+
+test "skillInvocationTitle accepts arbitrary JSON key order and rejects duplicates or missing name (#1795)" {
+    var buf: TitleBuffer = undefined;
+    const reordered = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"extra\":1,\"values\":[\"pr\",\"1795\",\"needs quote\"]},\"invocation_name\":\"review\"}";
+    try std.testing.expectEqualStrings("/review pr 1795 \"needs quote\"", skillInvocationTitle(reordered, &buf).?);
+    const ordered = "{\"type\":\"metask.skill-invocation/v1\",\"invocation_name\":\"review\",\"arguments\":{\"values\":[\"pr\"]}}";
+    try std.testing.expectEqualStrings("/review pr", skillInvocationTitle(ordered, &buf).?);
+    const dup_args = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]},\"arguments\":{\"values\":[\"b\"]},\"invocation_name\":\"review\"}";
+    try std.testing.expect(skillInvocationTitle(dup_args, &buf) == null);
+    const dup_name = "{\"type\":\"metask.skill-invocation/v1\",\"invocation_name\":\"a\",\"invocation_name\":\"b\"}";
+    try std.testing.expect(skillInvocationTitle(dup_name, &buf) == null);
+    const missing_name = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]}}";
+    try std.testing.expect(skillInvocationTitle(missing_name, &buf) == null);
 }

@@ -1,21 +1,5 @@
 # AgentCore binary library ABI v1
 
-The [Node SDK](../sdk/node/README.md) maps revision 39 to Node-API 8. `uint64_t`
-fields and parameters are JavaScript `bigint`; JSON documents are parsed as JSON,
-so the integers in them are numbers. `exportCheckpoint()` and `exportState()`
-return the ABI checkpoint stream as bytes. The logical Session's content-addressed
-tool results are not part of it: a Host copies them from and into the directories
-`describe` reports as `artifacts`, where `root` holds `tool-results/sha256/` (null
-without an artifact store) and `earlier_root` is a saved Session's read-only
-fallback (else null). The host supplies workspace, credentials, permissions and tool
-registrations on restore. Restore also takes the current host's model capabilities,
-durable budget and journal mode. The checkpoint supplies the prompt profile.
-Node maps the per-operation `limits` option on export and restore to
-`checkpoint_limits_v1`. Node runs synchronous ABI compaction on a session
-worker and exposes its context estimates and usage counters as bigints.
-`compact({ compactId })` supplies the host operation ID, which must be
-nonzero and greater than the last admitted ID.
-
 The AgentCore bundle is a thin binary facade over the existing internal
 execution engine. Consumers do not add implementation source to their build
 graph, and the Host owns all UI. AgentCore is versioned and distributed as an
@@ -161,7 +145,7 @@ skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
 stays removed. This is not a general v1 stability promise.
 
-Pin the exact bundle by commit. This fork follows upstream `5c571c08`.
+Pin the exact bundle by commit. This fork follows upstream `38ad6f40e`.
 Upgrade the header, SDK, and library together.
 
 The current experimental bundle is **ABI v1 revision 39**. Revision 39 is a
@@ -563,8 +547,8 @@ scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
 in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
 prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
-`CODEX_HOME` and `METACODES_HOME` unset, so a developer's
-`~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
+`CODEX_HOME`, `METACODES_HOME`, `METACODES_SESSIONS_DIR` and `METASK_HOME`
+unset, so a developer's `~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
 gate observes (#1229). The Cargo steps get the developer's toolchain as an
 explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
 `.cargo` and `.rustup` under the real `HOME`, or under the account's home
@@ -649,7 +633,7 @@ access.
 The [npm Zig entry point](../scripts/npm/main/README.md#zig) resolves the
 bundle for the build target and checks its package version and ABI
 revision. Both Zig build entry points check the
-SHA-256 of the static library and the three imported Zig sources against
+SHA-256 of the static library and the four imported Zig sources against
 `manifest.json` before linking. They reject deployment targets older than
 the producer's glibc or macOS minimum in `target.zig_target`.
 Its `link(exe, dep)` helper exposes the existing `metask_agentcore` module as
@@ -1085,6 +1069,16 @@ it is destroyed, as the CLI's App does, and its Sessions record spans only
 when they persist a transcript (`persist_transcript = 1`); an ephemeral
 Session has no directory to record into.
 
+On POSIX Hosts, when the process starts with `SIGIO` set to its default or
+ignored disposition, the library keeps a no-op `SIGIO` handler installed so
+internal I/O cancellation stays active across overlapping Runtime lifetimes.
+That handler remains installed after all Runtime instances are destroyed
+(it is not restored to default or ignored), so Hosts must not unload the
+dynamic library while the process continues running. A custom `SIGIO` handler
+installed by the Host (including one with `SA_RESTART`) is preserved as-is;
+do not set `SA_RESTART` on a Host-installed `SIGIO` handler, or cancellation
+and connect timeouts will fail to wake blocking I/O reads and writes.
+
 `SessionHostConfigV1.permission_mode_code` is the Session's default
 permission mode. The header lists each code's canonical name (`default`,
 `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) and the spellings a
@@ -1143,12 +1137,14 @@ so later writes and an attempted successful return cannot hide an earlier
 failure.
 
 `HOST_OK` requires a known non-zero media code, canonical empty detail, and a
-healthy sink. AgentCore commits the bytes to the Session artifact store even
-for a short payload. When the full content fits the result budget, the kernel
-projects it inline for the model. Otherwise the model receives a receipt with
-the SHA-256 artifact ID, length, media type and preview. The ID depends only
-on the stored bytes and is stable across machines. The model can use
-`ReadArtifact` with that ID to read the full content in ranges.
+healthy sink. AgentCore spools even small results. After publication, the
+Conversation receives the complete payload inline when it is valid UTF-8 and
+fits both the per-result and turn budgets. Otherwise the model receives a
+content-addressed envelope with the artifact ID, SHA-256, length, media type,
+and a bounded preview. `ReadArtifact` returns the original bytes, using base64
+for chunks that are not valid UTF-8. If publication fails and AgentCore can
+retain the result inline, it replaces each invalid byte with U+FFFD before
+applying the budgets. No temporary or machine-local path enters model input.
 `ReadArtifact` is frozen into the Session tool directory before the first
 provider request, preserving the prompt-cache prefix.
 
@@ -1159,18 +1155,10 @@ bounded UTF-8 ownership contract and is released exactly once; success detail
 is illegal. A callback should stop producing immediately after a non-OK sink
 status. `session_run_input` remains the callback quiescence boundary.
 
-Node's `streamTool` transfers each JS write to the waiting SDK callback
-thread and resolves the write promise after the sink responds. Python's
-`stream_tool` writes directly on that thread. In Node, an optional
-`timeoutMs` on either host tool form starts at native dispatch, including time
-queued for JavaScript. The binding skips expired calls, signals running handlers
-with `TimeoutError`, discards late completions and returns `HOST_FAILED` with
-UTF-8 detail `<name> timed out`. With `abortOnTimeout: true`, the callback
-calls `abort(run_id, ABORT_TIMEOUT)` before returning the failure. The tool
-result enters the conversation and the Run ends with `aborted`. Node applies
-the same deadline clock to Session `uiTimeoutMs`. Expired UI requests and
-outstanding prompts cancelled by a Run abort return `UI_CANCELLED`. A Session
-without a UI handler reports `UI_UNAVAILABLE`.
+Node registers `hostStreamTools`. A handler writes `Uint8Array` chunks to
+`context.sink` and checks the synchronous status of each write. Python's
+`stream_tool` writes directly on the callback thread. Node hosts own tool
+and UI deadlines and can abort a Run with `ABORT_TIMEOUT`.
 
 Each contributed provider name is the reversible namespaced global tool name,
 is classified as native `execute`, and remains subject to Session selection,
@@ -1615,6 +1603,16 @@ of a tool batch. Three pressures start it:
 | Provider refusal | The provider rejects the request as exceeding its context window. A window that fills while the answer is streaming does not start one: that Run ends (see "Model failure detail") | `context_window_exceeded_recovery` |
 | Checkpoint capacity | The durable estimate reaches `soft_bytes` (what `RUN_RESULT_COMPACTION_RECOMMENDED` reports), or the next sampling request would not fit under `hard_bytes` (or `provider_request_cap_bytes`) beside the durable state | `durable_capacity_threshold`, `durable_capacity_recovery` |
 
+For inline images on budgeted Runs, AgentCore forwards
+`provider_request_cap_bytes` into the agent loop's separate
+`provider_request_bytes_cap` (leaving `image_request_bytes_cap` for image bytes
+only). Only when `provider_request_cap_bytes` is explicitly set below 16 MiB
+does the loop replace over-budget undelivered new images on a vision-capable
+model with descriptive text placeholders (emitting a `notification` event) and
+refuse the request if cleared stubs still exceed the cap. At the default 16 MiB
+cap or larger, undelivered new images are left untouched and sent as provided,
+matching delivered-image clearing behavior.
+
 `summary_fallback` and `tool_result_pressure` replace the cause when the
 summary request failed (the kernel's degraded replacement, which keeps the
 user's own requests) or oversized tool results had to be cut as well. A
@@ -1762,9 +1760,16 @@ returns `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` without publishing a handle.
 The diagnostic says whether bubblewrap is missing or is installed and cannot
 create a sandbox, and what the user can do; show it as it is. On Linux and macOS the bundle also includes `bin/metacodes-fs-helper`, listed
 and hashed in `files`. Native file operations under an enabled sandbox use
-that helper; deploy it beside the Host executable or set the trusted Host
-environment variable `METACODES_SANDBOX_HELPER` to its absolute path. There is
-no PATH/project-config lookup and no unsandboxed file-operation fallback. The
+that helper. The trusted Host environment variable `METACODES_SANDBOX_HELPER`
+names it by absolute path; a relative value refuses the operation. Without the
+variable the library takes the first `metacodes-fs-helper` that exists in the
+directory of the loaded AgentCore shared library, the directory of the Host
+executable, and `<library dir>/../bin`, each resolved through symbolic links.
+The bundle, the Python wheel and the Node package ship it in one of those
+places, so a Host that loads the library from them deploys nothing more. A Host
+that links the static library has no library directory and keeps the helper
+beside its executable. There is
+no PATH/project-config/working-directory lookup and no unsandboxed file-operation fallback. The
 helper is an implementation dependency; its private fd-passing protocol adds
 no ABI table, struct field or negotiated capability. Windows currently cannot
 admit a sandboxed shell Session. See [sandbox execution](SANDBOX_DESIGN.md).
@@ -2060,8 +2065,8 @@ but the objective is fixed-width, so charging the goal never changes its
 size. A new or edited objective, and clear, are admitted against the durable
 budget before anything changes (`CHECKPOINT_BUDGET_REQUIRED`). A Session
 without a goal keeps writing marker 8 or 9, readable by earlier libraries.
-Restore brings the goal back with its id and usage. The Node binding reads
-`goal->get` to populate both `session.getGoal()` and `session.describe().goal`.
+Restore brings the goal back with its id and usage. The Node binding exposes
+`goal->get` through `session.getGoal().goal`.
 
 ### Teams
 
@@ -2148,7 +2153,7 @@ lead before its `TeamCreate`, is refused `no_team`; an unknown teammate is
 
 ### Active-Run input
 
-Node `submit(text, { inputId })` and Python `submit(text, input_id=...)` pass
+Node `submit(text, inputId)` and Python `submit(text, input_id=...)` pass
 the host's correlation ID through to `submit_input`. Automatic IDs start at
 1 in each Run and advance past the largest accepted ID.
 
@@ -2981,9 +2986,9 @@ product decision.
 ### MCP Runtime catalog and Session view
 
 The Node binding maps these calls to `applyMcpConfiguration`, `refreshMcp`,
-`describeMcp` and `updateMcpSelection`. The Runtime operations return promises
-and the host supplies a stdio command or a connector for each server.
-[Node MCP guide](../sdk/node/README.md#mcp-servers)
+`describeMcp` and `updateMcpSelection`. `describeMcp` and `updateMcpSelection` are synchronous.
+The host supplies a connector for each server, including stdio.
+[Node MCP guide](../sdk/node/README.md#host-mcp-servers)
 
 Revision 32 supports exact MCP `2026-07-28`, `2025-11-25`, and `2025-06-18`
 connections. Public negotiation codes preserve Revision 6 meanings:
@@ -4162,11 +4167,9 @@ names the files that did not parse.
 
 ### Saved sessions
 
-Node exposes the transcript slots as Promise-returning Runtime methods that take the
-request object as it is.
-Python exposes them as synchronous Runtime methods. On a structured refusal,
-both preserve the status and diagnostic in `AgentCoreError` and decode the
-failure object from `out_result_json` into its `failure` attribute.
+Node's `exportSession` and `importSession` return Promises. The remaining
+transcript methods return synchronously, as do Python's transcript methods.
+For a structured refusal, inspect `error.refusal` in Node.
 
 The `transcript` table reads the sessions the CLI and AgentCore Hosts save
 under `<sessions root>/projects/<cwd hash>/<session id>/` (`transcript.jsonl`,
@@ -4831,7 +4834,7 @@ is the holder's side:
 |---|---|---|
 | `poll` | `host_wakeups`: how many loops the Host itself runs for the session | `{"request":null}` or `{"request":{"request_id","requester_product","requested_at_ms"}}` |
 | `decline` | `request_id`, `reason`: `host_queue` or `host_busy` | `{}` |
-| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` |
+| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` (optional `"turn_unsaved":true` when `reason` is `background_job` and a retry of the pending transcript save still fails) |
 | `abort_yield` | `reason` | `{}` |
 | `confirm_synced` | `content_id` | see "The sync gate" |
 
@@ -5013,7 +5016,7 @@ is in progress, call `jobs->list` with `{}` for an unconditional snapshot.
 Wait for the query to return before destroying the Session.
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
-with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
+with `status` `running`, `exited`, `killed` or `failed`. A Windows shell job that exits with a negative code is `exited` with that code in `exit_code`; a POSIX shell job ended by a signal remains `killed` with its negative signal number in `exit_code`. A `scheduled` job is
 `{"kind":"scheduled","id","next_fire_unix","recurring","dynamic_wakeup"}`,
 `recurring` being its cron expression or null for a one-shot job.
 `dynamic_wakeup` is always a boolean in this library, copied from the scheduler:
@@ -5539,12 +5542,21 @@ effect. It is `BUSY` while a background sub-agent runs. `problems` reports what 
 the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
-A `PreToolUse` hook that gives no complete verdict (it times out, the call's
-hooks run out of their shared time, its shell or program cannot start,
-PowerShell cannot parse it, its `shell` or `args` value is invalid, its output
-passes 4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
+A `PreToolUse` hook that gives no complete verdict (it times out, ends by a
+POSIX signal or a Windows error status such as `0xC0000005` (an NTSTATUS value
+of error severity; ordinary negative exit codes such as `-1` do not count),
+the call's hooks run out of their shared time, its shell or program cannot
+start, PowerShell cannot parse it, its `shell` or `args` value is invalid,
+its output passes 1 MiB, or the Run is stopped while it runs) blocks the call,
+unlike Claude Code,
 and the Session sends a `notification` event that names the hook and the
 cause ([API.md](API.md#pretooluse-hooks-that-give-no-complete-verdict)).
+`additionalContext` returned by `PostToolUse`, `PreCompact`, or `PostCompact`
+hooks (single or accumulated across multiple hooks on the same event) is
+repaired with U+FFFD if it contains invalid UTF-8 bytes and then capped at
+16 KiB (16384 UTF-8 bytes) on a valid UTF-8 codepoint boundary with a
+truncation trailer stating the omitted and total repaired UTF-8 byte counts;
+`updatedInput` is not truncated.
 
 `describe` reports `run_control`: `project_rules` is `ignored` or `enforced`
 (whether a project's active rule bundle gates the Session's Runs),
@@ -5587,7 +5599,8 @@ effort is set.
 `set_route` moves the Session to another provider connection, the TUI's
 provider switch: the provider, protocol, endpoint, credential and model change
 together, with the codes and rules of `SessionHostConfigV1` (an empty or
-missing `base_url` lets the protocol choose its official endpoint). The
+missing `base_url` lets the protocol choose its official endpoint, or Metask's
+`https://www.metask-ai.com/v1/messages` for Anthropic Messages). The
 conversation, task ledger, permission grants, background work and the
 reasoning effort stay; an effort the new provider cannot take is
 `effort_unsupported`, so a Host clears it with `set_reasoning_effort` first.

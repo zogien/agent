@@ -92,6 +92,7 @@ test {
     _ = @import("component/permission_name_normalization_test.zig");
     _ = @import("component/permission_settings_file_test.zig");
     _ = @import("component/permission_unanswered_test.zig");
+    _ = @import("component/refused_turn_test.zig");
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/plugin_runtime_test.zig");
     _ = @import("component/progress_updates_test.zig");
@@ -192,4 +193,5 @@ test {
     _ = @import("integration/mcp_sse_oauth_test.zig");
     _ = @import("integration/skills_e2e_test.zig");
     _ = @import("integration/tool_abort_test.zig");
+    _ = @import("component/threaded_io_sigio_test.zig");
 }

@@ -15,7 +15,7 @@ export function stageMain(root, version) {
     .version = "${version}",
     .fingerprint = 0x8e35bc02117da159,
     .minimum_zig_version = "0.16.0",
-    .paths = .{ "build.zig", "build.zig.zon", "bundle.zig", "package.json", "platforms.json", "location.js", "binding.js", "mcp.js" },
+    .paths = .{ "build.zig", "build.zig.zon", "bundle.zig", "package.json", "platforms.json", "location.js", "binding.js" },
 }
 `);
   const files = {
@@ -26,7 +26,6 @@ export function stageMain(root, version) {
     "bundle.zig": "../../sdk/zig/build.zig",
     "binding.js": "../../sdk/node/index.js",
     "binding.d.ts": "../../sdk/node/index.d.ts",
-    "mcp.js": "../../sdk/node/mcp.js",
     "README.md": "./main/README.md",
   };
   for (const [file, source] of Object.entries(files)) {

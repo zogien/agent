@@ -16,6 +16,9 @@ never this file (`zig build release:notices` fails when it is stale).
 | GMP 6.3.0 | statically linked into the Lean governance kernel (`metacodes-lean-kernel[.exe]`), downloaded on demand as a separate verified archive (`metacodes-lean-kernel`), built from this repository's `control-plane/lean` sources and therefore relinkable by any recipient | https://gmplib.org | LGPL-3.0-or-later OR GPL-2.0-or-later; texts retained at `vendor/lean-runtime/gmp-COPYING.LESSERv3`, `vendor/lean-runtime/gmp-COPYINGv3`, `vendor/lean-runtime/gmp-COPYINGv2` and shipped inside the Lean kernel archive under `share/licenses/` |
 | libuv 1.49.2 | statically linked into the Lean governance kernel (`metacodes-lean-kernel[.exe]`), downloaded on demand as a separate verified archive (`metacodes-lean-kernel`), built from this repository's `control-plane/lean` sources and therefore relinkable by any recipient | https://github.com/libuv/libuv | MIT; texts retained at `vendor/lean-runtime/libuv-LICENSE`, `vendor/lean-runtime/libuv-LICENSE-extra` and shipped inside the Lean kernel archive under `share/licenses/` |
 
+Hangzhou Yuan Renwu Technology Co., Ltd. signs the Windows x86_64 copies of
+ripgrep, TinyKG and TinyKGd with Authenticode.
+
 Historical tree-sitter and TinyKG source snapshots remain in Git history but are
 not part of the current source tree. Before public launch, run a complete history
 and release-artifact license scan and confirm that the binary manifest, upstream

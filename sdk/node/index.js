@@ -3,10 +3,10 @@
 // See README.md; the native bridge is src/addon.c.
 
 const fs = require('node:fs');
-const mcp = require('./mcp');
-const { addonPath, candidateLibraryPaths } = require('./location');
+const os = require('node:os');
 const path = require('node:path');
 const { isUint8Array } = require('node:util/types');
+const { isMainThread } = require('node:worker_threads');
 
 const ABI_REVISION = 39;
 const AUTO_TITLE_DEFAULT = 0;
@@ -17,16 +17,18 @@ const SYNC_GATE_ON = 1;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
+  'ReadArtifact', 'ApplyPatch', 'NotebookEdit', 'Monitor', 'PushNotification', 'CodeMap', 'FindSymbol',
+  'KgRemember', 'KgRecall', 'KgContext', 'FormalAuditTask',
+  'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup',
+  'WebSearch', 'WebFetch', 'AskUserQuestion',
   'ListMcpResourcesTool', 'ReadMcpResourceTool',
   'EnterWorktree', 'ExitWorktree',
   'ToolSearch', 'CallTool',
   'Agent', 'Task', 'TaskBatch',
-  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
-  'WebSearch', 'WebFetch', 'AskUserQuestion', 'ReadArtifact',
-  'KgRemember', 'KgRecall', 'KgContext',
+  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop', 'TaskOutput',
 ];
 const DEFAULT_TOOLS = ['Read', 'Glob', 'Grep'];
-const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
+const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell', 'Monitor'];
 // The CLI agent loop's own default (packages/coding/src/core/agent_loop.zig Options.max_turns).
 const DEFAULT_MAX_TURNS = 400;
 const MAX_TURNS = 1000;
@@ -51,14 +53,22 @@ const LOG_STDERR = { allowed: 0, suppressed: 1 };
 const INSTALL_LAYOUTS = { development: 0, release: 1 };
 const SIGNAL_POLICIES = { default: 0, sigpipe_ignored: 1 };
 const TELEMETRY = { off: 0, on: 1 };
+const PLUGIN_LAYERS = { builtin: 1, personal: 2, project: 3, session: 4, managed: 5 };
+const TEAM_ROLES = { lead: 1, member: 2 };
 const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
+const RUN_JOURNAL_MODES = { ephemeral: 0, durable_workspace: 1 };
+const TIME_CONTEXTS = { system: 0, utc_offset: 1, off: 2 };
+const SKILL_SCOPES = { user: 1, workspace: 2 };
+const SKILL_STATES = { on: 0, name_only: 1, user_invocable_only: 2, off: 3 };
+const GOAL_ACTIONS = { pause: 1, activate: 2, complete: 3, block: 4 };
+const COMPACT_OUTCOMES = { 1: 'compacted', 2: 'no_change', 3: 'degraded', 4: 'aborted' };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const RESTORE_OPTIONS = [
+  'durableBudget', 'runJournalMode', 'limits', 'skillCatalog', 'skillPolicy', 'mcpSelection', 'team',
   'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
   'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
   'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
-  'limits', 'uiTimeoutMs', 'durableBudget', 'runJournalMode', 'mcpSelection', 'team', 'skillCatalog', 'skillPolicy',
 ];
 const CAPABILITY_SUPPORTED = 1;
 const CAPABILITY_UNSUPPORTED = 2;
@@ -91,18 +101,45 @@ const RUN_INPUT_GOAL_CONTINUATION = 4;
 const RUN_INPUT_CONTINUE_HISTORY = 5;
 const HOST_OK = 0;
 const HOST_FAILED = 1;
-const HOST_REJECTED = 2;
+const HOST_STATUS = { ok: HOST_OK, failed: HOST_FAILED, rejected: 2, fatal: 3 };
+const HOST_MEDIA = { text_utf8: 1, json: 2, binary: 3 };
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
 const UI_CANCELLED = 3;
 const UI_UNRENDERABLE = 4;
+const TOOL_NOT_STARTED = 'the Run was aborted before this tool started';
+const TOOL_OUTCOME_UNKNOWN = 'the Run was aborted while this tool was running; its outcome is unknown and its effects may have happened';
+
+const { nativePaths } = require('./location');
+
+function libraryFileName() {
+  if (process.platform === 'darwin') return 'libmetask_agentcore.dylib';
+  if (process.platform === 'win32') return 'metask_agentcore.dll';
+  return 'libmetask_agentcore.so';
+}
+
+/** Where the AgentCore shared library is looked for, in order. */
+function candidateLibraryPaths(explicit) {
+  if (explicit) return [path.resolve(explicit)];
+  const location = nativePaths();
+  if (location.sharedLibrary) return [location.sharedLibrary];
+  const name = libraryFileName();
+  const paths = [];
+  if (process.env.METACODES_AGENTCORE_LIB) paths.push(path.resolve(process.env.METACODES_AGENTCORE_LIB));
+  paths.push(path.join(location.libDir, name));
+  if (process.env.METACODES_AGENTCORE_SDK) paths.push(path.join(process.env.METACODES_AGENTCORE_SDK, 'lib', name));
+  const opt = path.join(os.homedir(), '.local', 'opt');
+  paths.push(path.join(opt, 'metacodes', 'sdk', 'agentcore', 'lib', name));
+  paths.push(path.join(opt, 'metacodes-dev', 'sdk', 'agentcore', 'lib', name));
+  return paths;
+}
 
 let native = null;
 let loadedLibrary = null;
 
 function loadNative(explicit) {
   if (!native) {
-    const addon = addonPath(ABI_REVISION);
+    const addon = nativePaths().addonPath;
     if (!fs.existsSync(addon)) {
       throw new Error(`metacodes: no native addon for ${process.platform}-${process.arch} at ${addon}`);
     }
@@ -117,8 +154,7 @@ function loadNative(explicit) {
   const tried = [];
   for (const candidate of candidateLibraryPaths(explicit)) {
     if (fs.existsSync(candidate)) {
-      if (native.abiRevision !== ABI_REVISION || native.load(candidate) !== ABI_REVISION)
-        throw new Error('AgentCore Node binding ABI revision mismatch');
+      native.load(candidate);
       loadedLibrary = candidate;
       return native;
     }
@@ -126,10 +162,89 @@ function loadNative(explicit) {
   }
   const error = new Error(
     'metacodes: AgentCore shared library not found. Set METACODES_AGENTCORE_LIB, or ' +
-      `METACODES_AGENTCORE_SDK to an AgentCore bundle. Tried: ${tried.join(', ')}`,
+      'METACODES_AGENTCORE_SDK to an AgentCore bundle. A metacodes install keeps the SDK under ' +
+      '<prefix>/sdk/agentcore only when it is installed with one, and an install or update without one ' +
+      'removes it: install it again with scripts/install.sh --sdk <AgentCore bundle> (or --dev --with-sdk ' +
+      `from a checkout), or install.ps1 -Sdk <AgentCore bundle> on Windows. Tried: ${tried.join(', ')}`,
   );
   error.code = 'LIBRARY_NOT_FOUND';
   throw error;
+}
+
+// JSON for a value a handler returned. A value JSON.stringify throws on (a
+// BigInt, a cycle) or turns into undefined (a function, a symbol) is the
+// handler's error: it must reach the rejection handler that completes the
+// pending call, not escape as an unhandled rejection that kills the host or
+// leaves AgentCore waiting for a call that never completes.
+function copyCapabilities(entries) {
+  if (!Array.isArray(entries) || entries.length > MAX_MODEL_CAPABILITIES) {
+    throw new RangeError(`modelCapabilities must be an array of at most ${MAX_MODEL_CAPABILITIES} models`);
+  }
+  return entries.map((entry) => {
+    const { model, imageInput, maxInputTokens = 0, maxTokens = 0 } = entry ?? {};
+    if (typeof model !== 'string' || model === '') throw new TypeError('model capability needs a non-empty model');
+    if (imageInput !== undefined && typeof imageInput !== 'boolean') throw new TypeError('imageInput must be a boolean');
+    for (const limit of [maxInputTokens, maxTokens]) {
+      if (!Number.isInteger(limit) || limit < 0 || limit > 0xffffffff) {
+        throw new RangeError('model token limits must be unsigned 32-bit integers');
+      }
+    }
+    if (imageInput === undefined && !maxInputTokens && !maxTokens) {
+      throw new TypeError('model capability requires imageInput or a nonzero token limit');
+    }
+    const imageCode = imageInput === undefined ? 0 : imageInput ? CAPABILITY_SUPPORTED : CAPABILITY_UNSUPPORTED;
+    return { model, imageInput: imageCode, maxInputTokens, maxTokens };
+  });
+}
+
+function runtimeSettings(settings, runtimeSessionsDir) {
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) throw new TypeError('settings must be an object');
+  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr,
+    modelPrices, installLayout, signalPolicy, telemetry, kgServiceExecutable, writerProduct, ...rest } = settings;
+  const [unknown] = Object.keys(rest);
+  if (unknown !== undefined) throw new TypeError(`settings has no field ${unknown}`);
+  if (runtimeSessionsDir !== undefined && runtimeSessionsDir !== sessionsDir) throw new TypeError('sessionsDir and settings.sessionsDir differ');
+  const strings = { stateDir, sessionsDir, logModules, logFile, kgServiceExecutable, writerProduct };
+  for (const [name, value] of Object.entries(strings)) {
+    if (value !== undefined && typeof value !== 'string') throw new TypeError(`${name} must be a string`);
+  }
+  for (const [name, value, codes] of [['logLevel', logLevel, LOG_LEVELS], ['logStderr', logStderr, LOG_STDERR]]) {
+    if (value !== undefined && !Object.hasOwn(codes, value)) throw new Error(`${name} must be one of ${Object.keys(codes).join(', ')}`);
+  }
+  if (!Object.values(strings).some(Boolean) &&
+      [logLevel, logStderr, modelPrices, installLayout, signalPolicy, telemetry].every((value) => value === undefined)) return null;
+  if (modelPrices !== undefined && !Array.isArray(modelPrices)) throw new TypeError('modelPrices must be an array');
+  const resolved = (value) => (value ? path.resolve(value) : '');
+  return {
+    stateDir: resolved(stateDir),
+    sessionsDir: resolved(sessionsDir),
+    logModules: logModules ?? '',
+    logFile: resolved(logFile),
+    logLevelCode: logLevel === undefined ? 0 : LOG_LEVELS[logLevel],
+    logStderrCode: logStderr === undefined ? 0 : LOG_STDERR[logStderr],
+    modelPrices: Array.from(modelPrices ?? [], (entry) => {
+      requireObject('model price', entry);
+      const { model, inputPerMtok, outputPerMtok, cacheReadPerMtok, cacheWritePerMtok } = entry;
+      return { model: requireString('model', model), inputPerMtok, outputPerMtok, cacheReadPerMtok, cacheWritePerMtok };
+    }),
+    installLayoutCode: installLayout === undefined ? 0 : enumCode(INSTALL_LAYOUTS, 'installLayout', installLayout),
+    signalPolicyCode: signalPolicy === undefined ? 0 : enumCode(SIGNAL_POLICIES, 'signalPolicy', signalPolicy),
+    telemetryCode: telemetry === undefined ? 0 : enumCode(TELEMETRY, 'telemetry', telemetry),
+    kgServiceExecutable,
+    writerProduct,
+  };
+}
+
+function teamConfig(team) {
+  requireObject('team', team);
+  const { role, teamName = '', memberName = '', leadSessionId = '', memberLease = '' } = team;
+  return {
+    roleCode: enumCode(TEAM_ROLES, 'team.role', role),
+    teamName: requireString('teamName', teamName),
+    memberName: requireString('memberName', memberName),
+    leadSessionId: requireString('leadSessionId', leadSessionId),
+    memberLease: requireString('memberLease', memberLease),
+  };
 }
 
 function webSearchBackend(value) {
@@ -147,24 +262,6 @@ function webSearchBackend(value) {
     backend[field] = text;
   }
   return backend;
-}
-
-// JSON for a value a handler returned. A value JSON.stringify throws on (a
-// BigInt, a cycle) or turns into undefined (a function, a symbol) is the
-// handler's error: it must reach the rejection handler that completes the
-// pending call, not escape as an unhandled rejection that kills the host or
-// leaves AgentCore waiting for a call that never completes.
-function toJson(value, what) {
-  const text = JSON.stringify(value ?? null);
-  if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
-  return text;
-}
-
-function integer64(value, signed) {
-  if (Number.isSafeInteger(value)) value = BigInt(value);
-  if (typeof value !== 'bigint' || (signed ? BigInt.asIntN(64, value) : BigInt.asUintN(64, value)) !== value)
-    throw new RangeError('expected a 64-bit integer');
-  return value;
 }
 
 function inputParts(input) {
@@ -200,117 +297,10 @@ function copyPromptProfile(profile) {
   });
 }
 
-function copyModelPrices(prices) {
-  if (!Array.isArray(prices)) throw new TypeError('modelPrices must be an array');
-  return Array.from(prices, ({ model, ...rates }) => {
-    if (typeof model !== 'string') throw new TypeError('model must be a string');
-    const item = { model: Buffer.from(model) };
-    for (const key of ['inputPerMtok', 'outputPerMtok', 'cacheReadPerMtok', 'cacheWritePerMtok']) {
-      const value = rates[key] === undefined ? 0 : rates[key];
-      if (typeof value !== 'number') throw new TypeError(key + ' must be a number');
-      item[key] = value;
-    }
-    return item;
-  });
-}
-
-function runtimeSettings(settings, runtimeSessionsDir) {
-  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) throw new TypeError('settings must be an object');
-  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr,
-    kgServiceExecutable, writerProduct, installLayout, signalPolicy, telemetry, modelPrices = [], ...rest } = settings;
-  const [unknown] = Object.keys(rest);
-  if (unknown !== undefined) throw new TypeError(`settings has no field ${unknown}`);
-  if (runtimeSessionsDir !== undefined && runtimeSessionsDir !== sessionsDir) throw new TypeError('sessionsDir and settings.sessionsDir differ');
-  const strings = { stateDir, sessionsDir, logModules, logFile, kgServiceExecutable, writerProduct };
-  for (const [name, value] of Object.entries(strings)) {
-    if (value !== undefined && typeof value !== 'string') throw new TypeError(`${name} must be a string`);
-  }
-  const choices = { logLevel: [logLevel, LOG_LEVELS], logStderr: [logStderr, LOG_STDERR], installLayout: [installLayout, INSTALL_LAYOUTS],
-    signalPolicy: [signalPolicy, SIGNAL_POLICIES], telemetry: [telemetry, TELEMETRY] };
-  const codes = {};
-  for (const [name, [value, names]] of Object.entries(choices)) {
-    if (value !== undefined && !Object.hasOwn(names, value)) throw new Error(`${name} must be one of ${Object.keys(names).join(', ')}`);
-    codes[name] = value === undefined ? 0 : names[value];
-  }
-  const prices = copyModelPrices(modelPrices);
-  if (!Object.values(strings).some(Boolean) && !prices.length && Object.values(choices).every(([value]) => value === undefined)) return null;
-  const resolved = (value) => Buffer.from(value ? path.resolve(value) : '');
-  return {
-    ...codes,
-    stateDir: resolved(stateDir),
-    sessionsDir: resolved(sessionsDir),
-    logModules: Buffer.from(logModules ?? ''),
-    logFile: resolved(logFile),
-    kgServiceExecutable: Buffer.from(kgServiceExecutable ?? ''),
-    writerProduct: Buffer.from(writerProduct ?? ''),
-    modelPrices: prices,
-  };
-}
-
-function copyCapabilities(entries = []) {
-  if (!Array.isArray(entries) || entries.length > MAX_MODEL_CAPABILITIES)
-    throw new RangeError(`modelCapabilities allows up to ${MAX_MODEL_CAPABILITIES} models`);
-  return Array.from(entries, ({ model, imageInput, maxInputTokens = 0, maxTokens = 0 }) => {
-    if (typeof model !== 'string' || (imageInput !== undefined && typeof imageInput !== 'boolean'))
-      throw new TypeError('invalid model capability');
-    for (const limit of [maxInputTokens, maxTokens]) {
-      if (!Number.isInteger(limit) || limit < 0 || limit > 0xffffffff)
-        throw new RangeError('model token limits must be unsigned 32-bit integers');
-    }
-    if (imageInput === undefined && !maxInputTokens && !maxTokens)
-      throw new TypeError('model capability requires imageInput or a nonzero token limit');
-    const imageCode = imageInput === undefined ? 0 : (imageInput ? CAPABILITY_SUPPORTED : CAPABILITY_UNSUPPORTED);
-    return { model: Buffer.from(model), imageInput: imageCode, maxInputTokens, maxTokens };
-  });
-}
-
-function copyBudget(budget) {
-  if (budget === undefined) return null;
-  const fields = ['hardBytes', 'softBytes', 'inputCapBytes', 'providerRequestCapBytes', 'providerResultCapBytes',
-    'toolResultCapBytes', 'mcpResultCapBytes', 'auditReserveBytes', 'terminalReserveBytes'];
-  return Object.fromEntries(fields.map(key => [key, integer64(budget[key], false)]));
-}
-
-function copyCheckpointLimits({ hardBytes = 1 << 30, maxSectionBytes = 256 << 20,
-  maxStringBytes = 16 << 20, maxMessages = 1000000, maxBlocksPerMessage = 4096, chunkBytes = 1 << 20 } = {}) {
-  if (!Number.isInteger(chunkBytes) || chunkBytes < 0 || chunkBytes > 0xffffffff)
-    throw new RangeError('chunkBytes must be an unsigned 32-bit integer');
-  return { hardBytes: integer64(hardBytes, false), maxSectionBytes: integer64(maxSectionBytes, false),
-    maxStringBytes: integer64(maxStringBytes, false), maxMessages: integer64(maxMessages, false),
-    maxBlocksPerMessage: integer64(maxBlocksPerMessage, false), chunkBytes };
-}
-
-function copyTeam(team) {
-  if (team == null) return null;
-  const role = ['lead', 'member'].indexOf(team.role) + 1;
-  if (!role) throw new TypeError('team role must be lead or member');
-  const fields = { role };
-  for (const key of ['teamName', 'memberName', 'leadSessionId', 'memberLease']) {
-    const value = team[key] ?? '';
-    if (typeof value !== 'string') throw new TypeError(`team.${key} must be a string`);
-    fields[key] = Buffer.from(value);
-  }
-  return fields;
-}
-
-function runInput(prompt, kind) {
-  if (kind !== RUN_INPUT_TEXT) return { kind };
-  if (Array.isArray(prompt)) return { kind: RUN_INPUT_MULTIMODAL, parts: inputParts(prompt) };
-  if (prompt === null || typeof prompt !== 'object') return { kind, text: String(prompt) };
-  if (prompt.kind === 'continue_history') return { kind: RUN_INPUT_CONTINUE_HISTORY };
-  if (prompt.kind === 'goal_continuation') return { kind: RUN_INPUT_GOAL_CONTINUATION };
-  if (prompt.kind !== 'skill') throw new TypeError("run input is text, an array of parts or a { kind: 'skill' | 'goal_continuation' | 'continue_history' } object");
-  const { skillId, catalogRevision, values = [] } = prompt;
-  if (typeof skillId !== 'string' || typeof catalogRevision !== 'string' ||
-      !Array.isArray(values) || values.length > 64 || !Array.from(values).every(v => typeof v === 'string'))
-    throw new TypeError('invalid skill invocation');
-  const argumentsJson = JSON.stringify({ values });
-  if (Buffer.byteLength(argumentsJson) > 1048576) throw new RangeError('skill arguments exceed the byte limit');
-  return { kind: RUN_INPUT_SKILL, skillId, catalogRevision, argumentsJson };
-}
-
-function busyError() {
-  return Object.assign(new Error('a Run is active on this session'), { code: 'BUSY' });
+function toJson(value, what) {
+  const text = JSON.stringify(value ?? null);
+  if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
+  return text;
 }
 
 // A rejection value can be anything, including one String() throws on
@@ -323,71 +313,59 @@ function errorText(error) {
   }
 }
 
-
-/** Define a tool implemented in JavaScript. `handler(args, context)` may be async. */
-function tool({ name, description, inputSchema, timeoutMs, abortOnTimeout, handler }) {
-  if (!name || typeof handler !== 'function') throw new TypeError('tool needs a name and a handler');
-  return {
-    name,
-    description: description || name,
-    inputSchema: inputSchema || { type: 'object', properties: {} },
-    ...toolDeadline(timeoutMs, abortOnTimeout),
-    handler,
+/** Answer a blocked native call exactly once; a second answer would touch freed memory. */
+function once(handle, fallbackStatus) {
+  let done = false;
+  return (status, text, media = 0) => {
+    if (done) return;
+    done = true;
+    native.completeCall(handle, status ?? fallbackStatus, text ?? '', media);
   };
 }
 
-function timeoutOption(ms, name) {
-  if (ms !== undefined && (!Number.isSafeInteger(ms) || ms < 1))
-    throw new RangeError(name + ' must be a positive safe integer');
-  return ms;
+function busyError() {
+  return Object.assign(new Error('a Run is active on this session'), { code: 'BUSY' });
 }
 
-function toolDeadline(timeoutMs, abortOnTimeout) {
-  if (abortOnTimeout !== undefined && (typeof abortOnTimeout !== 'boolean' || timeoutMs === undefined))
-    throw new TypeError('abortOnTimeout requires a boolean and timeoutMs');
-  return { timeoutMs: timeoutOption(timeoutMs, 'timeoutMs'), abortOnTimeout };
+function wasAborted(run) {
+  return run !== null && run.abortRequested;
 }
 
-function abortCalls(calls, ids = calls.keys(), message = 'Run ended') {
-  for (const id of ids) {
-    const controller = calls.get(id);
-    calls.delete(id);
-    controller?.abort(new DOMException(message, 'AbortError'));
-  }
-}
-
-function streamMediaCode(mediaType) {
-  const code = ['text_utf8', 'json', 'binary'].indexOf(mediaType) + 1;
-  if (!code) throw new TypeError('mediaType must be text_utf8, json or binary');
-  return code;
-}
-
-function streamTool({ mediaType, ...spec }) {
-  streamMediaCode(mediaType);
-  return { ...tool(spec), mediaType };
-}
-
-function streamSink(session, calls, { callId, signal }) {
+function waitingCall(calls, answer, status, text) {
+  const controller = new AbortController();
+  const call = { answer: () => answer(status, text), end: () => controller.abort() };
+  calls.add(call);
   return {
-    async write(chunk) {
-      if (signal.aborted) throw new Error('host sink aborted');
-      if (!calls.has(callId)) throw new Error('host sink closed');
-      if (typeof chunk === 'string') chunk = Buffer.from(chunk);
-      if (!Buffer.isBuffer(chunk)) throw new TypeError('chunk must be a Buffer or string');
-      const status = await session._native.writeChunk(session._handle, callId, chunk);
-      if (status) throw new Error('host sink ' + (['ok', 'aborted', 'too large', 'failed', 'closed'][status] ?? status));
+    signal: controller.signal,
+    finish: (...result) => {
+      calls.delete(call);
+      answer(...result);
     },
   };
+}
+
+function takeCalls(calls) {
+  const taken = [...calls];
+  calls.clear();
+  return taken;
 }
 
 class ToolError extends Error {
   constructor(message, options) {
     super(message, options);
     this.name = 'ToolError';
-    const status = options == null || typeof options === 'object' ? HOST_FAILED : options;
-    if (status !== HOST_FAILED && status !== HOST_REJECTED) throw new TypeError('ToolError status must be HOST_FAILED or HOST_REJECTED');
-    Object.defineProperty(this, 'status', { value: status });
   }
+}
+
+/** Define a tool implemented in JavaScript. `handler(args, context)` may be async; context is { sessionId, runId, jobId, signal }, jobId null unless a background sub-agent made the call, and signal, aborted when the call stops waiting for an answer. */
+function tool({ name, description, inputSchema, handler }) {
+  if (!name || typeof handler !== 'function') throw new TypeError('tool needs a name and a handler');
+  return {
+    name,
+    description: description || name,
+    inputSchema: inputSchema || { type: 'object', properties: {} },
+    handler,
+  };
 }
 
 class UiRequest {
@@ -464,7 +442,7 @@ class RunState {
     } else if (tag === 'model_error' && payload && typeof payload === 'object') {
       this.modelError = payload;
     } else if (tag === 'usage' && payload && typeof payload === 'object') {
-      for (const key of Object.keys(this.usage)) this.usage[key] += payload[key] ?? 0;
+      for (const key of Object.keys(this.usage)) this.usage[key] += Number(payload[key] || 0);
     }
   }
 }
@@ -479,22 +457,263 @@ class AgentCoreError extends Error {
   }
 }
 
-function copyGrants(policy) {
-  if (!Array.isArray(policy) || policy.length > 1024)
-    throw new TypeError('skillPolicy must be an array of granted skill IDs');
-  return Array.from(policy, id => {
-    if (typeof id !== 'string') throw new TypeError('each granted skill ID must be a string');
-    return id;
+function coreCall(operation, fn, handle, ...args) {
+  if (!handle) throw new AgentCoreError(operation, 6, 'INVALID_STATE', 'handle is closed');
+  function fail(error) {
+    const status = error.status ?? ({ BUSY: 3, INVALID_STATE: 6 })[error.code];
+    if (!status) throw error;
+    const failure = new AgentCoreError(operation, status, error.code, error.diagnostic ?? error.message);
+    if (error.refusal) failure.refusal = error.refusal;
+    throw failure;
+  }
+  try {
+    const result = fn(handle, ...args);
+    return result instanceof Promise ? result.catch(fail) : result;
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function enumCode(values, name, value) {
+  if (typeof value !== 'string') throw new TypeError(`${name} must be a string`);
+  if (!Object.hasOwn(values, value)) throw new Error(`${name} must be one of ${Object.keys(values).join(', ')}`);
+  return values[value];
+}
+
+function uint64(name, value) {
+  if (typeof value !== 'bigint') throw new TypeError(`${name} must be a bigint`);
+  if (value < 0n || value >= 2n ** 64n) throw new RangeError(`${name} must fit in a uint64`);
+  return value;
+}
+
+function int32(name, value) {
+  if (typeof value !== 'number') throw new TypeError(`${name} must be a number`);
+  if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
+    throw new RangeError(`${name} must fit in an int32`);
+  }
+  return value;
+}
+
+function requireObject(name, value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`${name} must be an object`);
+}
+
+function requireString(name, value) {
+  if (typeof value !== 'string') throw new TypeError(`${name} must be a string`);
+  return value;
+}
+
+const MCP_TRANSPORTS = { stdio: 1, streamable_http: 2 };
+const MCP_POLICIES = { auto: 1, modern_only: 2, legacy_only: 3, legacy_2025_06_only: 4 };
+const MCP_PURPOSES = { 1: 'disposable_probe', 2: 'actual' };
+const MCP_ERAS = { 1: '2026-07-28', 2: '2025-11-25', 3: '2025-06-18' };
+const MCP_ERRORS = { timeout: 1, network_error: 2, auth_error: 3, server_error: 4, child_exit: 5 };
+const MCP_OPEN = { ok: 0, ...MCP_ERRORS, fatal: 6 };
+const MCP_EXCHANGE = { response: 0, ...MCP_ERRORS, cancelled: 6, indeterminate: 7, fatal: 8 };
+const MCP_NOTIFY = { ok: 0, failed: 1 };
+const SINK_STATUS = ['ok', 'aborted', 'too_large', 'failed', 'closed'];
+
+function resultSink(handle, maxBytes, write) {
+  return {
+    maxBytes,
+    write(chunk) {
+      if (!isUint8Array(chunk)) throw new TypeError('chunk must be a Uint8Array');
+      return SINK_STATUS[write(handle, chunk)];
+    },
+  };
+}
+
+function mcpDispatcher(connector) {
+  requireObject('connector', connector);
+  for (const name of ['open', 'request', 'requestToolStream', 'notify', 'close']) {
+    if (typeof connector[name] !== 'function') throw new TypeError(`connector.${name} must be a function`);
+  }
+  const connections = new Map();
+  const pending = new Map();
+  async function close(connection) {
+    try { await connector.close(connection); } catch {}
+  }
+  return async (kind, id, handle, timeoutMs, target, payload, maxBytes) => {
+    if (kind === 'close') {
+      const connection = connections.get(id);
+      connections.delete(id);
+      return close(connection);
+    }
+    if (kind === 'abort') {
+      const controller = pending.get(id);
+      pending.delete(id);
+      controller?.abort();
+      return;
+    }
+    function finish(code, ...response) {
+      const accepted = native.completeMcp(handle, code, ...response);
+      if (accepted) pending.delete(id);
+      return accepted;
+    }
+    try {
+      if (kind === 'open') {
+        const { status, connection } = await connector.open({
+          purpose: MCP_PURPOSES[target], requestedEra: MCP_ERAS[payload], timeoutMs,
+        });
+        const code = enumCode(MCP_OPEN, 'open status', status);
+        if (code === MCP_OPEN.ok && connection == null) throw new TypeError('open requires a connection');
+        const accepted = finish(code);
+        if (code === MCP_OPEN.ok) {
+          if (accepted) connections.set(id, connection);
+          else await close(connection);
+        }
+        return;
+      }
+      const controller = new AbortController();
+      pending.set(id, controller);
+      const context = { connection: connections.get(target), timeoutMs, signal: controller.signal };
+      if (kind === 'notify') {
+        const status = await connector.notify({ ...context, notificationJson: payload });
+        finish(enumCode(MCP_NOTIFY, 'notify status', status));
+      } else if (kind === 'requestToolStream') {
+        const sink = resultSink(handle, maxBytes, native.writeMcp);
+        const status = await connector.requestToolStream({ ...context, requestJson: payload, sink });
+        finish(enumCode(MCP_EXCHANGE, 'exchange status', status));
+      } else {
+        const { status, httpStatus, body } = await connector.request({ ...context, requestJson: payload });
+        const code = enumCode(MCP_EXCHANGE, 'exchange status', status);
+        if (code === MCP_EXCHANGE.response) {
+          if (!Number.isInteger(httpStatus) || httpStatus < 0 || httpStatus > 0xffffffff || !isUint8Array(body)) {
+            throw new TypeError('response requires a uint32 httpStatus and Uint8Array body');
+          }
+          finish(code, httpStatus, body);
+        } else finish(code);
+      }
+    } catch {
+      finish(kind === 'open' ? MCP_OPEN.fatal : kind === 'notify' ? MCP_NOTIFY.failed : MCP_EXCHANGE.fatal);
+    }
+  };
+}
+
+function mcpServers(servers) {
+  if (!Array.isArray(servers)) throw new TypeError('MCP servers must be an array');
+  return Array.from(servers, (server) => {
+    requireObject('MCP server', server);
+    const { transport, negotiationPolicy, namespace, clientName, clientVersion, timeoutMs, connector,
+      protocolLimits, serverBindingIdentity, configurationFingerprint } = server;
+    if (typeof timeoutMs !== 'number') throw new TypeError('timeoutMs must be a number');
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
+      throw new RangeError('timeoutMs must fit in a uint32');
+    }
+    return {
+      transport: enumCode(MCP_TRANSPORTS, 'transport', transport),
+      negotiationPolicy: enumCode(MCP_POLICIES, 'negotiationPolicy', negotiationPolicy),
+      namespace: requireString('namespace', namespace),
+      clientName: requireString('clientName', clientName),
+      clientVersion: requireString('clientVersion', clientVersion),
+      timeoutMs, dispatch: mcpDispatcher(connector), protocolLimits, serverBindingIdentity, configurationFingerprint,
+    };
   });
 }
 
-class Runtime {
-  #catalogs = new Map();
+function mcpSelectors(selection) {
+  requireObject('mcpSelection', selection);
+  if (!Array.isArray(selection.selectors)) throw new TypeError('selectors must be an array');
+  return Array.from(selection.selectors, (selector) => {
+    requireObject('MCP selector', selector);
+    return { serverBindingIdentity: selector.serverBindingIdentity, toolName: requireString('toolName', selector.toolName) };
+  });
+}
 
-  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, progressUpdates = false,
-    enableTeams = false, mcpServers = [], mcpCatalogLimits, processPlugins = [], settings = {}, sessionsDir } = {}) {
+function catalogQuery(query) {
+  requireObject('query', query);
+  const {
+    workspaceRoot, workspaceHome = '', workspaceEpoch = '', additionalSources = [],
+    defaultUserSourcePriority = 0, defaultWorkspaceSourcePriority = 0,
+  } = query;
+  if (!Array.isArray(additionalSources)) throw new TypeError('additionalSources must be an array');
+  return {
+    workspaceRoot: requireString('workspaceRoot', workspaceRoot),
+    workspaceHome: requireString('workspaceHome', workspaceHome),
+    workspaceEpoch: requireString('workspaceEpoch', workspaceEpoch),
+    defaultUserSourcePriority: int32('defaultUserSourcePriority', defaultUserSourcePriority),
+    defaultWorkspaceSourcePriority: int32('defaultWorkspaceSourcePriority', defaultWorkspaceSourcePriority),
+    additionalSources: Array.from(additionalSources, (source) => {
+      requireObject('skill source', source);
+      const { scope, root, sourceInstanceId, priority = 0, skillNamespace = '' } = source;
+      return {
+        scopeCode: enumCode(SKILL_SCOPES, 'scope', scope),
+        root: requireString('root', root),
+        sourceInstanceId: requireString('sourceInstanceId', sourceInstanceId),
+        priority: int32('priority', priority),
+        skillNamespace: requireString('skillNamespace', skillNamespace),
+      };
+    }),
+  };
+}
+
+function copySkillPolicy(policy) {
+  requireObject('skillPolicy', policy);
+  const { grantedSkillIds, grantedSkillStates } = policy;
+  if (!Array.isArray(grantedSkillIds)) throw new TypeError('grantedSkillIds must be an array');
+  const ids = Array.from(grantedSkillIds, (id) => requireString('skill id', id));
+  if (grantedSkillStates === undefined) return { grantedSkillIds: ids };
+  if (!Array.isArray(grantedSkillStates)) throw new TypeError('grantedSkillStates must be an array');
+  return {
+    grantedSkillIds: ids,
+    grantedSkillStates: Uint32Array.from(grantedSkillStates, (state) => enumCode(SKILL_STATES, 'skill state', state)),
+  };
+}
+
+function skillInput(input) {
+  requireObject('skill input', input);
+  const { skillId, catalogRevision, argumentsJson = '' } = input;
+  return {
+    skillId: requireString('skillId', skillId),
+    catalogRevision: requireString('catalogRevision', catalogRevision),
+    argumentsJson: requireString('argumentsJson', argumentsJson),
+  };
+}
+
+function transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }) {
+  return {
+    transcriptOutcome: TRANSCRIPT_OUTCOMES[transcriptOutcomeCode] || String(transcriptOutcomeCode),
+    transcriptError: Object.hasOwn(TRANSCRIPT_ERRORS, transcriptErrorCode)
+      ? TRANSCRIPT_ERRORS[transcriptErrorCode] : String(transcriptErrorCode),
+  };
+}
+
+function streamTool(spec) {
+  requireObject('host stream tool', spec);
+  const { name, description = name, inputSchema = { type: 'object', properties: {} }, handler } = spec;
+  requireString('name', name);
+  requireString('description', description);
+  requireObject('inputSchema', inputSchema);
+  if (typeof handler !== 'function') throw new TypeError('stream tool handler must be a function');
+  return { name, description, inputSchema, handler };
+}
+
+function finishStream(finish, result) {
+  requireObject('stream result', result);
+  const { status, media, detail } = result;
+  const code = enumCode(HOST_STATUS, 'stream status', status);
+  if (code === HOST_OK) {
+    if (detail !== undefined) throw new TypeError('a successful stream cannot include detail');
+    finish(code, '', enumCode(HOST_MEDIA, 'stream media', media));
+  } else {
+    if (media !== undefined) throw new TypeError('only a successful stream can include media');
+    finish(code, detail === undefined ? '' : requireString('detail', detail));
+  }
+}
+
+class Runtime {
+  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir,
+    mcpServers: servers = [], mcpCatalogLimits, hostStreamTools = [], processPlugins = [],
+    enableTeams = false, progressUpdates = false } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
+    if (typeof enableTeams !== 'boolean') throw new TypeError('enableTeams must be a boolean');
     if (typeof progressUpdates !== 'boolean') throw new TypeError('progressUpdates must be a boolean');
+    if (!Array.isArray(hostStreamTools)) throw new TypeError('hostStreamTools must be an array');
+    if (!Array.isArray(processPlugins)) throw new TypeError('processPlugins must be an array');
+    const sources = Array.from(processPlugins, (source) => {
+      requireObject('process plugin', source);
+      return { root: requireString('root', source.root), layerCode: enumCode(PLUGIN_LAYERS, 'layer', source.layer) };
+    });
     const processSettings = runtimeSettings(settings, sessionsDir);
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
@@ -502,129 +721,56 @@ class Runtime {
     this._native = loadNative(library);
     this.tools = [...tools];
     this.hostTools = [...hostTools];
+    this.hostStreamTools = Array.from(hostStreamTools, streamTool);
     this.sessions = new Set();
-    const specs = this.hostTools.map(hostTool => {
-      const { timeoutMs, abortOnTimeout } = toolDeadline(hostTool.timeoutMs, hostTool.abortOnTimeout);
-      return {
-        name: hostTool.name,
-        description: hostTool.description,
-        schema: JSON.stringify(hostTool.inputSchema),
-        timeoutMs: BigInt(timeoutMs ?? 0),
-        abortOnTimeout: abortOnTimeout ?? false,
-        mediaCode: hostTool.mediaType === undefined ? 0 : streamMediaCode(hostTool.mediaType),
-      };
+    const descriptor = (hostTool) => ({
+      name: hostTool.name,
+      description: hostTool.description,
+      schema: JSON.stringify(hostTool.inputSchema),
     });
-    if (typeof enableTeams !== 'boolean') throw new TypeError('enableTeams must be a boolean');
-    const limits = mcpCatalogLimits == null ? null : Object.fromEntries(
-      ['maxServers', 'maxNamespaceBytes', 'maxIssues'].map(key => [key, integer64(mcpCatalogLimits[key], false)]));
-    if (!Array.isArray(processPlugins) || processPlugins.length > 64)
-      throw new RangeError('processPlugins allows up to 64 sources');
-    const plugins = Array.from(processPlugins, ({ root, layer }) => {
-      const code = ['builtin', 'personal', 'project', 'session', 'managed'].indexOf(layer) + 1;
-      if (!code || typeof root !== 'string' || !root.length) throw new TypeError('invalid process plugin root or layer');
-      return { root: Buffer.from(path.resolve(root)), layer: code };
-    });
-    this._mcpJobs = 0;
-    this._transcriptJobs = 0;
-    this._handle = this._native.runtimeCreate(this.tools, specs, preview,
-      { enableTeams, progressUpdates, plugins, servers: mcp.servers(mcpServers, this._native), limits,
-        settings: processSettings, AgentCoreError });
-  }
-
-  async #transcript(operation, request) {
-    if (!this._handle) throw new Error('runtime is closed');
-    this._transcriptJobs++;
-    try {
-      const result = await this._native[operation](this._handle, toJson(request, `${operation} request`));
-      if (result.status) {
-        const error = new AgentCoreError(operation, result.status, result.statusName, result.diagnostic);
-        if (result.document) error.failure = error.refusal = JSON.parse(result.document);
-        throw error;
-      }
-      return JSON.parse(result.document);
-    } finally { this._transcriptJobs--; }
-  }
-
-  async listSessions(request) { return this.#transcript('listSessions', request); }
-
-  async readMessages(request) { return this.#transcript('readMessages', request); }
-
-  async resolveSessionId(request) { return this.#transcript('resolveSessionId', request); }
-
-  async deleteSession(request) { return this.#transcript('deleteSession', request); }
-
-  async renameSession(request) { return this.#transcript('renameSession', request); }
-
-  async setArchived(request) { return this.#transcript('setArchived', request); }
-
-  async migrateSessions(request) { return this.#transcript('migrateSessions', request); }
-
-  async sessionOccupancy(request) { return this.#transcript('sessionOccupancy', request); }
-
-  async requestHandoff(request) { return this.#transcript('requestHandoff', request); }
-
-  async describeDirectories() { return this.#transcript('describeDirectories', {}); }
-
-  async exportSession(request) { return this.#transcript('exportSession', request); }
-
-  async importSession(request) { return this.#transcript('importSession', request); }
-
-  async importProgress(request) { return this.#transcript('importProgress', request); }
-
-  async applyMcpConfiguration({ desiredRevision, servers }) {
-    this._mcpJobs++;
-    try {
-      return await this._native.applyMcp(this._handle, { desiredRevision: integer64(desiredRevision, false),
-        servers: mcp.servers(servers, this._native) });
-    } finally { this._mcpJobs--; }
-  }
-
-  async refreshMcp() {
-    this._mcpJobs++;
-    try { return await this._native.refreshMcp(this._handle); } finally { this._mcpJobs--; }
-  }
-
-  describeMcp() {
-    return JSON.parse(this._native.runtimeDescribeMcp(this._handle));
-  }
-
-  resolveWorkspaceSkillCatalog({ workspace = '.', workspaceHome = workspace, workspaceEpoch = '',
-    additionalSources = [], defaultUserSourcePriority = 0, defaultWorkspaceSourcePriority = 0 } = {}) {
-    function priority(value = 0) {
-      if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647)
-        throw new RangeError('skill source priority must fit int32');
-      return value;
-    }
-    if (!Array.isArray(additionalSources) || additionalSources.length > 64) throw new RangeError('additionalSources allows up to 64 sources');
-    if (typeof workspaceEpoch !== 'string') throw new TypeError('workspaceEpoch must be a string');
-    const query = {
-      workspace: Buffer.from(path.resolve(workspace)), workspaceHome: Buffer.from(path.resolve(workspaceHome)),
-      workspaceEpoch: Buffer.from(workspaceEpoch), defaultUserSourcePriority: priority(defaultUserSourcePriority),
-      defaultWorkspaceSourcePriority: priority(defaultWorkspaceSourcePriority),
-      sources: Array.from(additionalSources, source => {
-        const scope = ['user', 'workspace'].indexOf(source.scope) + 1;
-        if (!scope || typeof source.sourceInstanceId !== 'string') throw new TypeError('invalid skill source');
-        return { scope, root: Buffer.from(path.resolve(source.root)), id: Buffer.from(source.sourceInstanceId),
-          priority: priority(source.priority) };
-      }),
+    const dispatch = (kind, handle, index, args, sessionId, runId, jobId, maxBytes) => {
+      const context = { sessionId, runId, jobId: jobId === '' ? null : jobId };
+      if (kind === 'stream') context.sink = resultSink(handle, maxBytes, native.writeHost);
+      this._dispatchTool(handle, index, args, context);
     };
-    const { handle, json } = this._native.resolveCatalog(this._handle, query);
+    this._handle = coreCall('runtime.create', this._native.runtimeCreate, this.tools, this.hostTools.map(descriptor),
+      dispatch, preview, processSettings, {
+        worker: !isMainThread, servers: mcpServers(servers), mcpCatalogLimits, processPlugins: sources,
+        hostStreamTools: this.hostStreamTools.map(descriptor),
+        enableTeams: enableTeams ? 1n : 0n,
+        progressUpdates: progressUpdates ? 1n : 0n,
+      });
+  }
+
+  _dispatchTool(handle, index, args, context) {
+    const answer = once(handle, HOST_FAILED);
+    const session = this._sessionOf(context);
+    if (!session) return answer(HOST_FAILED, 'session closing');
+    const run = context.jobId === null && session._active && session._active.runId === context.runId ? session._active : null;
+    if (wasAborted(run)) return answer(HOST_FAILED, TOOL_NOT_STARTED);
+    const { signal, finish } = waitingCall(run ? run.waiting : session._waiting, answer, HOST_FAILED, TOOL_OUTCOME_UNKNOWN);
+    const hostTool = context.sink ? this.hostStreamTools[index] : this.hostTools[index];
+    let started;
     try {
-      const catalog = JSON.parse(json);
-      this.#catalogs.set(catalog, handle);
-      return catalog;
-    } catch (error) { this._native.releaseCatalog(handle); throw error; }
+      started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, { ...context, signal }));
+    } catch (error) {
+      started = Promise.reject(error);
+    }
+    started
+      .then((value) => {
+        if (signal.aborted) return;
+        if (context.sink) return finishStream(finish, value);
+        finish(HOST_OK, typeof value === 'string' ? value : toJson(value, `${hostTool.name} result`));
+      })
+      .catch((error) => finish(HOST_FAILED, error instanceof ToolError && typeof error.message === 'string' ? error.message : errorText(error)))
+      // Last resort: the call is answered whatever went wrong above; once()
+      // ignores a second answer.
+      .catch(() => finish(HOST_FAILED, 'Error'));
   }
 
-  _catalogHandle(catalog) {
-    const handle = this.#catalogs.get(catalog);
-    if (!handle) throw new Error('skill catalog was released or belongs to another runtime');
-    return handle;
-  }
-
-  releaseCatalog(catalog) {
-    this._native.releaseCatalog(this._catalogHandle(catalog));
-    this.#catalogs.delete(catalog);
+  _sessionOf({ sessionId }) {
+    for (const session of this.sessions) if (session._sessionId === sessionId) return session;
+    return null;
   }
 
   /** Create a Session; see README.md for the options. */
@@ -641,16 +787,107 @@ class Runtime {
 
   close() {
     if (!this._handle) return;
-    if (this._transcriptJobs) throw new Error('transcript operation in progress');
-    if (this._mcpJobs) throw new Error('MCP operation in progress');
+    if (this.sessions.size) coreCall('runtime.destroy', this._native.runtimeCheckClose, this._handle);
     for (const session of [...this.sessions]) session.close();
-    for (const catalog of this.#catalogs.keys()) this.releaseCatalog(catalog);
-    this._native.runtimeDestroy(this._handle);
+    coreCall('runtime.destroy', this._native.runtimeDestroy, this._handle);
     this._handle = null;
+  }
+
+  async resolveWorkspaceSkillCatalog(query) {
+    const request = catalogQuery(query);
+    const { catalog, descriptor } = await coreCall('skill.resolve_catalog', this._native.skillResolveCatalog,
+      this._handle, request);
+    try {
+      return { catalog, descriptor: JSON.parse(descriptor) };
+    } catch (error) {
+      this.releaseSkillCatalog(catalog);
+      throw error;
+    }
+  }
+
+  releaseSkillCatalog(catalog) {
+    coreCall('skill.release_catalog', this._native.skillReleaseCatalog, this._handle, catalog);
+  }
+
+  setSkillOverrides(request) {
+    requireObject('skill overrides', request);
+    return JSON.parse(coreCall('skill.set_overrides', this._native.skillSetOverrides,
+      this._handle, toJson(request, 'setSkillOverrides request')));
   }
 
   connectConfigured(request) {
     return JSON.parse(this._native.runtimeConnectConfigured(this._handle, toJson(request, 'configured MCP request')));
+  }
+
+  describeMcp() {
+    return JSON.parse(coreCall('mcp.describe', this._native.runtimeDescribeMcp, this._handle));
+  }
+
+  async refreshMcp() {
+    return coreCall('mcp.refresh', this._native.runtimeRefreshMcp, this._handle);
+  }
+
+  async applyMcpConfiguration(configuration) {
+    requireObject('MCP configuration', configuration);
+    const desiredRevision = uint64('desiredRevision', configuration.desiredRevision);
+    const { dispositionCode, ...report } = await coreCall('mcp.apply_configuration',
+      this._native.runtimeApplyMcpConfiguration, this._handle, { desiredRevision, servers: mcpServers(configuration.servers) });
+    return { disposition: ['applied', 'superseded', 'rejected'][dispositionCode - 1], ...report };
+  }
+
+  listSessions(request) {
+    return JSON.parse(this._native.runtimeTranscriptListSessions(this._handle, toJson(request, 'listSessions request')));
+  }
+
+  readMessages(request) {
+    return JSON.parse(this._native.runtimeTranscriptReadMessages(this._handle, toJson(request, 'readMessages request')));
+  }
+
+  async exportSession(request) {
+    return JSON.parse(await coreCall('transcript.export_session', this._native.runtimeTranscriptExportSession,
+      this._handle, toJson(request, 'exportSession request')));
+  }
+
+  async importSession(request) {
+    return JSON.parse(await coreCall('transcript.import_session', this._native.runtimeTranscriptImportSession,
+      this._handle, toJson(request, 'importSession request')));
+  }
+
+  importProgress(request) {
+    return JSON.parse(coreCall('transcript.import_progress', this._native.runtimeTranscriptImportProgress,
+      this._handle, toJson(request, 'importProgress request')));
+  }
+
+  resolveSessionId(request) {
+    return JSON.parse(this._native.runtimeTranscriptResolveSessionId(this._handle, toJson(request, 'resolveSessionId request')));
+  }
+
+  renameSession(request) {
+    return JSON.parse(this._native.runtimeTranscriptRenameSession(this._handle, toJson(request, 'renameSession request')));
+  }
+
+  setArchived(request) {
+    return JSON.parse(this._native.runtimeTranscriptSetArchived(this._handle, toJson(request, 'setArchived request')));
+  }
+
+  migrateSessions(request) {
+    return JSON.parse(this._native.runtimeTranscriptMigrateSessions(this._handle, toJson(request, 'migrateSessions request')));
+  }
+
+  sessionOccupancy(request) {
+    return JSON.parse(this._native.runtimeTranscriptSessionOccupancy(this._handle, toJson(request, 'sessionOccupancy request')));
+  }
+
+  requestHandoff(request) {
+    return JSON.parse(this._native.runtimeTranscriptRequestHandoff(this._handle, toJson(request, 'requestHandoff request')));
+  }
+
+  deleteSession(request) {
+    return JSON.parse(this._native.runtimeTranscriptDeleteSession(this._handle, toJson(request, 'deleteSession request')));
+  }
+
+  describeDirectories() {
+    return JSON.parse(this._native.runtimeDescribeDirectories(this._handle, '{}'));
   }
 }
 
@@ -662,6 +899,10 @@ class Session {
       baseUrl = '',
       workspace = '.',
       workspaceHome = '',
+      skillCatalog,
+      skillPolicy,
+      mcpSelection,
+      team,
       newSessionId = '',
       savedSessionId,
       initialGoalJson = '',
@@ -671,6 +912,9 @@ class Session {
       diagnosticEvents = false,
       extendedEvents = false,
       backgroundHostTools = true,
+      durableBudget,
+      runJournalMode = 'ephemeral',
+      limits,
       hasPendingInput,
       tools,
       permissionMode = 'default',
@@ -684,9 +928,6 @@ class Session {
       webSearch,
       onEvent,
       onUiRequest,
-      uiTimeoutMs,
-      skillCatalog,
-      skillPolicy,
     } = options;
     const capabilities = copyCapabilities(modelCapabilities);
     const backend = webSearchBackend(webSearch);
@@ -702,6 +943,9 @@ class Session {
     if (autoTitle !== undefined && autoTitle !== null && typeof autoTitle !== 'boolean') {
       throw new TypeError('autoTitle must be a boolean');
     }
+    const autoTitleCode = (autoTitle === undefined || autoTitle === null)
+      ? AUTO_TITLE_DEFAULT
+      : (autoTitle ? AUTO_TITLE_ON : AUTO_TITLE_OFF);
     if (typeof syncGate !== 'boolean') throw new TypeError('syncGate must be a boolean');
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
@@ -733,7 +977,8 @@ class Session {
     if (backend && !key) throw new Error("webSearch needs the Session's apiKey");
     let selected = tools;
     if (!selected) {
-      selected = [...runtime.tools, ...runtime.hostTools.map((hostTool) => hostTool.name)];
+      selected = [...runtime.tools, ...runtime.hostTools.map((hostTool) => hostTool.name),
+        ...runtime.hostStreamTools.map((hostTool) => hostTool.name)];
       if (shell === 'disabled') selected = selected.filter((name) => !SHELL_TOOLS.includes(name));
     }
     this.runtime = runtime;
@@ -741,60 +986,63 @@ class Session {
     this._native = runtime._native;
     this._onEvent = onEvent;
     this._onUiRequest = onUiRequest;
-    this._jobCalls = new Map();
     this._nextRunId = 1n;
+    this._nextInputId = 1n;
     this._nextCompactId = 1n;
-    this._compact = null;
+    this._compactId = null;
+    this._compactAbortRetry = null;
     this._active = null;
+    this._waiting = new Set();
     this._constraintCallbacks = new Map();
     this._nextConstraintId = 1;
-    const journal = ['ephemeral', 'durable_workspace'].indexOf(options.runJournalMode ?? 'ephemeral');
-    if (journal < 0) throw new TypeError('invalid runJournalMode');
-    const bindSkills = skillCatalog !== undefined || skillPolicy !== undefined;
-    const config = {
-      newSessionId, savedSessionId, initialGoalJson,
-      callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
-      pendingInputEnabled: hasPendingInput ? 1 : 0,
-      hasUiHandler: Boolean(onUiRequest),
-      uiTimeoutMs: BigInt(timeoutOption(uiTimeoutMs, 'uiTimeoutMs') ?? 0),
-      mcpSelection: options.mcpSelection === undefined ? null : mcp.selection(options.mcpSelection),
-      team: copyTeam(options.team),
-      grants: bindSkills ? copyGrants(skillPolicy) : null,
-      catalog: bindSkills ? runtime._catalogHandle(skillCatalog) : null,
-      promptProfile: profile,
-      autoTitleCode: autoTitle == null ? AUTO_TITLE_DEFAULT : autoTitle ? AUTO_TITLE_ON : AUTO_TITLE_OFF,
-      syncGateCode: syncGate ? SYNC_GATE_ON : SYNC_GATE_OFF,
-      AgentCoreError, persistTranscript: Number(persistTranscript),
-      modelCapabilities: capabilities,
-      durableBudget: copyBudget(options.durableBudget),
-      checkpoint,
-      limits: checkpoint ? copyCheckpointLimits(options.limits) : null,
-      restoreReport: null,
-      runJournalMode: journal,
-      provider: PROVIDERS[provider],
-      protocol,
-      permissionMode: permissionCode,
-      shell: SHELL_POLICIES[shell],
-      apiKey: key || '',
-      baseUrl,
-      workspaceRoot: path.resolve(workspace),
-      workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
-      model,
-      tools: selected,
-      allow,
-      ask,
-      deny,
-    };
-    this._handle = this._native.sessionCreate(runtime._handle, config, (...args) => this._dispatch(...args));
+    const output = { restoreReport: null };
+    this._handle = coreCall(checkpoint ? 'session.restore' : 'session.create', this._native.sessionCreate,
+      runtime._handle,
+      {
+        provider: PROVIDERS[provider],
+        protocol,
+        permissionMode: permissionCode,
+        shell: SHELL_POLICIES[shell],
+        apiKey: key || '',
+        baseUrl,
+        workspaceRoot: path.resolve(workspace),
+        workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
+        skillCatalog,
+        skillPolicy: skillPolicy === undefined ? undefined : copySkillPolicy(skillPolicy),
+        mcpSelection: mcpSelection === undefined ? undefined : mcpSelectors(mcpSelection),
+        team: team === undefined ? undefined : teamConfig(team),
+        newSessionId,
+        savedSessionId,
+        initialGoalJson,
+        persistTranscript: persistTranscript ? 1 : 0,
+        autoTitleCode,
+        syncGateCode: syncGate ? SYNC_GATE_ON : SYNC_GATE_OFF,
+        callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
+        pendingInputEnabled: hasPendingInput ? 1 : 0,
+        model,
+        checkpoint,
+        limits,
+        durableBudget,
+        runJournalMode: enumCode(RUN_JOURNAL_MODES, 'runJournalMode', runJournalMode),
+        tools: selected,
+        allow,
+        ask,
+        deny,
+        modelCapabilities: capabilities,
+        promptProfile: profile,
+      },
+      (kind, a, b) => this._dispatch(kind, a, b),
+      output,
+    );
     try {
-      this.restoreReport = config.restoreReport === null ? null : JSON.parse(config.restoreReport);
+      this.restoreReport = output.restoreReport === null ? null : JSON.parse(output.restoreReport);
       if (checkpoint) {
         const restored = this._native.sessionDescribe(this._handle);
-        const next = (field) => BigInt(new RegExp(`"${field}":\\s*(\\d+)`).exec(restored)[1]) + 1n;
         this.model = JSON.parse(restored).model;
-        this._nextRunId = next('last_run_id');
-        this._nextCompactId = next('last_compact_id');
+        this._nextRunId = BigInt(/"last_run_id":\s*(\d+)/.exec(restored)[1]) + 1n;
+        this._nextCompactId = BigInt(/"last_compact_id":\s*(\d+)/.exec(restored)[1]) + 1n;
       }
+      if (runtime.hostTools.length || runtime.hostStreamTools.length) this._sessionId = this.describe().session_id;
       if (backend) {
         this._native.sessionSetRoute(this._handle, JSON.stringify({
           provider_kind_code: PROVIDERS[provider],
@@ -805,16 +1053,25 @@ class Session {
           web_search: backend,
         }));
       }
-    } catch (error) { this.close(); throw error; }
+    } catch (error) {
+      this._native.sessionDestroy(this._handle);
+      this._handle = null;
+      throw error;
+    }
     runtime.sessions.add(this);
   }
 
-  _dispatch(kind, a, b, index, runId, sessionId, hasDeadline, jobId) {
-    if (kind === 'event') this._event(a, b);
-    else if (kind === 'constraint_release') {
+  _dispatch(kind, a, b) {
+    if (kind === 'event') {
+      this._event(a, b);
+    } else if (kind === 'ui') {
+      this._uiRequest(a, b);
+    } else if (kind === 'done') {
+      this._done(a);
+    } else if (kind === 'constraint_release') {
       this._constraintCallbacks.delete(a);
     } else if (kind === 'request_gate') {
-      const finish = (status) => this._native.completeCall(this._handle, a, status, '');
+      const finish = once(a, 2);
       try {
         const callback = this._constraintCallbacks.get(b.constraintId);
         if (!callback) throw new Error('request gate context is unavailable');
@@ -829,8 +1086,15 @@ class Session {
         else this._idleCallbackError = this._idleCallbackError || error;
         finish(2, '');
       }
+    } else if (kind === 'run_thread_hold') {
+      try {
+        this._runThreadHook(b);
+      } catch (error) {
+        if (this._active && !this._active.error) this._active.error = error;
+      }
+      once(a, 0)(0, '');
     } else if (kind === 'pending_input') {
-      const finish = (status) => this._native.completeCall(this._handle, a, status, '');
+      const finish = once(a, 2);
       try {
         const pending = this._hasPendingInput(b);
         if (typeof pending !== 'boolean') throw new TypeError('hasPendingInput must return a boolean');
@@ -840,76 +1104,14 @@ class Session {
         finish(2, '');
       }
     }
-    else if (kind === 'run_thread_hold') {
-      try {
-        this._runThreadHook(b);
-      } catch (error) {
-        if (this._active && !this._active.error) this._active.error = error;
-      }
-      this._native.completeCall(this._handle, a, 0, '');
-    } else if (kind === 'timeout') {
-      const calls = this._jobCalls.has(a) ? this._jobCalls : this._active?.calls;
-      if (calls) {
-        calls.get(a)?.abort(new DOMException('Request timed out', 'TimeoutError'));
-        calls.delete(a);
-        if (b) abortCalls(calls);
-      }
-    } else if (kind === 'compact') {
-      const { resolve, reject } = this._compact;
-      this._compact = null;
-      if (a.status) reject(new AgentCoreError('session.compact', a.status, a.statusName, a.diagnostic));
-      else resolve({ outcome: ['compacted', 'no_change', 'degraded', 'aborted'][a.outcomeCode - 1],
-        beforeContextTokens: a.beforeContextTokens, afterContextTokens: a.afterContextTokens, usage: a.usage });
-    } else if (kind === 'done') this._done(a);
-    else if (kind === 'ui' || kind === 'tool') {
-      // A background sub-agent's call belongs to its job, whatever Run is active.
-      const active = jobId ? null : this._active;
-      if (!jobId && (!active || active.runId !== runId || active.abortRequested)) return;
-      const calls = jobId ? this._jobCalls : active.calls;
-      const controller = new AbortController();
-      calls.set(a, controller);
-      const finish = (status, text) => {
-        if (!calls.has(a) || (active && this._active !== active) || !this._handle) return false;
-        if (this._native.completeCall(this._handle, a, status, text) === false) {
-          if (!hasDeadline) {
-            calls.delete(a);
-            controller.abort(new DOMException('Call closed', 'AbortError'));
-          }
-          return false;
-        }
-        calls.delete(a);
-        return true;
-      };
-      if (kind === 'ui') return this._uiRequest(finish, b, active, controller.signal);
-      const hostTool = this.runtime.hostTools[index];
-      const context = { sessionId, runId, jobId: jobId || null, callId: a, signal: controller.signal };
-      const execute = async () => {
-        const args = JSON.parse(b || '{}');
-        if (hostTool.mediaType !== undefined) {
-          await hostTool.handler(args, context, streamSink(this, calls, context));
-          return '';
-        }
-        const value = await hostTool.handler(args, context);
-        if (context.signal.aborted) return '';
-        return typeof value === 'string' ? value : toJson(value, hostTool.name + ' result');
-      };
-      execute().then(text => finish(HOST_OK, text), error => {
-        try {
-          if (error instanceof ToolError && typeof error.message === 'string') return finish(error.status, error.message);
-        } catch {}
-        finish(HOST_FAILED, errorText(error));
-      });
-    }
   }
 
-  _event(json, isRunEvent) {
+  _event(json, isRunEvent = true) {
     const active = isRunEvent ? this._active : null;
     let event;
     try {
       event = JSON.parse(json);
     } catch (error) {
-      if (active && !active.error) active.error = error;
-      this.abort();
       return;
     }
     const keys = Object.keys(event);
@@ -929,7 +1131,12 @@ class Session {
     }
   }
 
-  async _uiRequest(finish, json, active, signal) {
+  _uiRequest(handle, json) {
+    const answer = once(handle, UI_UNAVAILABLE);
+    const run = this._active;
+    if (wasAborted(run)) return answer(UI_CANCELLED, '');
+    if (!this._onUiRequest) return answer(UI_UNAVAILABLE, '');
+    const { signal, finish } = waitingCall(run ? run.waiting : this._waiting, answer, UI_CANCELLED, '');
     let request;
     try {
       const data = JSON.parse(json);
@@ -939,22 +1146,24 @@ class Session {
     } catch (error) {
       return finish(UI_UNAVAILABLE, '');
     }
-    try {
-      const answer = await this._onUiRequest(request);
-      if (signal.aborted) return;
-      if (answer === UI_CANCELLED || answer === UI_UNRENDERABLE) return finish(answer, '');
-      if (answer == null) return finish(UI_UNAVAILABLE, '');
-      finish(UI_ANSWERED, toJson(answer, 'onUiRequest answer'));
-    } catch (error) {
-      if (finish(UI_UNAVAILABLE, '') && active && !active.error) active.error = error;
-    }
+    Promise.resolve()
+      .then(() => (wasAborted(run) ? null : this._onUiRequest(request)))
+      .then((response) => {
+        if (response === UI_CANCELLED || response === UI_UNRENDERABLE) return finish(response, '');
+        if (response == null || wasAborted(run)) return finish(UI_UNAVAILABLE, '');
+        return finish(UI_ANSWERED, toJson(response, 'onUiRequest answer'));
+      })
+      .catch((error) => {
+        if (run && !wasAborted(run) && !run.error) run.error = error;
+        finish(UI_UNAVAILABLE, '');
+      });
   }
 
   _done(outcome) {
     const active = this._active;
     this._active = null;
     if (!active) return;
-    abortCalls(active.calls);
+    if (outcome.status === 0 && active.runId >= this._nextRunId) this._nextRunId = active.runId + 1n;
     if (active.error) return active.reject(active.error);
     if (outcome.status !== 0) {
       return active.reject(new AgentCoreError('session.run_input', outcome.status, outcome.statusName, outcome.diagnostic));
@@ -965,19 +1174,16 @@ class Session {
       stopReason: STOP_REASONS[outcome.stopReasonCode] || String(outcome.stopReasonCode),
       turns: outcome.turns,
       toolCalls: outcome.toolCalls,
-      checkpointOutcome: CHECKPOINT_OUTCOMES[outcome.checkpointOutcomeCode] || String(outcome.checkpointOutcomeCode),
-      compactionRecommended: outcome.compactionRecommended,
-      durableUsageBytes: outcome.durableUsageBytes,
-      requiredCheckpointBytes: outcome.requiredCheckpointBytes,
       usage: active.state.usage,
       segments: active.state.segments,
       inputAccepted: outcome.inputAccepted,
       inputAdopted: outcome.inputAdopted,
       modelError: active.state.modelError,
-      transcriptOutcome: TRANSCRIPT_OUTCOMES[outcome.transcriptOutcomeCode] || String(outcome.transcriptOutcomeCode),
-      transcriptError: Object.hasOwn(TRANSCRIPT_ERRORS, outcome.transcriptErrorCode)
-        ? TRANSCRIPT_ERRORS[outcome.transcriptErrorCode]
-        : String(outcome.transcriptErrorCode),
+      ...transcriptStatus(outcome),
+      checkpointOutcome: CHECKPOINT_OUTCOMES[outcome.checkpointOutcomeCode] || String(outcome.checkpointOutcomeCode),
+      compactionRecommended: outcome.compactionRecommended,
+      durableUsageBytes: outcome.durableUsageBytes,
+      requiredCheckpointBytes: outcome.requiredCheckpointBytes,
     });
   }
 
@@ -998,25 +1204,43 @@ class Session {
     return this._runInput('', RUN_INPUT_CONTINUE_HISTORY, options).result;
   }
 
-  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate, contextBlocks = [],
-    runId: requestedId, timeContext = 'system', utcOffsetMinutes = 0 } = {}) {
+  async runSkill(input, options = {}) {
+    requireObject('Run options', options);
+    return this._runInput(input, RUN_INPUT_SKILL, options).result;
+  }
+
+  async continueGoal(options = {}) {
+    requireObject('Run options', options);
+    return this._runInput('', RUN_INPUT_GOAL_CONTINUATION, options).result;
+  }
+
+  _runInput(prompt, kindCode, {
+    runId, timeContext = 'system', utcOffsetMinutes = 0,
+    maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate, contextBlocks = [],
+  } = {}) {
     const refuse = (error) => ({ run: null, result: Promise.reject(error) });
     let input;
     let blocks;
+    let timeContextCode;
     try {
-      input = runInput(prompt, kindCode);
+      if (runId !== undefined) uint64('runId', runId);
+      timeContextCode = enumCode(TIME_CONTEXTS, 'timeContext', timeContext);
+      int32('utcOffsetMinutes', utcOffsetMinutes);
+      if (kindCode === RUN_INPUT_SKILL) input = skillInput(prompt);
+      else input = Array.isArray(prompt) ? inputParts(prompt) : String(prompt);
       blocks = copyContextBlocks(contextBlocks);
     } catch (error) {
       return refuse(error);
     }
+    if (Array.isArray(input)) kindCode = RUN_INPUT_MULTIMODAL;
     if (this._idleCallbackError) {
       const error = this._idleCallbackError; this._idleCallbackError = null;
       return refuse(error);
     }
     if (!this._handle) return refuse(new Error('session is closed'));
-    if (this._compact) return refuse(new Error('compaction in progress'));
     if (this._active) return refuse(new Error('a Run is already active on this session'));
-    if (this._nextRunId >= 2n ** 64n) return refuse(new RangeError('the session has used its last Run id'));
+    if (this._compactId !== null) return refuse(new AgentCoreError('session.run_input', 3, 'BUSY'));
+    if (runId === undefined && this._nextRunId >= 2n ** 64n) return refuse(new RangeError('the session has used its last Run id'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_TURNS) {
       return refuse(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
@@ -1027,40 +1251,38 @@ class Session {
     }
     let run = null;
     const result = new Promise((resolve, reject) => {
-      const timeCode = ['system', 'utc_offset', 'off'].indexOf(timeContext);
-      if (timeCode < 0) throw new TypeError('invalid timeContext');
-      const runId = requestedId === undefined ? this._nextRunId : integer64(requestedId, false);
-      if (runId < this._nextRunId) throw new RangeError('runId must be positive and strictly increasing');
+      const record = {
+        runId: runId ?? this._nextRunId++, state: new RunState(), onEvent, resolve, reject, error: null,
+        timeContextCode, utcOffsetMinutes, inputIds: new Set(),
+        abortRequested: false, started: false, waiting: new Set(),
+      };
       let json;
       let token = 0;
-      if (constraints != null || requestGate != null) {
-        if (constraints != null && (typeof constraints !== 'object' || Array.isArray(constraints))) throw new TypeError('constraints must be an object');
-        if (requestGate != null && typeof requestGate !== 'function') throw new TypeError('requestGate must be a function');
-        json = JSON.stringify(constraints || {});
+      try {
+        if (constraints != null || requestGate != null) {
+          if (constraints != null && (typeof constraints !== 'object' || Array.isArray(constraints))) throw new TypeError('constraints must be an object');
+          if (requestGate != null && typeof requestGate !== 'function') throw new TypeError('requestGate must be a function');
+          json = JSON.stringify(constraints || {});
+        }
+      } catch (error) {
+        reject(error);
+        return;
       }
       if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
-      this._nextRunId = runId + 1n;
-      run = {
-        runId, nextInputId: 1n, state: new RunState(), onEvent, resolve, reject, error: null,
-        abortRequested: false, started: false, calls: new Map(),
-      };
-      this._active = run;
-      // Start natively once the caller's synchronous code has run, so an abort
-      // made right after run() or stream() ends the Run before AgentCore sees it.
-      queueMicrotask(() => this._startRun(run, input, {
-        constraints: json, constraintId: token, turns, budget, timeCode, utcOffsetMinutes, blocks,
-        hold: typeof this._runThreadHook === 'function' ? 1 : 0,
-      }));
+      run = record;
+      this._active = record;
+      queueMicrotask(() => this._startRun(record, [input, turns, budget, kindCode, json, token, requestGate ? 1 : 0], blocks));
     });
     return { run, result };
   }
 
-  _startRun(active, input, options) {
-    if (active.abortRequested || !this._handle) {
-      if (options.constraintId) this._constraintCallbacks.delete(options.constraintId);
+  _startRun(record, args, blocks) {
+    const token = args[5];
+    if (record.abortRequested || !this._handle) {
+      if (token) this._constraintCallbacks.delete(token);
       if (!this._handle) {
         this._active = null;
-        active.reject(new Error('session is closed'));
+        record.reject(new Error('session is closed'));
         return;
       }
       this._done({
@@ -1070,13 +1292,14 @@ class Session {
       });
       return;
     }
-    active.started = true;
+    record.started = true;
     try {
-      this._native.sessionRun(this._handle, active.runId, input, options);
+      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0,
+        blocks, record.timeContextCode, record.utcOffsetMinutes);
     } catch (error) {
-      if (options.constraintId) this._constraintCallbacks.delete(options.constraintId);
+      if (token) this._constraintCallbacks.delete(token);
       this._active = null;
-      active.reject(error);
+      record.reject(error);
     }
   }
 
@@ -1129,12 +1352,12 @@ class Session {
       }
     }
     run.abortRequested = true;
-    if (!run.started) return 'OK';
-    const answered = [];
-    const status = this._native.sessionAbort(this._handle, run.runId, code, answered);
-    abortCalls(run.calls, answered);
-    // The addon sends it again once the Run is admitted.
-    return status === 'STALE_RUN' ? 'OK' : status;
+    const status = run.started ? this._native.sessionAbort(this._handle, run.runId, code) : 'OK';
+    const sentAgainOnAdmission = status === 'STALE_RUN';
+    const calls = takeCalls(run.waiting);
+    for (const call of calls) call.answer();
+    for (const call of calls) call.end();
+    return sentAgainOnAdmission ? 'OK' : status;
   }
 
   abortShell(operationId) {
@@ -1142,14 +1365,101 @@ class Session {
   }
 
   /** Hand the active Run more user text; returns its acceptance sequence. */
-  submit(text, { inputId } = {}) {
+  submit(text, inputId) {
     if (!this._active) throw new Error('no active Run');
-    const active = this._active;
-    const value = String(text);
-    const id = integer64(inputId === undefined ? active.nextInputId : inputId, false);
-    const sequence = this._native.sessionSubmit(this._handle, active.runId, id, value);
-    if (id >= active.nextInputId) active.nextInputId = id + 1n;
+    if (inputId === undefined) {
+      while (this._active.inputIds.has(this._nextInputId)) this._nextInputId++;
+      inputId = this._nextInputId++;
+    }
+    const sequence = coreCall('session.submit_input', this._native.sessionSubmit,
+      this._handle, this._active.runId, uint64('inputId', inputId), String(text));
+    this._active.inputIds.add(inputId);
     return sequence;
+  }
+
+  async compact(operationId = this._nextCompactId) {
+    if (this._active || this._compactId !== null) throw new AgentCoreError('session_control.compact', 3, 'BUSY');
+    this._compactId = uint64('operationId', operationId);
+    try {
+      const result = await coreCall('session_control.compact', this._native.sessionCompact, this._handle, operationId);
+      if (operationId >= this._nextCompactId) this._nextCompactId = operationId + 1n;
+      const { outcomeCode, transcriptOutcomeCode, transcriptErrorCode, ...fields } = result;
+      return {
+        ...fields,
+        outcome: COMPACT_OUTCOMES[outcomeCode] || String(outcomeCode),
+        ...transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }),
+      };
+    } finally {
+      clearImmediate(this._compactAbortRetry);
+      this._compactAbortRetry = null;
+      this._compactId = null;
+    }
+  }
+
+  abortCompact(operationId = this._compactId ?? this._nextCompactId - 1n) {
+    uint64('operationId', operationId);
+    const current = operationId !== 0n && operationId === this._compactId;
+    if (current && this._compactAbortRetry) return;
+    const attempt = (retry) => {
+      if (retry) this._compactAbortRetry = null;
+      try {
+        coreCall('session_control.abort_compact', this._native.sessionAbortCompact, this._handle, operationId);
+      } catch (error) {
+        if (!(error instanceof AgentCoreError)) throw error;
+        if (current && (error.code === 'INVALID_ARGUMENT' || error.code === 'INVALID_STATE')) {
+          this._compactAbortRetry = setImmediate(attempt, true);
+        } else if (!retry) throw error;
+      }
+    };
+    attempt(false);
+  }
+
+  updatePermissionRules(rules) {
+    if (!rules || typeof rules !== 'object' || Array.isArray(rules)) throw new TypeError('permission rules must be an object');
+    if ((this._active && !this._active.started) || this._compactId !== null) {
+      throw new AgentCoreError('session_control.update_permission_rules', 3, 'BUSY');
+    }
+    coreCall('session_control.update_permission_rules', this._native.sessionUpdatePermissionRules, this._handle, rules);
+  }
+
+  _idleCall(operation, fn, ...args) {
+    if (this._active || this._compactId !== null) throw new AgentCoreError(operation, 3, 'BUSY');
+    return coreCall(operation, fn, this._handle, ...args);
+  }
+
+  updateMcpSelection(selection) {
+    this._idleCall('mcp.update_selection', this._native.sessionUpdateMcpSelection, mcpSelectors(selection));
+  }
+
+  bindSkillPolicy(policy, catalog) {
+    this._idleCall('skill.bind_policy', this._native.skillBindPolicy, catalog, copySkillPolicy(policy));
+  }
+
+  getGoal() {
+    return JSON.parse(this._idleCall('goal.get', this._native.goalGet));
+  }
+
+  setGoal(request) {
+    requireObject('goal', request);
+    const { objective, tokenBudget = 0n, ...rest } = request;
+    const [unknown] = Object.keys(rest);
+    if (unknown !== undefined) throw new TypeError(`setGoal has no field ${unknown}`);
+    this._idleCall('goal.set', this._native.goalSet, requireString('objective', objective), uint64('tokenBudget', tokenBudget));
+  }
+
+  updateGoal(request) {
+    requireObject('goal update', request);
+    const { objective, tokenBudget, action, ...rest } = request;
+    const [unknown] = Object.keys(rest);
+    if (unknown !== undefined) throw new TypeError(`updateGoal has no field ${unknown}`);
+    if (objective !== undefined) requireString('objective', objective);
+    if (tokenBudget !== undefined) uint64('tokenBudget', tokenBudget);
+    const actionCode = action === undefined ? undefined : enumCode(GOAL_ACTIONS, 'action', action);
+    this._idleCall('goal.update', this._native.goalUpdate, objective, tokenBudget, actionCode);
+  }
+
+  clearGoal() {
+    this._idleCall('goal.clear', this._native.goalClear);
   }
 
   /**
@@ -1165,112 +1475,30 @@ class Session {
   }
 
   describe() {
-    const description = JSON.parse(this._native.sessionDescribe(this._handle));
-    description.goal = this.getGoal();
-    return description;
-  }
-
-  getGoal() {
-    return JSON.parse(this._native.getGoal(this._handle)).goal;
-  }
-
-  updateMcpSelection(selectors) {
-    this._requireIdle();
-    this._native.updateMcpSelection(this._handle, mcp.selection(selectors));
+    return JSON.parse(this._native.sessionDescribe(this._handle));
   }
 
   describeTeam() {
-    return JSON.parse(this._native.describeTeam(this._handle)).team;
+    return JSON.parse(this._idleCall('team.describe', this._native.teamDescribe));
   }
 
   pollTeam() {
-    return JSON.parse(this._native.pollTeam(this._handle)).input;
+    return JSON.parse(this._idleCall('team.poll', this._native.teamPoll));
   }
 
-  setGoal(objective, tokenBudget = 0n) {
-    this._requireIdle();
-    if (typeof objective !== 'string') throw new TypeError('objective must be a string');
-    this._native.setGoal(this._handle, { objective: Buffer.from(objective), tokenBudget: integer64(tokenBudget, false) });
+  deliverMessage(request) {
+    requireObject('deliverMessage request', request);
+    return JSON.parse(this._idleCall('team.deliver_message', this._native.teamDeliverMessage, toJson(request, 'deliverMessage request')));
   }
 
-  updateGoal({ objective, tokenBudget, action }) {
-    this._requireIdle();
-    const fields = (objective !== undefined ? 1 : 0) | (tokenBudget !== undefined ? 2 : 0) | (action !== undefined ? 4 : 0);
-    const actionCode = ['pause', 'activate', 'complete', 'block'].indexOf(action) + 1;
-    if (!fields || (objective !== undefined && typeof objective !== 'string') || (action !== undefined && !actionCode))
-      throw new TypeError('invalid goal update');
-    this._native.updateGoal(this._handle, { fields, objective: Buffer.from(objective ?? ''),
-      tokenBudget: integer64(tokenBudget === undefined ? 0n : tokenBudget, false), action: actionCode });
+  readInbox(request = {}) {
+    requireObject('readInbox request', request);
+    return JSON.parse(this._idleCall('team.read_inbox', this._native.teamReadInbox, toJson(request, 'readInbox request')));
   }
 
-  clearGoal() {
-    this._requireIdle();
-    this._native.clearGoal(this._handle);
-  }
-
-  continueGoal(options) {
-    return this.run({ kind: 'goal_continuation' }, options);
-  }
-
-  runSkill(input, options) {
-    return this.run({ ...input, kind: 'skill' }, options);
-  }
-
-  bindPolicy(catalog, grantedSkillIds) {
-    this._requireIdle();
-    const grants = copyGrants(grantedSkillIds);
-    this._native.bindPolicy(this._handle, { grants, catalog: catalog === null ? null : this.runtime._catalogHandle(catalog) });
-  }
-
-  exportCheckpoint({ limits } = {}) {
-    if (this._active) throw busyError();
-    return this._native.sessionExportCheckpoint(this._handle, copyCheckpointLimits(limits));
-  }
-
-  exportState({ limits } = {}) {
-    if (this._active) throw busyError();
-    return this._native.sessionExportState(this._handle, copyCheckpointLimits(limits));
-  }
-
-  _requireIdle() {
-    if (!this._handle) throw new Error('session is closed');
-    if (this._active) throw busyError();
-    if (this._compact) throw Object.assign(new Error('compaction in progress'), { code: 'BUSY' });
-  }
-
-  setPromptProfile(profile) {
-    if (this._active) throw busyError();
-    this._native.sessionSetPromptProfile(this._handle, profile === null ? null : copyPromptProfile(profile));
-  }
-
-  updatePermissionRules({ allow = [], ask = [], deny = [] }) {
-    this._requireIdle();
-    this._native.sessionUpdatePermissionRules(this._handle, { allow, ask, deny });
-  }
-
-  async compact({ compactId } = {}) {
-    this._requireIdle();
-    const id = integer64(compactId === undefined ? this._nextCompactId : compactId, false);
-    return new Promise((resolve, reject) => {
-      this._compact = { id, resolve, reject };
-      try {
-        this._native.sessionCompact(this._handle, id);
-        if (id >= this._nextCompactId) this._nextCompactId = id + 1n;
-      }
-      catch (error) { this._compact = null; reject(error); }
-    });
-  }
-
-  async abortCompact() {
-    const operation = this._compact;
-    while (operation && operation === this._compact) {
-      try { this._native.sessionAbortCompact(this._handle, operation.id); return; }
-      catch (error) {
-        if (error.code === 'TOO_LATE') return;
-        if (error.code !== 'INVALID_ARGUMENT') throw error;
-      }
-      await new Promise(resolve => setTimeout(resolve, 1));
-    }
+  takeSpawn(request = {}) {
+    requireObject('takeSpawn request', request);
+    return JSON.parse(this._idleCall('team.take_spawn', this._native.teamTakeSpawn, toJson(request, 'takeSpawn request')));
   }
 
   renameSession(customTitle) {
@@ -1296,7 +1524,7 @@ class Session {
 
   stopBackgroundWork() {
     this._native.sessionStopBackground(this._handle);
-    abortCalls(this._jobCalls, undefined, 'Background jobs stopped');
+    this._endWaiting();
   }
 
   abortTeamworkInterview(runId) {
@@ -1311,14 +1539,27 @@ class Session {
     return JSON.parse(this._native.sessionListTasks(this._handle));
   }
 
+  exportCheckpoint(options = {}) {
+    if (this._active || this._compactId !== null) throw busyError();
+    return coreCall('session.export_checkpoint', this._native.sessionExportCheckpoint, this._handle, options);
+  }
+
+  exportState(options = {}) {
+    if (this._active || this._compactId !== null) throw busyError();
+    return coreCall('session.export_state', this._native.sessionExportState, this._handle, options);
+  }
+
   setModel(model) {
-    if (this._compact) throw new Error('compaction in progress');
     this._native.sessionSetModel(this._handle, model);
     this.model = model;
   }
 
+  setPromptProfile(profile) {
+    if (this._active) throw busyError();
+    this._native.sessionSetPromptProfile(this._handle, profile === null ? null : copyPromptProfile(profile));
+  }
+
   setPermissionMode(mode) {
-    if (this._compact) throw new Error('compaction in progress');
     const permissionCode = permissionModeCode(mode);
     if (permissionCode === null) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
     this._native.sessionSetPermissionMode(this._handle, permissionCode);
@@ -1335,17 +1576,15 @@ class Session {
    * `MESSAGE_POSITION_COMPACTED` and changes nothing.
    */
   rewindToUserMessage(position) {
-    if (this._compact) throw new Error('compaction in progress');
-    if (Number.isSafeInteger(position)) position = BigInt(position);
-    if (typeof position !== 'bigint' || position < 1n) throw new TypeError('position must be a positive integer');
+    if (!Number.isSafeInteger(position) || position < 1) throw new TypeError('position must be a positive safe integer');
     this._native.sessionRewindToUserMessage(this._handle, position);
   }
 
   async stopBackgroundWorkAsync() {
     if (!this._handle) return;
     await this._native.sessionStopBackgroundAsync(this._handle);
-    abortCalls(this._jobCalls, undefined, 'Background jobs stopped');
     this._constraintCallbacks.clear();
+    this._endWaiting();
   }
 
   async closeAsync() {
@@ -1353,9 +1592,9 @@ class Session {
     if (this._active && !this._active.started) throw new Error('a Run is active on this session');
     await this._native.sessionDestroyAsync(this._handle);
     this._handle = null;
-    abortCalls(this._jobCalls, undefined, 'Session closed');
     this._constraintCallbacks.clear();
     this.runtime.sessions.delete(this);
+    this._endWaiting();
   }
 
   close() {
@@ -1364,8 +1603,12 @@ class Session {
     this._native.sessionDestroy(this._handle);
     this._constraintCallbacks.clear();
     this._handle = null;
-    abortCalls(this._jobCalls, undefined, 'Session closed');
     this.runtime.sessions.delete(this);
+    this._endWaiting();
+  }
+
+  _endWaiting() {
+    for (const call of takeCalls(this._waiting)) call.end();
   }
 }
 
@@ -1376,17 +1619,14 @@ module.exports = {
   AgentCoreError,
   BUILTIN_TOOLS,
   DEFAULT_TOOLS,
-  HOST_FAILED,
-  HOST_REJECTED,
-  UI_CANCELLED,
-  UI_UNRENDERABLE,
   Runtime,
   Session,
   ToolError,
+  UI_CANCELLED,
+  UI_UNRENDERABLE,
   UiRequest,
   candidateLibraryPaths,
   PERMISSION_MODE_NAMES,
   permissionModeCode,
   tool,
-  streamTool,
 };

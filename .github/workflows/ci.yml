@@ -44,6 +44,16 @@ jobs:
         with:
           persist-credentials: false
           fetch-tags: false
+      - name: Install bubblewrap for the Linux ARM64 sandbox tests
+        if: matrix.target == 'aarch64-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap apparmor-profiles
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1 ]; then
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          fi
+          test "$(id -u)" -ne 0
+          /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-ipc --unshare-net --new-session --die-with-parent -- /bin/true
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.16.0
@@ -91,7 +101,7 @@ jobs:
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
           library = manifest_path.parent / manifest["shared_library"]["path"]
           os.environ["METACODES_AGENTCORE_LIB"] = str(library.resolve(strict=True))
-          subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "sdk/python/tests"], check=True)
+          subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "sdk/python/tests", "-v"], check=True)
       - name: Build the ARM64 test harness
         if: matrix.cross
         run: zig build test:harness -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe

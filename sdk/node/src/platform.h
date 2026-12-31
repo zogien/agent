@@ -27,6 +27,10 @@ static inline void cond_init(cond_t *cond) { InitializeConditionVariable(cond); 
 static inline void cond_destroy(cond_t *cond) { (void)cond; }
 static inline void cond_signal(cond_t *cond) { WakeConditionVariable(cond); }
 static inline void cond_wait(cond_t *cond, mutex_t *mutex) { SleepConditionVariableSRW(cond, mutex, INFINITE, 0); }
+static inline uint64_t monotonic_ms(void) { return GetTickCount64(); }
+static inline void cond_wait_ms(cond_t *cond, mutex_t *mutex, uint32_t ms) {
+    SleepConditionVariableSRW(cond, mutex, ms, 0);
+}
 
 static inline int spawn_detached_thread(unsigned(__stdcall *entry)(void *), void *arg, size_t stack_size) {
     uintptr_t handle = _beginthreadex(NULL, (unsigned)stack_size, entry, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
@@ -56,14 +60,6 @@ static inline void *library_symbol(library_t library, const char *name) {
 
 static inline void close_library(library_t library) { FreeLibrary(library); }
 
-#define MUTEX_INITIALIZER SRWLOCK_INIT
-static uint64_t monotonic_ms(void) { return GetTickCount64(); }
-static void cond_wait_ms(cond_t *c, mutex_t *m, unsigned ms) { SleepConditionVariableSRW(c, m, ms, 0); }
-static int pin_addon(void *address) {
-    HMODULE module;
-    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                              (LPCWSTR)address, &module) != 0;
-}
 #else
 
 #include <dlfcn.h>
@@ -94,6 +90,21 @@ static inline void cond_init(cond_t *cond) {
 static inline void cond_destroy(cond_t *cond) { pthread_cond_destroy(cond); }
 static inline void cond_signal(cond_t *cond) { pthread_cond_signal(cond); }
 static inline void cond_wait(cond_t *cond, mutex_t *mutex) { pthread_cond_wait(cond, mutex); }
+static inline uint64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+static inline void cond_wait_ms(cond_t *cond, mutex_t *mutex, uint32_t ms) {
+#ifdef __APPLE__
+    struct timespec delay = {ms / 1000, (ms % 1000) * 1000000L};
+    pthread_cond_timedwait_relative_np(cond, mutex, &delay);
+#else
+    uint64_t deadline = monotonic_ms() + ms;
+    struct timespec end = {deadline / 1000, (deadline % 1000) * 1000000L};
+    pthread_cond_timedwait(cond, mutex, &end);
+#endif
+}
 
 static inline int spawn_detached_thread(void *(*entry)(void *), void *arg, size_t stack_size) {
     pthread_t thread;
@@ -119,31 +130,6 @@ static inline void *library_symbol(library_t library, const char *name) { return
 
 static inline void close_library(library_t library) { dlclose(library); }
 
-#define MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
-static uint64_t monotonic_ms(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
-static void cond_wait_ms(cond_t *c, mutex_t *m, unsigned ms) {
-    struct timespec until = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000};
-#ifdef __APPLE__
-    pthread_cond_timedwait_relative_np(c, m, &until);
-#else
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    until.tv_sec += now.tv_sec;
-    until.tv_nsec += now.tv_nsec;
-    until.tv_sec += until.tv_nsec / 1000000000;
-    until.tv_nsec %= 1000000000;
-    pthread_cond_timedwait(c, m, &until);
-#endif
-}
-
-static int pin_addon(void *address) {
-    Dl_info info;
-    return dladdr(address, &info) && dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL) != NULL;
-}
 #endif
 
 #endif

@@ -7,7 +7,9 @@ artifact store, and TinyKG admission are not replaceable extensions.
 Sandbox execution has two boundaries: native filesystem/command tools use
 confined executors, while external harness workers run as a whole confined
 process tree. Linux combines bubblewrap and seccomp; macOS uses Seatbelt.
-On Linux and macOS, deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
+On Linux and macOS, a Host that loads the AgentCore shared library from its bundle, the Python wheel
+or the Node package uses the `metacodes-fs-helper` shipped with it. Otherwise deploy the bundled
+`bin/metacodes-fs-helper` beside the library or the embedded Host, or set
 `METACODES_SANDBOX_HELPER` to its absolute path. Enabled native file/worker
 sandboxes refuse unavailable backends rather than opening/running on the Host.
 The Zig `sandbox_exec` namespace exposes platform discovery; no C ABI fields
@@ -101,14 +103,117 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 
 Node's `new Runtime()` takes `settings` (`RuntimeConfigV1.settings`) with the
 process-wide `RuntimeSettingsV1` fields `stateDir`, `sessionsDir`, `logLevel`,
-`logModules`, `logFile` and `logStderr`; the first Runtime that gives any of
-them decides them for the process. `sessionsDir` is also taken beside
-`settings`.
+`logModules`, `logFile`, `logStderr`, `modelPrices`, `installLayout`,
+`signalPolicy`, `telemetry`, `kgServiceExecutable` and `writerProduct`.
+Each price entry names a `model` and four rates in USD per million tokens
+as JavaScript numbers (`inputPerMtok`, `outputPerMtok`, `cacheReadPerMtok`
+and `cacheWritePerMtok`). Pass settings on the first Runtime. A later
+Runtime can repeat or omit them. Different settings fail with
+`INVALID_ARGUMENT` and leave the applied values intact. `sessionsDir` is
+also taken beside `settings`. See the [Node settings example](../sdk/node/README.md#state-directory-and-logging).
+
+`new Runtime({ progressUpdates: true })` enables the progress reminder
+after silent tool rounds. The default is `false`. This changes model requests
+and the model's progress notes appear as commentary.
 
 Node's `runtime.session()` takes `savedSessionId`
 (`SessionCreateConfigV1.saved_session_id`) to open a saved session and go on
 with it, and `runtime.readMessages()` reads one
 (`transcript->read_messages`).
+
+Node can move a saved session with
+`await runtime.exportSession({ cwd, session_id, dest_dir })` and
+`await runtime.importSession({ cwd, source: 'metacodes', path, copy_id })`.
+Give import the absolute path to the exported `transcript.jsonl`. It returns
+a new `session_id`. During import, `runtime.importProgress({ copy_id })`
+synchronously reports the copy's state and file and byte counts. Like
+`listSessions()`, these methods preserve the ABI's JSON field names and
+parse numbers as JavaScript `number` values.
+
+Between Runs, `await session.compact()` summarizes older messages above the
+manual threshold. `session.abortCompact()` cancels an in-flight summary.
+`session.updatePermissionRules({ deny: ['Write'] })` replaces all permission
+rules and clears grants while idle. An active Run returns `BUSY`.
+Hosts may supply `bigint` ids with `session.run(text, { runId })`,
+`session.submit(text, inputId)` and `session.compact(operationId)`.
+Run options include `timeContext` (`system`, `utc_offset` or `off`) and
+`utcOffsetMinutes`. Session creation and restore accept `durableBudget` and
+`runJournalMode` (`ephemeral` or `durable_workspace`). The synchronous
+`exportCheckpoint({ limits })`, `exportState({ limits })` and
+`runtime.restoreSession({ checkpoint, limits })` accept checkpoint size and
+count limits. See the [Node examples](../sdk/node/README.md#manual-compaction)
+and [built-in tool selection](../sdk/node/README.md#built-in-tools).
+
+Node hosts can register [streaming tools](../sdk/node/README.md#streaming-host-tools)
+with `new Runtime({ hostStreamTools })`. The handler writes `Uint8Array`
+chunks through `context.sink.write()`. Each write returns the status from
+the ABI callback thread. Return `{ status: 'ok', media: 'text_utf8' }`
+(or use `json` or `binary`) without detail to commit an artifact. The model
+can recover large results with `ReadArtifact`. Errors and cancellation
+discard partial data.
+
+On macOS and Linux, `new Runtime({ processPlugins: [{ root, layer: 'project' }] })`
+waits synchronously for the process handshake. Select namespaced tools
+on the Session, for example `tools: ['acme_dreview__Echo']` for `Echo`
+from `acme.review`. On Windows, a nonempty list fails at creation.
+See [Node process plugins](../sdk/node/README.md#process-plugins).
+
+For [host-scheduled teams](../sdk/node/README.md#host-scheduled-teams), use
+`new Runtime({ enableTeams: true })`. The default is `false`.
+Select `TeamCreate`, `TeamDelete`, `SpawnTeammate` and `SendMessage` only in
+the Session's `tools`. Pass
+`team: { role: 'lead' }` or the member identity to `runtime.session()`
+and supply it again to `runtime.restoreSession()`. A member can rejoin
+the team. A restored lead must call `TeamCreate` again, even with the same
+`teamName`. Reusing the name overwrites the team file and clears the roster.
+
+While idle, `session.describeTeam()` lists members and requests, `takeSpawn()`
+consumes one pending request, `deliverMessage({ to, text })` sends mail,
+`readInbox()` previews it and `pollTeam()` consumes the next model input.
+All five return the ABI's JSON and throw `BUSY` during a Run.
+
+Node hosts can register MCP servers with
+`new Runtime({ mcpServers, mcpCatalogLimits })`. Each server supplies
+`open`, `request`, `requestToolStream`, `notify` and `close` on its
+`connector`. The host owns stdio or Streamable HTTP and streams the full
+`tools/call` JSON-RPC response into the borrowed sink from byte zero.
+`await runtime.refreshMcp()` connects and returns the catalog generation
+as a `bigint`. Check `runtime.describeMcp().issues` for individual server
+failures. To replace all servers, inspect the `disposition` of
+`await runtime.applyMcpConfiguration({ desiredRevision: 1n, servers })`.
+Only `applied` publishes a replacement. `superseded` and `rejected` keep
+the previous catalog. Both operations run on worker threads and
+`runtime.close()` returns `BUSY` while they run.
+
+Pass `mcpSelection: { selectors: [{ serverBindingIdentity, toolName }] }`
+to `runtime.session()` or `runtime.restoreSession()`. A new session selects
+none by default. Selecting before publication fails with `MCP_NOT_REFRESHED`.
+Between Runs, `session.updateMcpSelection({ selectors })` replaces the
+selection synchronously. An active Run retains its own view and rejects
+the update with `BUSY`. For 32-byte identities, callback status codes,
+timeouts and cancellation, see [Node host MCP servers](../sdk/node/README.md#host-mcp-servers)
+and the [MCP ABI](AGENTCORE_BINARY_ABI.md#mcp-runtime-catalog-and-session-view).
+
+In Node, `await runtime.resolveWorkspaceSkillCatalog({ workspaceRoot, workspaceHome })`
+returns `{ catalog, descriptor }`. Pass `skillCatalog: catalog` and
+`skillPolicy: { grantedSkillIds: [skillId], grantedSkillStates: ['on'] }` to
+`runtime.session()` or `runtime.restoreSession()`. While idle, use
+`session.bindSkillPolicy(policy, catalog)` to replace both or omit the
+catalog to change grants only. After binding, `runtime.releaseSkillCatalog(catalog)`
+releases the host's reference. Garbage collection and runtime close also
+release outstanding handles. Use a `skill_id` from `descriptor.skills` with
+`await session.runSkill({ skillId, catalogRevision: descriptor.catalog_revision })`.
+`runtime.setSkillOverrides({ workspace_root, changes })` writes the project's
+local settings and returns the effective `states`. See [Node Skills](../sdk/node/README.md#skills).
+
+`session.setGoal({ objective, tokenBudget: 200000n })` starts a fresh goal.
+`await session.continueGoal()` runs one step toward the active objective.
+Between Runs, `session.getGoal().goal` reads the goal and its usage,
+`session.updateGoal({ action: 'pause' })` pauses it and
+`session.clearGoal()` removes it. Checkpoints preserve the goal. Budgets
+are `bigint` on input. The returned JSON uses `number` for `token_budget`
+and other numeric fields, which may lose precision above 2^53.
+See [Node Goals](../sdk/node/README.md#goals).
 
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
@@ -143,13 +248,12 @@ whether it wrote its transcript and any persistence error.
 
 The Node and Python SDKs accept host-assigned Run IDs, load process tool
 packages, and expose checkpoint pressure in Run results. A UI callback can
-return `UI_CANCELLED` to close a question or permission prompt. Tool handlers
-can raise `ToolError(text)` for `HOST_FAILED` or `ToolError(text, HOST_REJECTED)`
-for a rejection. Both statuses produce a model-visible `other` error.
-Hosts can correlate submitted input with its `input_adopted` event using Node
-`submit(text, { inputId })` or Python `submit(text, input_id=...)`.
-Node hosts can also assign a `compactId` and pass per-operation checkpoint
-`limits` to `exportCheckpoint`, `exportState` and `restoreSession`. [Node SDK](../sdk/node/README.md#checkpoints) · [Python SDK](../sdk/python/README.md#tools-written-in-python)
+return `UI_CANCELLED` to close a question or permission prompt. Python handlers can
+raise `ToolError(text, HOST_REJECTED)` for a rejection. Node streaming
+handlers return `{ status: 'rejected', detail }`. Hosts can correlate input
+with its `input_adopted` event using `submit(text, inputId)` in Node or
+`submit(text, input_id=...)` in Python. Node accepts per-operation checkpoint
+`limits` on `exportCheckpoint`, `exportState` and `restoreSession`. [Node SDK](../sdk/node/README.md#checkpoints) · [Python SDK](../sdk/python/README.md#tools-written-in-python)
 
 Node's `session.run()` and `session.stream()` take text or an array of text and
 image parts (`RUN_INPUT_MULTIMODAL`) and `contextBlocks`
@@ -166,55 +270,9 @@ checkpoint's bytes with its `checkpointGeneration` and `digest`
 (`session_control->restore`) with the restore report as
 `session.restoreReport`.
 
-Node `streamTool` and Python `stream_tool` accept a media type and a handler
-that writes chunks to a per-call sink. Every successful call commits a
-content-addressed artifact. The model receives its full content when it fits
-the result budget. Otherwise it receives a receipt and can use `ReadArtifact`
-to read the full content in ranges. Node hosts can set `timeoutMs` on buffered
-and streaming tools, and `uiTimeoutMs` on Sessions for permission and question
-prompts. Time starts at native dispatch. Expired requests skip the handler and
-late results are discarded. Running handlers receive a `TimeoutError` through
-their signal on expiry, or an `AbortError` on Run cancellation or completion.
-A tool deadline returns `HOST_FAILED` with detail `<name> timed out`. With
-`abortOnTimeout: true`, the native callback first aborts the Run with
-`ABORT_TIMEOUT`. A UI deadline or Run cancellation returns `UI_CANCELLED`.
-Node and Python Session and stream `abort(reason)` accept `ABORT_TIMEOUT`
-or the default `ABORT_USER_REQUEST`. Both end the Run with `aborted`. Node returns
-the status of `session->abort`.
-See the [streaming callback contract](AGENTCORE_BINARY_ABI.md#host-byte-zero-tool-result-streaming).
-
-## Node Session controls
-
-The Node SDK accepts ordered text and image parts in `session.run` and
-`session.stream`. While idle, replace prompt section edits with
-`setPromptProfile`, replace permission rules with `updatePermissionRules`,
-or summarize the conversation with `await session.compact()`. Use
-`abortCompact()` to cancel a pending summary. A checkpoint preserves prompt
-edits. Supply the current host's `modelCapabilities`, `durableBudget` and
-`runJournalMode` at creation or restore. See the [Node SDK guide](../sdk/node/README.md#session-configuration-and-input).
-
-Use `runtime.resolveWorkspaceSkillCatalog({ workspace })` to discover skills.
-Pass the catalog and granted IDs as `skillCatalog` and `skillPolicy`, change
-the grants with `session.bindPolicy`, and invoke a skill with `session.runSkill`
-or a `{ kind: 'skill' }` input to `stream`. Release the host reference with
-`runtime.releaseCatalog`. Sessions retain their bindings. [Workspace skills](../sdk/node/README.md#workspace-skills)
-
-Manage an idle Session's goal with `setGoal`, `getGoal`, `updateGoal` and
-`clearGoal`. The goal also appears in `describe().goal` and survives checkpoint
-restore. Use `continueGoal()` or stream a `goal_continuation` input to advance
-an active goal. Both `run` and `stream` accept `timeContext` and
-`utcOffsetMinutes` for the current Run's date block. [Node SDK guide](../sdk/node/README.md#goals)
-
-Pass `mcpServers` and optional `mcpCatalogLimits` to the Runtime. Await
-`refreshMcp()`, inspect the catalog with `describeMcp()` and use
-`applyMcpConfiguration()` to replace the server set. A Session chooses tools
-with `mcpSelection` and replaces its selection with `updateMcpSelection()`.
-[Node MCP guide](../sdk/node/README.md#mcp-servers)
-
-With `enableTeams: true`, the host opens lead and member Sessions using the
-`team` option. `describeTeam()` returns the roster and pending spawns.
-`pollTeam()` drains the lead's inbox into input for its next Run.
-[Node team guide](../sdk/node/README.md#host-scheduled-teams)
+Node hosts set their own deadlines for tools and prompts. Use `context.signal`
+or `request.signal` to stop outstanding work. `session.abort(ABORT_TIMEOUT)`
+requests cancellation of the Run. See the [streaming callback contract](AGENTCORE_BINARY_ABI.md#host-byte-zero-tool-result-streaming).
 
 ## Preview features
 
@@ -358,8 +416,12 @@ with `[N events suppressed — output rate too high]`, and a monitor that stays
 over it for 30 s is stopped. The schema gains `timeout_ms` (default 300000,
 1000 to 3600000): at that age the monitor is killed and the model gets one
 notice to re-arm it; `persistent: true` removes the timeout. Its exit gives a
-final notice (`stream ended`, `script failed (exit N)`) instead of the generic
-background-job exit text. Unlike job exit notifications, events carry child
+final notice (`stream ended`, `script failed (exit N)`, or `was ended by SIGTERM`
+for a POSIX signal) instead of the generic
+background-job exit text. A Windows shell crash adds the NTSTATUS shell-crash
+sentence to the final notice, including when the command output is hidden;
+background-job completion notices use the same sentence. Unlike job exit
+notifications, events carry child
 output into a user-role message, so the event text is XML-escaped, kept inside
 `<event>` and labelled as output of the monitored command, not instructions
 from the user. With the feature off, the `Monitor` schema, description and
@@ -695,7 +757,13 @@ install; a development install is replaced by the release (doc/UPDATE_DESIGN.md 
   downloaded one or any project on the machine has active project rules
   (`metacodes lean status --json` reports `active_rules`), unless
   `--skip-lean` or `lean_kernel.auto_download: false`. The two kernels 0.18.2
-  bundles are removed and do not count as a downloaded one. A failed download
+  bundles are removed and do not count as a downloaded one. After a downgrade
+  (`--allow-downgrade`) succeeds, any leftover Lean component files under
+  `<prefix>/libexec/metacodes/` whose digest does not match the target
+  release's pin (and transient installer leftovers) are removed so older
+  releases do not retain stale Lean binaries (`--check` notes this beforehand
+  without changing disk); a failed downgrade leaves the existing Lean install
+  intact. A failed download
   is a `warning:` line naming `metacodes lean install [--from <archive>]`; the
   update still exits 0. Otherwise no Lean request is made. `metacodes install
   --upgrade` does the same and takes `--skip-lean` too.
@@ -978,19 +1046,37 @@ picture itself reaches the provider. Two different units apply: context estimati
 the AgentCore payload cap charge it at `IMAGE_RESULT_BUDGET_BYTES` (6,400
 budget bytes, four bytes per token). The AgentCore durable budget is charged
 the real bytes. Because images bypass the byte budgets, the bytes they put
-on the wire are capped separately: a request's images get what
+on the wire are capped separately: a request's images get what the lesser of
+`agent_loop.Options.provider_request_bytes_cap` and
 `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` (16 MiB, the AgentCore default
 `provider_request_cap_bytes`, under every wired provider's inline-image
 request limit) leaves after the request's other bytes — system prompt, tool
 definitions and conversation text, measured the way the AgentCore budget
 measures them — and 128 KiB of headroom, and never more than
-`agent_loop.Options.image_request_bytes_cap`. Before each request the agent
+`agent_loop.Options.image_request_bytes_cap` (which caps image bytes only and
+does not lower the whole-request cap). Before each request the agent
 loop clears the oldest already-delivered images — both image tool results
 and first-class user `.image` blocks — until the active history fits, and
 the projection spills the largest images of the current turn that would not
 fit, estimated from the last request's other bytes, into artifact envelopes.
-A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
-the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
+When earlier delivered images are replaced in place with placeholders and the
+request proceeds, the loop emits a `notification` event reporting how many
+images and bytes were replaced and the image budget (shown in the TUI,
+`--stream-json`, and plain `-p` stderr); if the request is aborted for still
+exceeding a smaller request cap, the abort notification reports the refusal.
+Images are held to the lesser of `provider_request_cap_bytes` and 16 MiB,
+less the non-image request body and 128 KiB of headroom. Only when a Host
+explicitly sets `provider_request_cap_bytes` (`provider_request_bytes_cap`)
+below 16 MiB, and a turn's undelivered new images still exceed the remaining
+image budget on a vision-capable model after all eligible delivered images are
+cleared, are the images that do not fit replaced in place with descriptive text
+placeholders naming their ordinal, byte size, remaining budget, and request cap
+while request slack permits (up to 16 omitted images; additional images use
+compact placeholders), with a `notification` event reporting the omission to
+the user; if the message history still exceeds that cap after clearing images,
+the request is refused with a notification instead of sent. At the default
+16 MiB cap (or larger), undelivered new images are left untouched and sent as
+provided (logging a warning when over cap). A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
@@ -1704,14 +1790,31 @@ is also blocked when the hook gives no complete verdict:
 - its shell or its exec-form program cannot be started;
 - PowerShell cannot parse it, so none of it runs;
 - its `shell` or `args` value is invalid;
-- it writes more than 4 KB to stdout, so a verdict after that is cut off;
+- it writes more than 1 MiB to stdout, so a verdict after that is cut off;
 - the run is stopped while it runs;
+- its process ends by a POSIX signal or with a Windows error status such as
+  `0xC0000005` (an NTSTATUS value of error severity; ordinary negative exit
+  codes such as `-1` do not count);
 - it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
   found (Claude Code applies the same rule when it falls back to PowerShell),
   or, on Windows with no `shell`, it was written for Windows as described
   above, and it exited with a code other than 0 or 2;
 - on Windows with no `shell`, it ran in `sh` and exited with 126 or 127, so its
   command was not found or could not run.
+
+Output captured before a signal or such a status is handled like output
+captured before a timeout: an already printed denial still blocks, while an
+incomplete decision blocks the call. A `Stop` hook that already printed a
+denial keeps its reason under the existing Stop handling.
+
+`additionalContext` returned by `PostToolUse`, `PreCompact`, or `PostCompact`
+hooks (both from a single hook and accumulated across multiple hooks on the
+same event) is repaired with U+FFFD if it contains invalid UTF-8 bytes and then
+capped at 16 KiB (16384 UTF-8 bytes) on a valid UTF-8 codepoint boundary; when
+truncated, the trailer
+`\n...[additionalContext truncated: omitted <omitted> of <total> bytes (16 KiB limit)]`
+is appended, counting repaired UTF-8 bytes. `updatedInput` is not truncated
+and remains bounded only by the 1 MiB hook output capture limit.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so
@@ -2400,6 +2503,24 @@ artifacts (or explicit base64 envelopes) and are never written as JSON text.
 the next request, `output_size_bytes` is the current source size, and the legacy
 `output_total_bytes` field has the cursor value for compatibility. A cursor is
 not a JSON or base64 length.
+
+### JSON nesting limit
+
+JSON that comes from outside the process is refused when it nests arrays and
+objects more than 100 levels deep, before it is parsed into a value. The limit
+stays below the 127 levels serde_json accepts by default, so every value the
+kernel admits can be read by the bundled terminal interface.
+
+- Tool-call arguments deeper than that, including the arguments a PreToolUse
+  hook rewrites them to, are not run. The model gets a tool error named
+  `ArgumentsTooDeep` (code `invalid_args`, recoverable), and the turn goes on.
+- AgentCore Host requests (`request_json`) deeper than that are refused with
+  `STATUS_INVALID_ARGUMENT`. A Host answer to a UI request that deep is read as
+  unreadable, like a malformed one.
+- `POST /message` answers `400`
+  ([Web and daemon messages](#web-and-daemon-messages-post-message-and-get-state)).
+- Settings files and `config.json` that deep are treated like files that do not
+  parse.
 
 ## Prompt-cache contract
 

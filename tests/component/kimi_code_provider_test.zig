@@ -136,12 +136,14 @@ const Case = struct {
         var stored = try key_store.load(allocator, self.root, profile.id);
         defer if (stored) |*key| key.deinit();
         var reference: [cc.provider_ids.MAX_SLUG_LEN]u8 = undefined;
+        var env = cc.provider_credential.ProcessEnv.init(allocator);
+        defer env.deinit();
         const resolved = try cc.provider_credential.resolve(.{
             .provider_id = profile.id,
             .accepted_kinds = profile.accepted_credential_kinds,
             .env_aliases = profile.env_aliases,
             .stored_api_key = if (stored) |*key| key.entry() else null,
-            .env = cc.provider_credential.EnvLookup.process(),
+            .env = env.lookup(),
         }, &reference);
         return allocator.dupe(u8, resolved.secret);
     }

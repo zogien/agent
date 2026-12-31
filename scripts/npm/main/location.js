@@ -59,14 +59,11 @@ function resolve(options = {}) {
   };
 }
 
-function addonPath(revision) {
+function nativePaths() {
+  const { ABI_REVISION } = require("./binding");
   const bundle = resolve();
-  if (bundle.abiRevision !== revision) throw new Error('AgentCore platform package ABI revision mismatch');
-  return path.join(bundle.root, 'node', 'metacodes.node');
-}
-
-function candidateLibraryPaths(explicit) {
-  return [explicit ? path.resolve(explicit) : resolve().sharedLibrary];
+  if (bundle.abiRevision !== ABI_REVISION) throw new Error('AgentCore platform package ABI revision mismatch');
+  return { addonPath: path.join(bundle.root, "node", "metacodes.node"), sharedLibrary: bundle.sharedLibrary };
 }
 
 function zigBundleRoot(target, explicit) {
@@ -89,7 +86,7 @@ function zigBundleRoot(target, explicit) {
   return root;
 }
 
-module.exports = { resolve, packages: PACKAGES, addonPath, candidateLibraryPaths };
+module.exports = { resolve, packages: PACKAGES, nativePaths };
 
 if (require.main === module) {
   try {

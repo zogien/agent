@@ -102,9 +102,9 @@ against its `manifest.json`, as the bundle's own README describes.
 
 The bundle carries `metacodes-kgd`, the service behind the `KgRemember`,
 `KgRecall` and `KgContext` tools, with the TinyKG binaries it runs.
-`bundle.kgServiceExecutable` is its path; the
-[Node SDK guide](https://github.com/zogien/agent/blob/main/sdk/node/README.md#knowledge-graph)
-shows how a Runtime uses it.
+Pass `settings: { kgServiceExecutable: bundle.kgServiceExecutable }` to the
+first `Runtime` to enable automatic startup. See the
+[Node SDK guide](https://github.com/zogien/agent/blob/main/sdk/node/README.md#state-directory-and-logging).
 
 ## Building for another platform
 
