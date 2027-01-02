@@ -9,6 +9,7 @@ const provider_factory = ai.api.provider_factory;
 
 const allocator = std.heap.c_allocator;
 const Provider = core.api_provider.Provider;
+const RetryReporter = core.api_provider.RetryReporter;
 const AgentSession = core.agent_session.AgentSession;
 const AbortSignal = core.util_abort.AbortSignal;
 
@@ -39,14 +40,30 @@ pub const ChatFallback = struct {
     }
 
     pub fn deinit(self: *ChatFallback) void {
-        if (self.chat) |*owned| owned.deinit();
-        if (self.chat_url) |url| allocator.free(url);
-        self.* = undefined;
+        if (self.chat) |*owned| {
+            if (owned.openaiClient()) |openai_client| {
+                openai_client.external_abort_registry = null;
+            }
+            owned.deinit();
+            self.chat = null;
+        }
+        if (self.chat_url) |url| {
+            allocator.free(url);
+            self.chat_url = null;
+        }
+        self.switched.store(false, .release);
     }
 
     pub fn movedTo(self: *const ChatFallback) ?[]const u8 {
         if (!self.switched.load(.acquire)) return null;
         return self.chat_url;
+    }
+
+    pub fn takeMovedUrl(self: *ChatFallback) ?[]u8 {
+        if (!self.switched.load(.acquire)) return null;
+        const url = self.chat_url orelse return null;
+        self.chat_url = null;
+        return url;
     }
 
     pub fn provider(self: *ChatFallback) Provider {
@@ -73,6 +90,8 @@ pub const ChatFallback = struct {
             .retryAttemptFn = retryAttempt,
             .lastContextWindowNumbersFn = lastContextWindowNumbers,
             .endpointIdFn = endpointId,
+            .waitRegistryFn = waitRegistry,
+            .bodyWaitEnabledFn = bodyWaitEnabled,
         };
     }
 
@@ -91,10 +110,14 @@ pub const ChatFallback = struct {
         const root = auth.resolvedRoot(&failure) catch return false;
         if (!self.signedInCredential(root)) return false;
         const url = chatEndpoint(root, self.session.model) orelse return false;
-        self.chat = self.session.providerOnEndpoint(.openai, .chat_completions, url) catch {
+        var chat = self.session.providerOnEndpoint(.openai, .chat_completions, url) catch {
             allocator.free(url);
             return false;
         };
+        if (chat.openaiClient()) |openai_client| {
+            openai_client.external_abort_registry = self.base.waitRegistry();
+        }
+        self.chat = chat;
         self.chat_url = url;
         self.switched.store(true, .release);
         const lost_web_search = self.base.supports(.web_search) and !self.current().supports(.web_search) and offersTool(self.session, "WebSearch");
@@ -142,6 +165,44 @@ pub const ChatFallback = struct {
         };
     }
 
+    const RetryProgress = struct {
+        downstream: ?RetryReporter,
+        retries: u32 = 0,
+        not_sent: u32 = 0,
+
+        fn reporter(self: *RetryProgress) RetryReporter {
+            const original = self.downstream;
+            return .{
+                .state = self,
+                .failedFn = failed,
+                .beforeAttemptFn = beforeAttempt,
+                .failureFn = noteFailure,
+                .attempts_before = if (original) |rep| rep.attempts_before else 0,
+                .physical_attempts_before = if (original) |rep| @max(rep.physical_attempts_before, rep.attempts_before) else 0,
+                .connect_budget_enabled = if (original) |rep| rep.connect_budget_enabled else false,
+                .connect_not_sent_failures_out = &self.not_sent,
+            };
+        }
+
+        fn noteFailure(raw: *anyopaque, failure: []const u8) void {
+            const self: *RetryProgress = @ptrCast(@alignCast(raw));
+            if (self.downstream) |rep| rep.noteFailure(failure);
+        }
+
+        fn failed(raw: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
+            const self: *RetryProgress = @ptrCast(@alignCast(raw));
+            const rep = self.downstream orelse return true;
+            return rep.failed(attempt, max, delay_ms);
+        }
+
+        fn beforeAttempt(raw: *anyopaque, attempt: u32, max: u32) bool {
+            const self: *RetryProgress = @ptrCast(@alignCast(raw));
+            if (self.downstream) |rep| if (!rep.beforeAttempt(attempt, max)) return false;
+            self.retries += 1;
+            return true;
+        }
+    };
+
     fn sendStreamRetry(
         raw: *anyopaque,
         messages: []const core.types.ApiMessage,
@@ -156,9 +217,17 @@ pub const ChatFallback = struct {
         user_query: []const u8,
     ) anyerror!core.api_provider.StreamHandle {
         const self = cast(raw);
-        return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, reporter, user_query) catch |err| {
+        var progress = RetryProgress{ .downstream = reporter };
+        var tracked = progress.reporter();
+        defer if (reporter) |rep| {
+            if (rep.connect_not_sent_failures_out) |out| out.* += progress.not_sent;
+        };
+        return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, tracked, user_query) catch |err| {
             if (!self.reroute(model_override, abort)) return err;
-            return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, reporter, user_query);
+            if (abort) |signal| try signal.throwIfAborted();
+            tracked.physical_attempts_before += progress.retries;
+            tracked.attempts_before += if (tracked.connect_budget_enabled) progress.retries -| progress.not_sent else progress.retries;
+            return self.current().sendStreamRetry(messages, system, tools, abort, model_override, tool_choice, max_retries, retry_base_ms, tracked, user_query);
         };
     }
 
@@ -238,6 +307,15 @@ pub const ChatFallback = struct {
 
     fn endpointId(raw: *anyopaque) []const u8 {
         return cast(raw).current().endpointId();
+    }
+
+    fn waitRegistry(raw: *anyopaque) ?*core.api_provider.RequestAbortRegistry {
+        return cast(raw).base.waitRegistry();
+    }
+
+    fn bodyWaitEnabled(raw: *anyopaque) bool {
+        const self = cast(raw);
+        return self.base.bodyWaitEnabled() and self.current().bodyWaitEnabled();
     }
 };
 

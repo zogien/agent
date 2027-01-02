@@ -1123,6 +1123,7 @@ const AbiSession = struct {
     hold: session_hold.Hold = .none,
     presence: session_presence.Publisher = .{},
     transcript_writer: ?core.transcript.Writer = null,
+    run_saves: ?core.transcript.RunSaves = null,
     auto_title: core.session_autotitle_runner.AutoTitleRunner = core.session_autotitle_runner.AutoTitleRunner.init(allocator),
     auto_title_enabled: bool = false,
     transcript_model: []u8 = &.{},
@@ -3151,6 +3152,16 @@ const AbiSession = struct {
         return outcome;
     }
 
+    fn beginRunSaves(self: *AbiSession) void {
+        self.run_saves = if (self.transcript_writer) |*writer| .{ .writer = writer } else null;
+        self.core_session.setRunSave(if (self.run_saves) |*saves| saves.hook() else null);
+    }
+
+    fn endRunSaves(self: *AbiSession) void {
+        self.core_session.setRunSave(null);
+        self.run_saves = null;
+    }
+
     fn persistFirst(self: *AbiSession) void {
         switch (self.hold) {
             .syncing => |*unconfirmed| if (self.transcript_writer != null and unconfirmed.opened == .none) {
@@ -3208,12 +3219,29 @@ const AbiSession = struct {
     fn catchUpTranscript(self: *AbiSession, claim: *core.transcript.Claim, plan: core.transcript.CatchUp, writer: *core.transcript.Writer) !void {
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
-        writer.follow(try claim.catchUp(plan, self.transcript_model, lease.conversation));
+        var deletion: ?core.transcript.ForgottenDeletion = if (plan.write != .nothing and lease.conversation.len() > 0)
+            deletionForSessionDir(writer.dir, self.core_session.session_id)
+        else
+            null;
+        var persisted = false;
+        errdefer if (!persisted) if (deletion) |*forgotten| forgotten.remember(allocator);
+        if (deletion) |*forgotten| try forgotten.forget();
+        const saved = try claim.catchUp(plan, self.transcript_model, lease.conversation);
+        persisted = true;
+        writer.follow(saved);
         writer.markFlushed(lease.conversation);
         self.last_transcript_outcome = if (plan.write == .nothing) .none else .written;
     }
 
-    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, writer_product: []const u8, sync_gate: bool) !core.transcript.Writer {
+    fn deletionForSessionDir(dir: []const u8, id: core.session_id.SessionId) ?core.transcript.ForgottenDeletion {
+        const project_dir = std.fs.path.dirname(dir) orelse return null;
+        const projects_dir = std.fs.path.dirname(project_dir) orelse return null;
+        if (!std.mem.eql(u8, std.fs.path.basename(projects_dir), "projects")) return null;
+        const sessions_root = std.fs.path.dirname(projects_dir) orelse return null;
+        return .{ .sessions_root = sessions_root, .id = id };
+    }
+
+    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, session_cwd: []const u8, writer_product: []const u8, sync_gate: bool) !core.transcript.Writer {
         const dir = try allocator.dupe(u8, restored.claim.dir);
         const held_lock = restored.session_lock.* orelse {
             allocator.free(dir);
@@ -3223,6 +3251,7 @@ const AbiSession = struct {
         var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, restored.on_disk_messages, held_lock);
         errdefer writer.deinit();
         writer.setWriterProduct(writer_product);
+        writer.setFolderCwd(session_cwd);
         writer.follow(restored.on_disk);
         if (sync_gate) {
             self.hold = .{ .syncing = .{ .opened = restored.on_disk.content, .overdue = .{ .catch_up = restored.plan } } };
@@ -4896,6 +4925,8 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        self.beginRunSaves();
+        defer self.endRunSaves();
         const prev_request_cap = self.core_session.provider_request_bytes_cap;
         const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
         self.core_session.setProviderRequestBytesCap(request_cap);
@@ -4989,7 +5020,10 @@ const AbiSession = struct {
             stream_retry_budget,
             fallback.provider(),
         );
-        self.adoptMetaskChat(&fallback);
+        const moved_url = fallback.takeMovedUrl();
+        defer if (moved_url) |url| allocator.free(url);
+        fallback.deinit();
+        if (moved_url) |url| self.adoptMetaskChat(url);
         return execution;
     }
 
@@ -5009,8 +5043,7 @@ const AbiSession = struct {
         }
     };
 
-    fn adoptMetaskChat(self: *AbiSession, fallback: *const metask_endpoint.ChatFallback) void {
-        const url = fallback.movedTo() orelse return;
+    fn adoptMetaskChat(self: *AbiSession, url: []const u8) void {
         var credential = self.core_session.credential.snapshot(allocator) catch |err| {
             core.util_log.warn("metask", "the Session stays on Messages: its credential could not be read to move it to Chat Completions: {s}", .{@errorName(err)});
             return;
@@ -5094,6 +5127,8 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        self.beginRunSaves();
+        defer self.endRunSaves();
         const prev_request_cap = self.core_session.provider_request_bytes_cap;
         const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
         self.core_session.setProviderRequestBytesCap(request_cap);
@@ -6104,6 +6139,16 @@ var test_epilogue_hook: if (builtin.is_test) ?TestEpilogueHook else void = if (b
 pub fn setTestEpilogueHook(hook: ?TestEpilogueHook) void {
     if (comptime !builtin.is_test) @compileError("test epilogue hooks are unavailable in production builds");
     test_epilogue_hook = hook;
+}
+
+pub fn setTestSessionWaitTuning(handle: *wire.SessionHandle, tuning: core.api_provider.WaitTuning) void {
+    if (comptime !builtin.is_test) @compileError("test wait tuning is unavailable in production builds");
+    const session: *AbiSession = @ptrCast(@alignCast(handle));
+    if (session.core_session.provider.provider().waitRegistry()) |reg| {
+        reg.mutex.lock();
+        defer reg.mutex.unlock();
+        reg.wait_tuning = tuning;
+    }
 }
 
 pub const TestCopyHook = session_copies.TestCopyHook;
@@ -7936,6 +7981,7 @@ fn runtimeCreateImpl(
     keep_materializations = true;
     keep_catalogs = true;
     keep_self = true;
+    metask_renewal.registerRuntime();
     return wire.STATUS_OK;
 }
 
@@ -7956,6 +8002,7 @@ fn runtimeDestroy(handle: ?*wire.RuntimeHandle, out_error: ?*wire.OwnedBytesV1) 
     allocator.free(self.host_tools);
     allocator.free(self.host_stream_tools);
     allocator.destroy(self);
+    metask_renewal.unregisterRuntime();
     return wire.STATUS_OK;
 }
 
@@ -8499,11 +8546,18 @@ const SavedTranscriptRead = struct {
         const self: *SavedTranscriptRead = @ptrCast(@alignCast(ctx));
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
-        if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
-        try core.transcript.checkWritableFormat(self.dir, allocator);
+        if (pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
+        core.transcript.checkWritableFormat(self.dir, allocator) catch |err| {
+            if (err == error.OpenFailed and (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM) or pfs.lastErrnoIs(.ROFS)))
+                return error.AccessDenied;
+            return err;
+        };
         self.session_lock = try core.session_lock.SessionLock.acquireWith(self.dir, self.lock_options);
         if (self.left_in_place) |left| try left.confirm();
-        self.opened = try core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs);
+        self.opened = core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs) catch |err| {
+            if (err == error.NoParentDir and pfs.presence(file.ptr) == .absent) return error.TranscriptNotFound;
+            return err;
+        };
     }
 };
 
@@ -9157,7 +9211,7 @@ fn buildAbiSession(
             }
             return error.TranscriptBindingFailed;
         } else if (config.restored != null)
-            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, runtime_settings.writerProduct(), config.sync_gate)
+            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, session_cwd, runtime_settings.writerProduct(), config.sync_gate)
         else if (new_dir) |dir| blk: {
             try core.transcript.checkWritableFormat(dir, allocator);
             try deletion.?.forget();
@@ -9170,7 +9224,8 @@ fn buildAbiSession(
             var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
             const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.PathTooLong;
             if (pfs.exists(file.ptr)) return error.TranscriptExists;
-            try deletion.?.forget();
+            deletion.?.remember(allocator);
+            deletion = null;
             new_dir = null;
             var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, 0, held_lock);
             writer.follow(.absent);
@@ -9184,6 +9239,7 @@ fn buildAbiSession(
         };
         if (self.transcript_writer) |*writer| {
             writer.setWriterProduct(runtime_settings.writerProduct());
+            writer.setFolderCwd(session_cwd);
             self.presence.adopt(lock_options.presence, writer.session_lock.acquired_wall_ns);
         }
     }
@@ -9282,7 +9338,7 @@ fn restoreCheckpointReporting(
             supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
             return error.CheckpointSuperseded;
         }
-        const starts_over = decoded.content_id != null and decoded.content_id.? == .none and !core.transcript.hasTranscriptFile(dir);
+        const starts_over = decoded.content_id != null and decoded.content_id.? == .none and !core.transcript.hasTranscriptFile(dir) and decoded.conversation.len() > 0 and !config.sync_gate;
         if (starts_over) try deletion.?.forget();
         core.util_fs.mkdirParents(dir) catch return error.TranscriptBindingFailed;
         const own_requests = runtime.handoffs.snapshot();
@@ -9327,7 +9383,7 @@ fn restoreCheckpointReporting(
             };
             return error.CheckpointSuperseded;
         };
-        if (inspected == .absent and decoded.content_id != null and decoded.content_id.? == .none) try deletion.?.forget();
+        if (inspected == .absent and decoded.content_id != null and decoded.content_id.? == .none and decoded.conversation.len() > 0 and !config.sync_gate) try deletion.?.forget();
         restored_transcript = .{
             .session_lock = &session_lock,
             .claim = &claim.?,
@@ -11017,6 +11073,8 @@ fn publicModelError(run_id: u64, detail: core.api_model_error.Detail.View) publi
         .retry_after_ms = detail.retry_after_ms,
         .attempts = detail.attempts,
         .truncated = detail.truncated,
+        .synthetic_message = detail.synthetic_message,
+        .elapsed_ms = detail.elapsed_ms,
     };
 }
 
@@ -13406,7 +13464,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 39), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 40), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);
@@ -14193,6 +14251,7 @@ test "Revision 6 AgentCore Permission callback binds grants and preserves typed 
         .ctx = &child_sink_marker,
         .emit = ChildSink.emit,
         .poll = ChildSink.poll,
+        .supports_async_wait_notice = false,
     };
     var child_projector = event_projection.Projector.init(
         std.testing.allocator,
@@ -16850,6 +16909,21 @@ test "RunState observation capacity does not poison the admitted run" {
         .max = 2,
         .delay_ms = 0,
     } }));
+    try std.testing.expectEqual(public_protocol.RunStatePhase.retrying, fake.run_state_projector.phase);
+    const seq_before = fake.run_state_projector.transition_seq;
+    try std.testing.expect(fake.observeRunState(.single, 2, .{ .wait_notice = .{
+        .seq = 1,
+        .active = true,
+        .kind = .waiting_head,
+        .elapsed_ms = 20_000,
+    } }));
+    try std.testing.expect(fake.observeRunState(.single, 2, .{ .retry_attempt = .{
+        .attempt = 2,
+        .max = 2,
+        .outage_elapsed_ms = 500,
+        .reason = .connection_failed,
+    } }));
+    try std.testing.expectEqual(seq_before, fake.run_state_projector.transition_seq);
     try std.testing.expectEqual(public_protocol.RunStatePhase.retrying, fake.run_state_projector.phase);
     try std.testing.expect(fake.observeRunState(.single, 2, .stream_begin));
     try std.testing.expectEqual(public_protocol.RunStatePhase.generating, fake.run_state_projector.phase);
@@ -22231,4 +22305,35 @@ test "parseSchema synthesizes items for host array schemas recursively" {
     try std.testing.expect(props.get("opt").?.object.get("items") != null);
     try std.testing.expect(props.get("trap").?.object.get("items") == null);
     try std.testing.expect(props.get("enum_trap").?.object.get("items") == null);
+}
+
+test "metask_renewal runtime registration serializes 1->0 drain against concurrent new runtime registration" {
+    const start_count = metask_renewal.activeRuntimeCountForTest();
+    const Worker = struct {
+        fn run() void {
+            var i: usize = 0;
+            while (i < 50) : (i += 1) {
+                metask_renewal.registerRuntime();
+                metask_renewal.unregisterRuntime();
+            }
+        }
+    };
+    var threads: [4]?std.Thread = .{ null, null, null, null };
+    defer for (&threads) |*slot| if (slot.*) |t| {
+        slot.* = null;
+        t.join();
+    };
+    for (&threads) |*slot| {
+        slot.* = try std.Thread.spawn(.{}, Worker.run, .{});
+    }
+    for (&threads) |*slot| if (slot.*) |t| {
+        slot.* = null;
+        t.join();
+    };
+    try std.testing.expectEqual(start_count, metask_renewal.activeRuntimeCountForTest());
+}
+
+test {
+    std.testing.refAllDecls(offer_catalog);
+    std.testing.refAllDecls(metask_renewal);
 }

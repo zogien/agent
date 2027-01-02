@@ -94,7 +94,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 |---|---|---|---|
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 39 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 40 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('@zogien/agent-sdk')` ([Node SDK](../sdk/node/README.md)) | Node and Electron main, Windows/macOS/GNU Linux x64 and ARM64 | platform package pairs the prebuilt Node-API 8 addon with its exact AgentCore ABI revision |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -290,7 +290,7 @@ Preview features default to disabled, and each has its own switch:
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 39 lets applications on one computer share saved
+AgentCore ABI revision 40 lets applications on one computer share saved
 sessions: `transcript->session_occupancy` tells who has a session,
 `transcript->request_handoff` and `session_control->handoff` pass it on while
 its holder is idle, `sync_gate_code` keeps a Session from changing a
@@ -314,9 +314,19 @@ for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_se
 `(cwd_hash, effective_source)` group append a local-time suffix computed from
 UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
 than historical DST offsets, so historical sessions across a DST boundary may
-shift by 1 hour in `display_label`).
+shift by 1 hour in `display_label`). `transcript->list_sessions` includes `"diverged"` (`bool`, `true` when an unmerged older copy with different content remains on disk in a legacy state directory) on every listed session entry and also accepts `"scope": "all"` (with optional
+`"cwd"`, `"modified_after_ms"`, `"modified_before_ms"`, `"only_archived"`, and
+`"limit"` `1..=1000`, default `1000`) to list saved sessions across all folders
+under the shared sessions root without changing `ABI_REVISION`: each `"scope": "all"` entry adds
+`"folder"`, `"folder_source"` (`"recorded"`, `"metawork_automatic"`, or
+`"unknown"`), and `"in_current_folder"`, and the response adds `"truncated"`
+and `"unreadable_folders"`; `"scope": "project"` (or omitted) requires `"cwd"`
+and rejects `"scope": "all"`-only filter fields. `read_messages`, `session_occupancy`, `request_handoff`,
+`rename_session`, `set_archived`, and `delete_session` resolve sessions by the
+lexical `cwd` hash first without opening `cwd` on disk, falling back to
+canonical `cwd` resolution (`invalid_cwd` when unreadable) only on a miss.
 
-AgentCore ABI revision 39 carries `RunContextV1.job_id`, set only on a Host tool
+AgentCore ABI revision 40 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag
 `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
 sub-agent is not offered the Host tools; Python and Node default it on. A
@@ -333,7 +343,7 @@ the route's `protocol` and a displayable `message`; Anthropic Messages leaves
 out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 `parallel_tool_calls` among others (the run policy section of
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
-AgentCore ABI revision 39 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 40 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`,
 `_TASK_VERIFICATION`; `_ALL` sets every
@@ -540,13 +550,53 @@ normative model; the entry points are:
 | `--response-format <fmt>` | sent on OpenAI Chat Completions and Responses (and as Gemini's `response_mime_type`). Anthropic Messages and Bedrock Converse have no such field: on such a route the request goes without it and the session warns once: `warning: --response-format <fmt> is not sent: <Anthropic Messages or Bedrock Converse> has no response_format field. Ask for JSON in the prompt, or use an OpenAI route (--openai-protocol).` |
 | `--check-providers` | validate the configuration and print every route it produces, then exit; no credential is resolved and no request URL is built |
 | `METACODES_LOGIN_CALLBACK_TIMEOUT_MS` | how long `metacodes login`'s browser sign-in and `metacodes mcp login` wait for the browser to come back (default 600000, ten minutes; `0` waits without a limit); then they exit 1 and store nothing, and `metacodes login` names the device-code sign-in (#722, #740) |
-| `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring entirely) is shut down by the client's monitor and retried as a transient network error. Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
-| `METACODES_STREAM_BODY_IDLE_TIMEOUT_MS` | stream liveness, **body phase** (response head accepted): unset = automatic, `clamp(max_tokens × 100 ms, 600000, 1800000)` — a gateway may generate an entire tool call before writing a byte of it, so the tolerated silence scales with the response the request allows; an explicit value is a flat limit in ms; 0 disables body-phase monitoring. Past the limit the client shuts down the connection and the turn ends with `StreamStalled`. The headless CLI reports an unsuccessful run. A stall, a stream that ended without a stop report, or a dropped connection before any visible output can be retried once. Independently of this limit, once an endpoint has been seen to send keepalives mid-stream (three pings or SSE comments, each ending a silence of at least 2 s), a streamed body with no byte at all, keepalives included, for max(4 × the longest such interval, 2 minutes) is judged a dead connection and reported as `连接已断: <n> ms 内无任何字节,连 keepalive 也没有…`; 0 here disables that rule as well |
+| `CLAUDE_CODE_MAX_RETRIES` | maximum total physical attempts for a provider request (the first attempt included; `0` and `1` both make 1 attempt). When unset, requests use independent per-category defaults: up to 3 attempts for a response-head timeout (`METACODES_STREAM_IDLE_TIMEOUT_MS`), a 600000 ms (10 minute) awake-time retry budget (excluding system sleep, starting on the first pre-send failure, resetting once connected, up to 64 attempts at a 10000 ms backoff cap) for pre-send connection/DNS/routing failures, per-attempt 30000 ms connect timeouts (including stalled TLS handshakes), and direct-connection TLS handshake disconnects observed on the same socket (peer reset, write/read network disconnect or timeout, 0-byte EOF, or truncated `0x16` handshake EOF, including `NO_PROXY` bypasses; exact Windows disconnect error names remain to be verified on Windows CI), up to 3 attempts for other TLS handshake failures (`TlsInitializationFailed`, such as certificate/hostname verification errors, TLS `0x15` alerts, plaintext HTTP ports, non-TLS banners, or TLS failures inside an HTTPS `CONNECT` proxy tunnel), and up to 10 attempts for `429`, `5xx`, and post-send transient disconnects. When explicitly set to `N`, all retriable categories use at most `max(1, N)` total attempts (no 10-minute budget or 3-attempt head-timeout cap; `TlsInitializationFailed` remains capped at `min(max(1, N), 3)`; pre-send connection failures including TLS handshake disconnects keep the 10000 ms backoff cap). Each mid-stream cut re-issue gets its own allowance of up to `max(1, N)` attempts (or the default category limits when unset). Evaluation-gated runs keep a fixed limit of 3 attempts |
+| `METACODES_STREAM_IDLE_TIMEOUT_MS` | stream liveness, **head phase**: a request whose connection stays open but delivers no byte before the response head for this long (default 120000; 0 disables liveness monitoring and the 30000 ms per-attempt DNS/TCP/TLS connect timeout) is shut down by the client's monitor and retried up to 3 total attempts by default (unless `CLAUDE_CODE_MAX_RETRIES` overrides it). Nothing in a blocked socket read notices an abort flag; this is what turns a silent gateway or proxy into a bounded failure instead of a frozen session. Progress is measured per SSE line, not per parsed event: a tool call's `input_json_delta` frames and unknown events keep the request alive, but keepalive lines (`event: ping`, `data: {"type":"ping"}`, `:` comments) do not — they prove the gateway connection is up, not that the model is producing (2026-09-23: a gateway pinged every 15 s for 55 minutes over an upstream that produced nothing) |
+| `METACODES_STREAM_BODY_IDLE_TIMEOUT_MS` | stream liveness, **body phase** (response head accepted): unset = automatic, `clamp(max_tokens × 100 ms, 600000, 1800000)` — a gateway may generate an entire tool call before writing a byte of it, so the tolerated silence scales with the response the request allows; an explicit value is a flat limit in ms; 0 disables body-phase monitoring. Past the limit the client shuts the connection down, the turn ends with `StreamStalled` and the TUI reports `Response body timeout: no byte for <idle> ms (limit <limit> ms)…` when the connection itself went silent, or `Response body timeout: no model output for <idle> ms, but gateway keepalives kept arriving (last byte <n> ms ago…` when a gateway kept the connection alive over a dead upstream — instead of the generic failure text. A user cancel (Ctrl+C/Esc) that wakes the blocked read is reported as an abort, never as an API error, and the streamed prefix is kept as partial text. A body-phase stall after visible output (text, thinking or a tool call) is not retried automatically in the TUI (the streamed prefix cannot be pretended away); a stall, a stream that ended without a stop report, or a dropped connection before any visible output is re-sent once (an in-stream server error, reported as `API error frame: …` on every wire, is not). Independently of this limit, once an endpoint has been seen to send keepalives mid-stream (three pings or SSE comments, each ending a silence of at least 2 s), a streamed body with no byte at all, keepalives included, for max(4 × the longest such interval, 2 minutes) is judged a dead connection and reported as `Connection dead: no byte for <n> ms, not even a keepalive…`; 0 here disables that rule as well |
 | `metacodes login --provider <id> --oauth-token-json <file>` | import an OAuth token into that provider's own store; refresh, single flight, and rotated-refresh persistence then run themselves |
 | `metacodes login --provider <id> [--key-page <page>] [--api-key-stdin] [--no-check]` | for a provider that declares key pages and no sign-in it can run — every built-in vendor but Metask: `openai`, `gemini`, `qwen`, `minimax`, `kimi`, `deepseek`, `zai-coding-plan`, `kimi-code`, `bedrock` (OpenAI's OAuth sign-in runs instead once an OAuth client is configured for it, or with `--client-id`): open the key page (the one for the default channel's region; `--key-page` picks another), read the pasted key with echo off (or from stdin, or `--api-key <key>`), check it with a GET the provider does not bill, the key placed where the provider's requests carry it (Gemini's `x-goog-api-key`), and store it in `<state root>/keys/<id>.json` (0600). A 401/403, or what the provider words as a wrong key (Gemini's 400 `API_KEY_INVALID`), refuses it; nothing is stored then. Only that provider's resolution reads the file, after its environment aliases: when one of them is set in the shell or in `.env`, the login says so by the variable's name (`warning: DASHSCOPE_API_KEY is set in your shell and is used before the stored key: …`); `metacodes logout --provider <id>` removes it. `METACODES_KEY_CHECK_URL` (https, or http to a loopback host) replaces the check URL for a local mock |
 | `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets` and `directory_presets` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when the schemas of the MCP tools startup connects come to at most 27,500 estimated tokens, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
+
+### Network proxy
+
+Model requests and the model-list fetch read the standard proxy variables of
+the `metacodes` process. An `http://` endpoint reads, in order, `http_proxy`,
+`HTTP_PROXY`, `all_proxy`, `ALL_PROXY`; an `https://` endpoint reads
+`https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY`. The first variable that
+holds a usable proxy wins. These requests are model requests (Messages,
+OpenAI-compatible, Gemini and Bedrock endpoints), the model-list and catalog
+fetches, and a web search that runs through the model provider. Login and
+OAuth, MCP over HTTP and SSE, telemetry and feedback do not read these
+variables. `web_fetch`, `metacodes update` and the installer download through
+`curl`, which reads its own proxy variables.
+
+- Only `http://` proxies are used, and a proxy address may omit the scheme.
+  Credentials in the address are sent as basic authentication and are never
+  printed.
+- A variable that names another type (`socks5://`, `socks5h://`, `socks4://`,
+  `https://`) or holds a malformed address is skipped in favour of the next
+  variable. When no variable holds a usable proxy, a skipped unsupported type
+  connects directly, and the first such skip in a process writes one line that
+  names the variable to the log at the `warn` level. The default log level does
+  not show it; `METACODES_LOG=warn` does. A malformed address fails the request
+  with a configuration error that names the first malformed variable.
+- These connect directly without a proxy: `localhost`, `*.localhost`, and
+  literal IP addresses in `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0`, `::1`, `::`, `fc00::/7`,
+  `fe80::/10`, and IPv4-mapped forms of these. Only literal addresses are
+  checked; a name is never resolved to decide.
+- `no_proxy` and `NO_PROXY` are both read, and a match in either one connects
+  directly. Entries are exact hosts, domain suffixes (`example.com` or
+  `.example.com`), `*`, an optional `:port`, IP literals, or CIDR ranges
+  (`203.0.113.0/24`, `2001:db8::/32`). A trailing dot is ignored, and an IPv6
+  address matches whatever spelling it uses. A malformed CIDR entry is skipped
+  and matches nothing.
+- A proxy that is set but not running fails the request with
+  `Proxy unreachable`, naming the variable. A failed TLS handshake through a
+  proxy keeps the usual TLS retry limit. Neither falls back to a direct
+  connection.
 
 ### Session auto-title
 
@@ -939,7 +989,13 @@ with placeholder text (an image *tool result* that cannot be sent becomes an
 explicit placeholder; see below). The same declaration can carry the model's
 input window and output limit (`Declaration.max_input_tokens` and
 `max_tokens`, or `ModelProfileV1` over the ABI); they outrank
-`models.toml`, the catalog (read on the Messages route only) and the defaults.
+`models.toml`, the catalog (the provider's model listing: the CLI reads it at startup on the Messages route and on the Metask chat route; a custom OpenAI-compatible or Gemini route does not fetch `/v1/models` at startup, so its listing is not used), the built-in
+profile limits and the defaults. The built-in profile limits (window and output
+limit) apply only at that provider's official endpoint; at any other endpoint
+(a `base_url` override, a gateway, a local model, a custom route) they are not
+used, the window falls back to the route's default, and no built-in output limit
+is sent. The output limit a built-in profile declares is sent only when its
+provenance is known.
 On the Messages and Bedrock routes the run policy's
 `request_overrides.max_tokens` outranks the declared output limit. On an
 OpenAI-compatible or Gemini route a declared output limit is only the local
@@ -1510,7 +1566,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 39 does not carry them.
+AgentCore revision 40 does not carry them.
 
 ### Permission modes at startup
 
@@ -2420,7 +2476,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 39,
+table tails with fallback to the original profile. Both require ABI revision 40,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
@@ -2458,10 +2514,10 @@ route leaves out (the `request_overrides_unsent` event), each request's own re-i
 after a stream that broke off without an answer and before any tool call
 started (#461), and the Host-granted stream retry budget beyond it
 (`RunOptionsV1.stream_retry_budget`: a Run re-issues such a request further
-times, after output and a started tool call too); for every re-issue of an
-attempt that showed output the Host takes back what it showed through the
-`discarded` segment, `thinking_discarded` and `retry_notice`, which precedes a
-short cancellable backoff, the in-place credential update (`session->update_credential`),
+times, after output and a started tool call too); every mid-stream re-issue
+(including when nothing was shown) closes its segment `discarded`, emits
+`thinking_discarded` when thinking was shown, and emits `retry_notice` before
+waiting a cancellable 1 s then 3 s backoff, the in-place credential update (`session->update_credential`),
 edit-and-rerun (`session_control->rewind_to_user_message` and its three refusal statuses), the Session goal (the `goal` table, goal-continuation Runs, the
 `goal_updated` event), the host-scheduled team (`enable_teams`, the `team`
 config, and the `team` table's `describe` and `poll`), the Workspace Skill

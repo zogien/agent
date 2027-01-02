@@ -41,6 +41,7 @@ const context_caps = @import("context_caps.zig");
 const error_class = @import("metacodes-ai").api.error_class;
 const compact_kernel = @import("compact_kernel.zig");
 const compaction_control = @import("compaction_control.zig");
+const run_save = @import("run_save.zig");
 const result_projection = @import("result_projection.zig");
 const rejected_image = @import("rejected_image.zig");
 const rejected_thinking = @import("rejected_thinking.zig");
@@ -110,12 +111,19 @@ const LEAKED_TOOL_CALLS_EXHAUSTED = "The model kept writing tool calls as plain 
 const MAX_LEAKED_CALL_RESENDS: u32 = 3;
 pub const RESTART_AFTER_STREAM_CUT = "Your previous response was cut off mid-stream and none of it was kept. Answer again from the start and get to the point: reason briefly, then give the response or make a tool call.";
 
-/// How long a re-issue of an attempt that showed output waits after its
-/// `retry_notice` (#461). Short: the connection already died once, and the
-/// wait is there so a gateway that is restarting is not hit at once. The wait
+/// Sentinel default for `Options.stream_retry_backoff_ms`: when left at this
+/// value, every mid-stream re-issue waits 1 s then 3 s after its
+/// `retry_notice` (#461); any other value overrides the delay flat. The wait
 /// is a cancellation point; an abort during it ends the Run `aborted` and
 /// sends nothing.
 pub const STREAM_RETRY_BACKOFF_MS: u32 = 500;
+const STREAM_RETRY_DELAYS_MS = [_]u32{ 1_000, 3_000 };
+
+fn streamRetryDelayMs(configured_backoff_ms: u32, failed_streams: u32) u32 {
+    if (configured_backoff_ms != STREAM_RETRY_BACKOFF_MS) return configured_backoff_ms;
+    const index: usize = @min(failed_streams -| 1, STREAM_RETRY_DELAYS_MS.len - 1);
+    return STREAM_RETRY_DELAYS_MS[index];
+}
 
 /// 哪些流内失败算"连接没给出答复",可以在零可见输出时兜底重发:监视线程判的 stall(进展沉默或
 /// 连接已死)、没报告停止原因就结束的流、以及流中途断连(`RequestFailed`——三个 provider client
@@ -474,6 +482,7 @@ pub const Options = struct {
     /// Like `response_observer`, never passed to a subagent: a child compacts
     /// its own discarded Conversation, which is not durable state.
     compaction_control: ?compaction_control.Control = null,
+    run_save: ?run_save.Hook = null,
     /// 本次 run 归属的会话(emit/poll 路由用)。默认 .single(N=1/TUI);M6 多 Session 时
     /// 由 SessionContext 传各自的 id。所有 backend.emitEvent 用它路由到对应 UI 视图。
     session: @import("metacodes-kernel").session_id.SessionId = @import("metacodes-kernel").session_id.SessionId.single,
@@ -790,15 +799,15 @@ pub const Options = struct {
     /// (`providerAttemptLimit`). 0, the default, leaves the per-request
     /// allowance alone.
     ///
-    /// Every re-issue of an attempt that showed something is announced, under
-    /// any allowance: the attempt's segment closes `discarded` (as on any
-    /// stream error), its thinking is withdrawn with `thinking_discarded`,
-    /// `retry_notice` follows, and the next attempt waits
-    /// `stream_retry_backoff_ms`. An attempt that showed nothing is re-issued
-    /// silently and at once.
+    /// Every re-issue is announced, under any allowance: the attempt's segment
+    /// closes `discarded` (as on any stream error), its thinking is withdrawn
+    /// with `thinking_discarded` when thinking was shown, `retry_notice`
+    /// follows, and the next attempt waits 1 s then 3 s by default (or the
+    /// explicit `stream_retry_backoff_ms` override).
     retractable_stream_retries: u8 = 0,
-    /// The wait before re-issuing an attempt that showed output (#461). Tests
-    /// shorten or lengthen it; every product path keeps the default.
+    /// Backoff override before a mid-stream re-issue (#461). At the default
+    /// sentinel `STREAM_RETRY_BACKOFF_MS`, re-issues wait 1 s then 3 s; tests
+    /// set another value to shorten or lengthen the wait.
     stream_retry_backoff_ms: u32 = STREAM_RETRY_BACKOFF_MS,
     /// 统一 UI 请求回调(替代旧 ask_question 等多套;ctx 指 *TuiBackend)。
     /// 仅顶层 TUI 接(agent_depth==0)——子 agent 无 tty。见 UiRequester。
@@ -1265,7 +1274,7 @@ test "run refuses provider server tools it cannot represent" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Null.emit, .poll = Null.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Null.emit, .poll = Null.poll, .supports_async_wait_notice = false };
     const server_tool = [_]json_mod.ToolDefinition{.{
         .name = "web_search",
         .description = "",
@@ -3871,12 +3880,75 @@ const TurnDriver = struct {
         // 建连阶段重试(对齐 CC withRetry):瞬态网络错误/429/5xx 退避重试,UI 提示"Retrying…"。
         // 仅覆盖建连+收头(未消费流、未输出文本);进入 stream.next() 后不再重试(已输出)。
         // 门控/格式/着色全在 backend 的 .retry_notice 处理(show_retry/colorize)——此处只转发。
+        const WaitSinkCtx = struct {
+            be: *const UiBackend,
+            session: @import("metacodes-kernel").session_id.SessionId,
+
+            fn emit(raw: *anyopaque, notice: provider_mod.WaitNotice) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.be.emitEvent(self.session, .{ .wait_notice = notice });
+            }
+        };
+        var wait_sink_ctx = WaitSinkCtx{
+            .be = backend,
+            .session = sess,
+        };
+        const wait_registry: ?*provider_mod.RequestAbortRegistry = if (fast_action == null and depth == 0 and backend.supports_async_wait_notice)
+            provider.waitRegistry()
+        else
+            null;
+        const WaitWatchGuard = struct {
+            reg: ?*provider_mod.RequestAbortRegistry,
+            key: *anyopaque,
+            active: bool = false,
+
+            fn start(
+                self: *@This(),
+                gpa: std.mem.Allocator,
+                sink: provider_mod.WaitNoticeSink,
+                body_wait_enabled: bool,
+            ) void {
+                if (self.reg) |reg| {
+                    reg.beginWaitWatch(gpa, self.key, sink, body_wait_enabled) catch return;
+                    self.active = true;
+                }
+            }
+
+            fn stop(self: *@This()) void {
+                if (!self.active) return;
+                self.active = false;
+                if (self.reg) |reg| reg.endWaitWatch(self.key);
+            }
+
+            fn stopAndFinish(
+                self: *@This(),
+                be: *const UiBackend,
+                s: @import("metacodes-kernel").session_id.SessionId,
+                tid: [12]u8,
+                d: u8,
+                res: RunResult,
+            ) kernel.StepOutcome(RunResult) {
+                self.stop();
+                return .{ .stop = finishRun(be, s, tid, d, res) };
+            }
+        };
+        var wait_watch = WaitWatchGuard{
+            .reg = wait_registry,
+            .key = @ptrCast(&wait_sink_ctx),
+        };
+        defer wait_watch.stop();
+
         const RetryUi = struct {
             be: *const UiBackend,
             session: @import("metacodes-kernel").session_id.SessionId,
             boundary: ?execution_effect.Boundary,
             actor_id: @import("metacodes-kernel").session_id.SessionId,
             observer: ?RetryObserver,
+            wait_registry: ?*provider_mod.RequestAbortRegistry = null,
+            wait_key: ?*anyopaque = null,
+            outage_started_ms: ?u64 = null,
+            attempt_connect_started_ms: u64 = 0,
+            last_retry_reason: provider_mod.RetryReason = .connection_failed,
             attempt_started_ns: util_time.Nanos = 0,
             last_failure: []const u8 = "",
             request_sha256: [64]u8 = [_]u8{'0'} ** 64,
@@ -3884,6 +3956,7 @@ const TurnDriver = struct {
             context_generation: u32 = 0,
             active_attempt: u32 = 0,
             max_attempts: u32 = 0,
+            max_attempts_ceiling: u32 = 0,
 
             fn prepare(
                 self: *@This(),
@@ -3891,13 +3964,15 @@ const TurnDriver = struct {
                 logical_turn: u32,
                 context_generation: u32,
                 max_attempts: u32,
+                max_attempts_ceiling: u32,
                 first_attempt: u32,
             ) bool {
-                if (self.active_attempt != 0 or max_attempts == 0) return false;
+                if (self.active_attempt != 0 or max_attempts == 0 or max_attempts_ceiling < max_attempts) return false;
                 self.request_sha256 = request_sha256;
                 self.logical_turn = logical_turn;
                 self.context_generation = context_generation;
                 self.max_attempts = max_attempts;
+                self.max_attempts_ceiling = max_attempts_ceiling;
                 return self.startAttempt(first_attempt);
             }
 
@@ -3906,14 +3981,63 @@ const TurnDriver = struct {
                 self.last_failure = failure;
             }
 
+            fn awakeMs() u64 {
+                return @intCast(@max(util_time.awakeNowMs(), 0));
+            }
+
+            fn isNetworkOutageReason(reason: provider_mod.RetryReason) bool {
+                return switch (reason) {
+                    .connection_failed, .dns_failed, .tls_failed, .stream_interrupted => true,
+                    .rate_limited, .overloaded, .server_error, .head_timeout => false,
+                };
+            }
+
+            fn noteOutageStart(self: *@This(), reason: provider_mod.RetryReason, pre_send: bool) u64 {
+                if (!isNetworkOutageReason(reason) and !pre_send) {
+                    self.outage_started_ms = null;
+                    return 0;
+                }
+                const now = awakeMs();
+                if (self.outage_started_ms == null) {
+                    self.outage_started_ms = if (pre_send) self.attempt_connect_started_ms else now;
+                }
+                return now -| (self.outage_started_ms orelse now);
+            }
+
+            fn currentOutageMs(self: *const @This()) u64 {
+                const started = self.outage_started_ms orelse return 0;
+                return awakeMs() -| started;
+            }
+
+            fn clearOutage(self: *@This()) void {
+                self.outage_started_ms = null;
+            }
+
             fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
                 if (attempt != self.active_attempt or max == 0 or
-                    max > self.max_attempts or attempt >= max) return false;
+                    max > self.max_attempts_ceiling or attempt >= max) return false;
                 if (!self.finishAttempt(.api_error, .unknown)) return false;
                 // TLS setup failures can tighten the generic retry ceiling.
                 self.max_attempts = max;
-                self.be.emitEvent(self.session, .{ .retry_notice = .{ .attempt = attempt, .max = max, .delay_ms = delay_ms } });
+                const reason = provider_mod.classifyRetryReason(self.last_failure);
+                const pre_send = provider_mod.isPreSendConnectFailureName(self.last_failure);
+                self.last_retry_reason = reason;
+                const outage_ms = self.noteOutageStart(reason, pre_send);
+                if (self.wait_registry) |reg| {
+                    if (self.wait_key) |key| {
+                        reg.noteWaitRetryScheduled(key, reason, attempt + 1, max, delay_ms, pre_send);
+                    }
+                }
+                self.be.emitEvent(self.session, .{ .retry_notice = .{
+                    .attempt = attempt,
+                    .next_attempt = attempt + 1,
+                    .max = max,
+                    .delay_ms = delay_ms,
+                    .outage_elapsed_ms = outage_ms,
+                    .retracted_visible_output = false,
+                    .reason = reason,
+                } });
                 self.announce(attempt, max, self.last_failure, delay_ms);
                 return true;
             }
@@ -3931,15 +4055,28 @@ const TurnDriver = struct {
 
             fn beforeAttempt(state: *anyopaque, attempt: u32, max: u32) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
-                if (self.active_attempt != 0 or max == 0 or max > self.max_attempts)
+                if (self.active_attempt != 0 or max == 0 or max > self.max_attempts_ceiling)
                     return false;
                 self.max_attempts = max;
-                return self.startAttempt(attempt);
+                if (!self.startAttempt(attempt)) return false;
+                if (attempt >= 2) {
+                    if (self.wait_registry) |reg| {
+                        if (self.wait_key) |key| reg.noteWaitRetryAttemptStart(key, attempt, max);
+                    }
+                    self.be.emitEvent(self.session, .{ .retry_attempt = .{
+                        .attempt = attempt,
+                        .max = max,
+                        .outage_elapsed_ms = self.currentOutageMs(),
+                        .reason = self.last_retry_reason,
+                    } });
+                }
+                return true;
             }
 
             fn startAttempt(self: *@This(), physical_attempt: u32) bool {
                 if (physical_attempt == 0 or physical_attempt > self.max_attempts) return false;
                 self.attempt_started_ns = util_time.nowNs();
+                self.attempt_connect_started_ms = awakeMs();
                 model_error.noteAttempt();
                 const boundary = self.boundary orelse {
                     self.active_attempt = physical_attempt;
@@ -3994,7 +4131,16 @@ const TurnDriver = struct {
             .boundary = opts.execution_boundary,
             .actor_id = opts.agent_ident orelse sess,
             .observer = opts.retry_observer,
+            .wait_registry = wait_registry,
+            .wait_key = if (wait_registry != null) @ptrCast(&wait_sink_ctx) else null,
         };
+        const PendingStreamRetry = struct {
+            attempt: u32,
+            max: u32,
+            reason: provider_mod.RetryReason,
+        };
+        var pending_stream_retry: ?PendingStreamRetry = null;
+        var resuming_retry_watch = false;
         var reporter = provider_mod.RetryReporter{
             .state = @ptrCast(&retry_ui),
             .failedFn = RetryUi.failed,
@@ -4017,7 +4163,10 @@ const TurnDriver = struct {
         var malformed_call_retries: u8 = 0;
         var suspected_replay: model_error.ReplayedReasoning = .none;
         var request_attempts_spent: u32 = 0;
+        var physical_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
+        var stream_physical_attempts: u32 = 0;
+        var connect_not_sent_failures: u32 = 0;
         // The Run's count when this request started: the Run allowance this
         // request may still draw on, and how many of its re-issues it made.
         const run_stream_retries_at_request = stream_turn_retries;
@@ -4140,8 +4289,9 @@ const TurnDriver = struct {
             // respect the same dollar cap as the next logical turn.
             if (opts.cost_budget_usd) |budget| {
                 if (run_cost_usd >= budget)
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls });
             }
+            if (opts.run_save) |hook| hook.save(conversation, .before_request);
             const model_request_started_ns = util_time.nowNs();
             var stream: api_stream.StreamHandle = undefined;
             const history_images: HistoryImages = if (provider.imageInput(opts.model_override).supported) .native else .omitted;
@@ -4251,7 +4401,7 @@ const TurnDriver = struct {
                         .{ total_after, effective_request_cap },
                     ) catch "request aborted: message history still exceeds request cap after clearing images";
                     backend.emitEvent(sess, .{ .notification = .{ .message = cap_notice } });
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
                 }
             }
             if (image_trim.reduction.cleared > 0) {
@@ -4283,7 +4433,7 @@ const TurnDriver = struct {
                     // admits or refuses a child request on the wrong number.
                     .max_output_tokens = provider.maxTokensFor(opts.model_override),
                 }))
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = if (suspected_replay != .none) .api_error else .budget, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = if (suspected_replay != .none) .api_error else .budget, .turns = turns, .tool_calls = total_tool_calls });
             }
 
             // 击穿检测必须跟真实 provider 前缀走：swarm addendum 会改变 effective
@@ -4304,8 +4454,21 @@ const TurnDriver = struct {
                 );
             }
 
-            const max_provider_attempts = if (suspected_replay != .none) request_attempts_spent + 1 else providerAttemptLimit(opts.request_gate != null);
+            const evaluation_gated = opts.request_gate != null;
+            const max_provider_attempts = if (suspected_replay != .none) request_attempts_spent + 1 else providerAttemptLimit(evaluation_gated);
+            const connect_budget_enabled = !evaluation_gated and
+                suspected_replay == .none and
+                !client_mod.hasExplicitMaxRetriesEnv();
+            const initial_max_attempts = physical_attempts_spent +| (max_provider_attempts -| request_attempts_spent);
+            const max_provider_attempts_ceiling = if (connect_budget_enabled)
+                physical_attempts_spent +| (max_provider_attempts +| client_mod.HEAD_TIMEOUT_MAX_ATTEMPTS +| client_mod.TLS_SETUP_MAX_ATTEMPTS) *| client_mod.CONNECT_RETRY_MAX_ATTEMPTS
+            else
+                initial_max_attempts;
+            connect_not_sent_failures = 0;
             reporter.attempts_before = request_attempts_spent;
+            reporter.physical_attempts_before = physical_attempts_spent;
+            reporter.connect_budget_enabled = connect_budget_enabled;
+            reporter.connect_not_sent_failures_out = &connect_not_sent_failures;
             const request_sha256 = if (opts.execution_boundary != null)
                 canonicalAgentRequestSha256(
                     allocator,
@@ -4314,11 +4477,11 @@ const TurnDriver = struct {
                     effective_system_prompt,
                     provider_tool_defs,
                     opts.model_override,
-                ) catch return .{ .stop = finishRun(backend, sess, trace_id, depth, .{
+                ) catch return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{
                     .stop_reason = .api_error,
                     .turns = turns,
                     .tool_calls = total_tool_calls,
-                }) }
+                })
             else
                 [_]u8{'0'} ** 64;
             // The provider attempt id must be unique within a Run. A mid-stream
@@ -4328,28 +4491,53 @@ const TurnDriver = struct {
             // discriminator the second attempt's id collides with the first's
             // — and a later resume's journal validation rejects the duplicate.
             // Fold every same-turn re-issue (context recovery, bounded
-            // mid-stream retry, overload retry and the rejected-image and
-            // rejected-thinking retries)
-            // into the recorded generation; each outer
-            // `continue :request_recovery` advances exactly one of these
-            // counters, so the sum strictly increases per turn.
+            // mid-stream retry, overload retry, and the rejected-image,
+            // rejected-thinking and malformed-call retries) into the recorded
+            // generation; each outer `continue :request_recovery` advances
+            // exactly one of these counters, so the sum strictly increases per
+            // turn.
             const attempt_generation = context_recovery.attempts +
                 @as(usize, stream_turn_retries) +
                 @as(usize, request_stream_retries) +
                 @as(usize, request_overload_retries) +
                 @as(usize, request_image_retries) +
-                @as(usize, request_thinking_retries);
+                @as(usize, request_thinking_retries) +
+                @as(usize, malformed_call_retries);
             if (!retry_ui.prepare(
                 request_sha256,
                 turns + 1,
                 @intCast(@min(attempt_generation, std.math.maxInt(u32))),
-                max_provider_attempts,
-                request_attempts_spent + 1,
-            )) return .{ .stop = finishRun(backend, sess, trace_id, depth, .{
+                initial_max_attempts,
+                max_provider_attempts_ceiling,
+                physical_attempts_spent + 1,
+            )) return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{
                 .stop_reason = .api_error,
                 .turns = turns,
                 .tool_calls = total_tool_calls,
-            }) };
+            });
+
+            if (pending_stream_retry) |pending| {
+                pending_stream_retry = null;
+                const next_attempt = pending.attempt;
+                const reported_max = @max(pending.max, next_attempt);
+                if (wait_watch.active) if (wait_registry) |reg| {
+                    reg.noteWaitRetryAttemptStart(@ptrCast(&wait_sink_ctx), next_attempt, reported_max);
+                };
+                backend.emitEvent(sess, .{ .retry_attempt = .{
+                    .attempt = next_attempt,
+                    .max = reported_max,
+                    .outage_elapsed_ms = retry_ui.currentOutageMs(),
+                    .reason = pending.reason,
+                } });
+            }
+            if (!resuming_retry_watch) {
+                wait_watch.start(
+                    allocator,
+                    .{ .ctx = @ptrCast(&wait_sink_ctx), .emit_fn = WaitSinkCtx.emit },
+                    provider.bodyWaitEnabled(),
+                );
+            }
+            resuming_retry_watch = false;
 
             model_error.beginSends();
             stream = provider.sendStreamRetry(
@@ -4387,7 +4575,7 @@ const TurnDriver = struct {
                 };
                 if (retry_ui.hasActiveAttempt() and
                     !retry_ui.finishAttempt(attempt_outcome, .unknown))
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
                 noteRequestSends(driver.span_recorder);
                 backend.emitEvent(sess, .{ .diag_model_request = .{
                     .trace_id = trace_id,
@@ -4407,7 +4595,7 @@ const TurnDriver = struct {
                     else => {
                         log.err("agent", "request without replayed reasoning failed too turn={d}: {s}; keeping the reasoning and the first failure", .{ turns + 1, @errorName(err) });
                         model_error.restoreHeldFailure();
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
                     },
                 };
                 switch (err) {
@@ -4440,12 +4628,12 @@ const TurnDriver = struct {
                         .control = opts.compaction_control,
                     })) {
                         .retry => continue :request_recovery,
-                        .budget => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) },
-                        .aborted => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }) },
+                        .budget => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }),
+                        .aborted => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }),
                         // The owner recorded its terminal (a refused
                         // replacement, or the deferred request abandoned):
                         // its outcome, not a model failure, explains the stop.
-                        .owner_terminal => return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) },
+                        .owner_terminal => return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }),
                     },
                     error.ContextWindowExceeded => {
                         if (recoverContextWindowExceeded(.{
@@ -4474,13 +4662,13 @@ const TurnDriver = struct {
                             .goal_meter = opts.goal_meter,
                             .control = opts.compaction_control,
                         })) |stop_reason| {
-                            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
+                            return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls });
                         }
                         continue :request_recovery;
                     },
                     error.Aborted => {
                         log.warn("agent", "sendMessageStream aborted turn={d}", .{turns + 1});
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls });
                     },
                     else => |e| {
                         if (e == error.HttpError and history_images == .native and request_image_retries == 0) {
@@ -4493,7 +4681,7 @@ const TurnDriver = struct {
                                 .stop => log.warn("agent", "provider rejected an undelivered user image turn={d}: replaced with a stub", .{turns + 1}),
                             };
                         }
-                        if (request_thinking_retries == 0) {
+                        if (e != error.UnexpectedHtmlResponse and request_thinking_retries == 0) {
                             const removed = try rejected_thinking.recover(conversation, signed_route);
                             if (removed > 0) {
                                 request_thinking_retries += 1;
@@ -4510,7 +4698,7 @@ const TurnDriver = struct {
                         }
                         log.err("agent", "sendMessageStream failed turn={d}: {s}", .{ turns + 1, @errorName(e) });
                         model_error.noteRequestError(e);
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
                     },
                 }
             };
@@ -4528,14 +4716,22 @@ const TurnDriver = struct {
                 .user_images_omitted = history_images == .omitted,
             });
             defer stream.deinit();
+            if (opts.run_save) |hook| hook.save(conversation, .request_accepted);
             // Every provider, not only the HTTP clients: an accepted request
             // ends what the attempts before it failed with.
             model_error.clearFailure();
+            retry_ui.clearOutage();
+            if (wait_watch.active) if (wait_registry) |reg| reg.noteWaitHeadAccepted(@ptrCast(&wait_sink_ctx));
 
             rid_for_turn = stream.requestId();
             const rid = rid_for_turn;
             log.infoId("agent", rid, "stream opened, reading events", .{});
-            stream_attempts = retry_ui.active_attempt;
+            stream_physical_attempts = retry_ui.active_attempt;
+            const round_physical = retry_ui.active_attempt -| physical_attempts_spent;
+            stream_attempts = if (connect_budget_enabled)
+                request_attempts_spent +| (round_physical -| connect_not_sent_failures)
+            else
+                request_attempts_spent +| round_physical;
 
             // This is a semantic model-attempt boundary, not only an ANSI
             // color hint. Consumers that observe lifecycle state must see it
@@ -4800,7 +4996,7 @@ const TurnDriver = struct {
             }
             ledger_outcome = if (aborted_during_stream) "client_disconnect" else if (stream_error) "failed" else "completed";
             if (!retry_ui.finishAttempt(provider_outcome, provider_metering))
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls });
 
             // message_start/message_delta usage 是同一个 provider response 的片段，而不是
             // 两个请求。只在成功收完整条响应后更新 token anchor 和 cache detector；否则
@@ -4894,6 +5090,7 @@ const TurnDriver = struct {
                 prefetch.joinAll();
                 draft.clear();
                 visible_model_text_bytes = 0;
+                wait_watch.stop();
                 return .{ .stop = rejectedCandidateRun(
                     backend,
                     sess,
@@ -4930,7 +5127,7 @@ const TurnDriver = struct {
                     try conversation.append(.{ .role = .assistant, .blocks = blocks_slice });
                     blocks_owned = false;
                 }
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });
             }
 
             // Stream error：不把残缺的 assistant_text / tool_uses commit 到 conversation
@@ -4951,11 +5148,13 @@ const TurnDriver = struct {
                 const discarded_segment = output_channel.last_closed;
                 const can_recover_context_error = stream_context_window_exceeded and !draft.hasSubstantiveOutput();
                 const showed_output = draft.hasVisibleOutput();
+                const retracted_visible_output = draft.text.items.len != 0 or draft.thinking.items.len != 0;
                 // The connection gave no answer at all (isSilentRetryFailure).
                 const connection_failure = isSilentRetryFailure(stream_failure);
                 // The response began a tool call: one the loop received, or
                 // one the parser saw open whose arguments never finished.
                 const tool_call_started = draft.tool_uses.items.len != 0 or stream.toolCallStarted();
+                const tool_executed = prefetch.entries.items.len != 0;
                 // See STREAM_RETRIES_PER_REQUEST.
                 const request_retry_eligible = connection_failure and !tool_call_started;
                 const overloaded = if (stream_failure) |failure| failure == error.ServiceUnavailable else false;
@@ -4968,7 +5167,7 @@ const TurnDriver = struct {
                 visible_model_text_bytes = 0;
                 if (suspected_replay != .none) {
                     model_error.restoreHeldFailure();
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                    return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls });
                 }
                 if (can_recover_context_error) {
                     if (recoverContextWindowExceeded(.{
@@ -5000,11 +5199,12 @@ const TurnDriver = struct {
                         .goal_meter = opts.goal_meter,
                         .control = opts.compaction_control,
                     })) |stop_reason| {
-                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls });
                     }
                     continue :request_recovery;
                 }
-                if (request_thinking_retries == 0 and !showed_output and !tool_call_started) {
+                const unexpected_html = if (stream_failure) |failure| failure == error.UnexpectedHtmlResponse else false;
+                if (!unexpected_html and request_thinking_retries == 0 and !showed_output and !tool_call_started) {
                     const removed = try rejected_thinking.recover(conversation, signed_route);
                     if (removed > 0) {
                         request_thinking_retries += 1;
@@ -5021,18 +5221,19 @@ const TurnDriver = struct {
                 }
                 // Mid-stream transient (connection drop, malformed tail):
                 // the partial turn was fully discarded above, so a bounded
-                // re-issue of the same request is safe. Aborts keep their
-                // own path; context-window exhaustion was handled before.
+                // re-issue of the same request is safe. Aborts and HTML
+                // portal responses do not re-issue; context-window
+                // exhaustion was handled before.
                 const abort_pending = if (opts.abort) |a| a.isAborted() else false;
                 // The Run's allowance: a host that can take back what it
                 // showed (#452) extends it for a connection that gave no
                 // answer only.
                 const retractable_cap: u8 = if (connection_failure) opts.retractable_stream_retries else 0;
                 const run_retry_cap = @max(opts.max_stream_turn_retries, retractable_cap);
-                const reissue: ?enum { request, overload, run } = if (abort_pending)
+                const reissue: ?enum { request, overload, run } = if (abort_pending or unexpected_html)
                     null
                 else if (overloaded)
-                    (if (!tool_call_started and attempts_used < overload_attempts) .overload else null)
+                    (if (!tool_executed and attempts_used < overload_attempts) .overload else null)
                 else if (request_retry_eligible and request_stream_retries < STREAM_RETRIES_PER_REQUEST)
                     .request
                 else if (stream_turn_retries < run_retry_cap)
@@ -5047,18 +5248,28 @@ const TurnDriver = struct {
                     }
                     if (allowance == .overload) {
                         request_attempts_spent = attempts_used;
+                        physical_attempts_spent = stream_physical_attempts;
+                        const display_attempt = stream_physical_attempts;
+                        const display_max = display_attempt +| (overload_attempts -| attempts_used);
                         const delay_ms = model_error.responseRetryAfterMs() orelse client_mod.retryDelayMs(attempts_used, client_mod.RETRY_BASE_MS);
-                        log.warnId("agent", rid_for_turn, "stream overloaded → same-turn retry {d}/{d}; sleeping {d}ms", .{ attempts_used, overload_attempts, delay_ms });
+                        log.warnId("agent", rid_for_turn, "stream overloaded → same-turn retry {d}/{d}; sleeping {d}ms", .{ display_attempt, display_max, delay_ms });
                         if (showed_output and !stream_cut_nudged) {
                             stream_cut_nudged = true;
                             try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                         }
-                        announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, attempts_used, overload_attempts, @intCast(delay_ms));
-                        retry_ui.announce(attempts_used, overload_attempts, streamFailureName(stream_failure), delay_ms);
+                        const outage_ms = retry_ui.noteOutageStart(.overloaded, false);
+                        retry_ui.last_retry_reason = .overloaded;
+                        announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, display_attempt, display_attempt + 1, display_max, @intCast(delay_ms), outage_ms, retracted_visible_output, .overloaded);
+                        if (wait_watch.active) if (wait_registry) |reg| {
+                            reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .overloaded, display_attempt + 1, display_max, delay_ms, false);
+                        };
+                        retry_ui.announce(display_attempt, display_max, streamFailureName(stream_failure), delay_ms);
                         if (!client_mod.interruptibleSleepMs(delay_ms, opts.abort)) {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
-                            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                            return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });
                         }
+                        pending_stream_retry = .{ .attempt = physical_attempts_spent + 1, .max = display_max, .reason = .overloaded };
+                        resuming_retry_watch = wait_watch.active;
                         continue :request_recovery;
                     }
                     const run_used: u32 = stream_turn_retries - run_stream_retries_at_request;
@@ -5078,34 +5289,46 @@ const TurnDriver = struct {
                     const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
                     const max_streams: u32 = 1 + @as(u32, own) +
                         @as(u32, run_retry_cap -| run_stream_retries_at_request);
+                    const retry_max = @max(max_streams, failed_streams + 1);
+                    const retry_delay_ms = streamRetryDelayMs(opts.stream_retry_backoff_ms, failed_streams);
+                    const next_stream = failed_streams + 1;
                     retry_ui.announce(
                         failed_streams,
-                        @max(max_streams, failed_streams + 1),
+                        retry_max,
                         streamFailureName(stream_failure),
-                        if (showed_output) opts.stream_retry_backoff_ms else 0,
+                        retry_delay_ms,
                     );
-                    if (showed_output) {
-                        announceRetractedAttempt(
-                            backend,
-                            sess,
-                            discarded_segment,
-                            thinking_bytes,
-                            failed_streams,
-                            @max(max_streams, failed_streams + 1),
-                            opts.stream_retry_backoff_ms,
-                        );
-                        if (!waitStreamRetryBackoff(opts.abort, opts.stream_retry_backoff_ms)) {
-                            log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
-                            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
-                        }
+                    const outage_ms = retry_ui.noteOutageStart(.stream_interrupted, false);
+                    retry_ui.last_retry_reason = .stream_interrupted;
+                    announceRetractedAttempt(
+                        backend,
+                        sess,
+                        discarded_segment,
+                        if (showed_output) thinking_bytes else 0,
+                        failed_streams,
+                        next_stream,
+                        retry_max,
+                        retry_delay_ms,
+                        outage_ms,
+                        retracted_visible_output,
+                        .stream_interrupted,
+                    );
+                    if (wait_watch.active) if (wait_registry) |reg| {
+                        reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .stream_interrupted, next_stream, retry_max, retry_delay_ms, false);
+                    };
+                    if (!waitStreamRetryBackoff(opts.abort, retry_delay_ms)) {
+                        log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
+                        return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls });
                     }
+                    pending_stream_retry = .{ .attempt = next_stream, .max = retry_max, .reason = .stream_interrupted };
+                    resuming_retry_watch = wait_watch.active;
                     continue :request_recovery;
                 }
                 if (overloaded and !abort_pending) {
-                    log.errId("agent", rid_for_turn, "stream failed after {d} attempt(s): {s}", .{ attempts_used, @errorName(error.ServiceUnavailable) });
-                    last_error.noteAttempts(attempts_used);
+                    log.errId("agent", rid_for_turn, "stream failed after {d} attempt(s): {s}", .{ stream_physical_attempts, @errorName(error.ServiceUnavailable) });
+                    last_error.noteAttempts(stream_physical_attempts);
                 }
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls });
             }
 
             const malformed_unexplained_stop = turn_stop_reason == .unknown and repaired_calls.items.len != 0;
@@ -5157,11 +5380,12 @@ const TurnDriver = struct {
                 );
                 log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, partial_bytes });
                 backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
-                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                return wait_watch.stopAndFinish(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls });
             }
 
             break :request_recovery;
         }
+        wait_watch.stop();
         const rid = rid_for_turn;
 
         const assembled_blocks = try draft.finishBlocks(
@@ -5776,6 +6000,8 @@ const TurnDriver = struct {
             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .end_turn, .turns = turns + 1, .tool_calls = total_tool_calls }) };
         }
 
+        if (opts.run_save) |hook| hook.save(conversation, .before_tools);
+
         // 6. 执行所有 tool_use，把结果作为 user-role 的 tool_result block 追加。
         //    批1:权限检查主线程串行,执行按 isConcurrencySafe 分批并发(tool_exec.zig)。
         const tool_stage_started_ns = util_time.nowNs();
@@ -6018,19 +6244,12 @@ const TurnDriver = struct {
         base_ctx.preview = opts.preview;
         if (opts.preview.execute_code) base_ctx.code_executor = .{ .ctx = &code_bridge, .executeFn = CodeBridge.execute };
 
-        // 6c. 分批并发执行。过程态(TTY 顶层):无条件 emit tool_start(每个 run slot);
+        // 6c. 分批并发执行。过程态(TTY 顶层):按实际执行时机 emit tool_start;
         // **渲染决策(showStartCard/hasProgressCard/喂 spinner)全在 backend**——agent_loop
         // 不再 import tool_card UI widget(层泄漏修复)。headless/subagent(depth>0)/无 theme
         // 时 tool_render_theme=null → 不 emit(那些场景 WriterBackend 也 no-op)。
         const tool_start_be: ?*const UiBackend = if (opts.event_projection.emitToolStart(opts.emit_tool_cards, opts.agent_depth)) backend else span_sink;
-        if (tool_start_be) |start_be| {
-            for (slots.items) |*s| {
-                // Lifecycle represents the model's tool attempt, not proof of
-                // dispatch. Denied attempts still receive a paired result and
-                // must therefore receive a start event as well.
-                start_be.emitEvent(sess, .{ .tool_start = .{ .id = s.id, .name = s.name, .input = s.input } });
-            }
-        }
+        const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
         // 进度事件:本轮第一个 run slot 的工具名 + 原始 input(subagent agent 树显示当前动作)。
         // 无条件 emit——backend 自决消费(顶层 TuiBackend 忽略 .progress;JobEntry 后端更新树)。
         for (slots.items) |*s| {
@@ -6085,49 +6304,126 @@ const TurnDriver = struct {
             } });
         }
         if (deferred_recovery > 0) log.info("agent", "recovery allowance: charged={d} allowance={d} deferred={d}", .{ recovery_plan.charged_bytes, recovery_plan.allowance_bytes, deferred_recovery });
-        const early_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else null;
+        const emitted_starts = try allocator.alloc(bool, slots.items.len);
+        defer allocator.free(emitted_starts);
+        @memset(emitted_starts, false);
         const emitted_results = try allocator.alloc(bool, slots.items.len);
         defer allocator.free(emitted_results);
         @memset(emitted_results, false);
-        const EarlyResultObserver = struct {
-            backend: ?*const UiBackend,
+        const emitted_env_faults = try allocator.alloc(bool, slots.items.len);
+        defer allocator.free(emitted_env_faults);
+        @memset(emitted_env_faults, false);
+        const SlotLifecycleObserver = struct {
+            start_backend: ?*const UiBackend,
+            result_backend: ?*const UiBackend,
+            fault_backend: *const UiBackend,
             session: @import("metacodes-kernel").session_id.SessionId,
-            dispatcher: ?tools_mod.ToolDispatcher,
-            emitted: []bool,
+            in_learning_pass: bool,
+            environment_faults: *u32,
+            emitted_starts: []bool,
+            emitted_results: []bool,
+            emitted_env_faults: []bool,
+
+            fn onStart(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (slot_index >= self.emitted_starts.len or self.emitted_starts[slot_index]) return;
+                self.emitted_starts[slot_index] = true;
+                if (self.start_backend) |start_be| {
+                    start_be.emitEvent(self.session, .{ .tool_start = .{
+                        .id = slot.id,
+                        .name = slot.name,
+                        .input = slot.input,
+                    } });
+                }
+            }
 
             fn onComplete(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot, failed: bool) void {
                 const self: *@This() = @ptrCast(@alignCast(raw));
                 if (failed or slot.decision != .run or slot.pending or !slot.sealed.isEmpty()) return;
                 const content = slot.content orelse return;
-                const result_be = self.backend orelse return;
-                const dispatcher = self.dispatcher orelse return;
-                if (!dispatcher.isHostSync(slot.name)) return;
-                if (slot_index >= self.emitted.len or self.emitted[slot_index]) return;
-                self.emitted[slot_index] = true;
-                result_be.emitEvent(self.session, .{ .tool_result = .{
-                    .id = slot.id,
-                    .name = slot.name,
-                    .input = slot.input,
-                    .content = content,
-                    .is_error = slot.is_error,
-                    .elapsed_ms = slot.elapsed_ms,
-                    .file_refs = slot.file_refs,
-                } });
+                if (slot_index >= self.emitted_results.len or self.emitted_results[slot_index]) return;
+                if (!self.emitted_starts[slot_index]) {
+                    self.emitted_starts[slot_index] = true;
+                    if (self.start_backend) |start_be| {
+                        start_be.emitEvent(self.session, .{ .tool_start = .{
+                            .id = slot.id,
+                            .name = slot.name,
+                            .input = slot.input,
+                        } });
+                    }
+                }
+                self.emitted_results[slot_index] = true;
+                if (self.result_backend) |result_be| {
+                    result_be.emitEvent(self.session, .{ .tool_result = .{
+                        .id = slot.id,
+                        .name = slot.name,
+                        .input = slot.input,
+                        .content = content,
+                        .is_error = slot.is_error,
+                        .elapsed_ms = slot.elapsed_ms,
+                        .file_refs = slot.file_refs,
+                    } });
+                }
+                if (!self.in_learning_pass and slot.is_error and isEnvironmentFault(content) and !self.emitted_env_faults[slot_index]) {
+                    self.emitted_env_faults[slot_index] = true;
+                    self.environment_faults.* += 1;
+                    self.fault_backend.emitEvent(self.session, .{ .environment_fault = .{
+                        .tool = slot.name,
+                        .code = util_json.extractStringField(content, "code") orelse "",
+                        .detail = util_json.extractStringField(content, "detail") orelse "",
+                        .count = self.environment_faults.*,
+                        .limit = MAX_ENVIRONMENT_FAULTS,
+                    } });
+                }
+            }
+
+            fn closeStartedOnFailure(
+                result_backend: ?*const UiBackend,
+                session: @import("metacodes-kernel").session_id.SessionId,
+                all_slots: []const tool_exec.Slot,
+                starts: []const bool,
+                results: []bool,
+            ) void {
+                const result_be = result_backend orelse return;
+                const fallback = "{\"error\":{\"code\":\"other\",\"category\":\"system_error\",\"detail\":\"tool execution failed fatally\",\"recoverable\":false}}";
+                for (all_slots, 0..) |*s, slot_index| {
+                    if (!starts[slot_index] or results[slot_index]) continue;
+                    results[slot_index] = true;
+                    result_be.emitEvent(session, .{ .tool_result = .{
+                        .id = s.id,
+                        .name = s.name,
+                        .input = s.input,
+                        .content = s.content orelse fallback,
+                        .is_error = if (s.content != null) s.is_error else true,
+                        .elapsed_ms = s.elapsed_ms,
+                        .file_refs = s.file_refs,
+                    } });
+                }
             }
         };
-        var early_observer = EarlyResultObserver{
-            .backend = early_result_be,
+        var lifecycle_observer = SlotLifecycleObserver{
+            .start_backend = tool_start_be,
+            .result_backend = tool_result_be,
+            .fault_backend = backend,
             .session = sess,
-            .dispatcher = base_ctx.tool_dispatcher,
-            .emitted = emitted_results,
+            .in_learning_pass = in_learning_pass,
+            .environment_faults = &environment_faults,
+            .emitted_starts = emitted_starts,
+            .emitted_results = emitted_results,
+            .emitted_env_faults = emitted_env_faults,
         };
+        errdefer SlotLifecycleObserver.closeStartedOnFailure(tool_result_be, sess, slots.items, emitted_starts, emitted_results);
         const exec_outcome = tool_exec.executeSlotsObserved(
             slots.items,
             &base_ctx,
             allocator,
             rid,
-            if (early_result_be != null and base_ctx.tool_dispatcher != null)
-                .{ .ctx = &early_observer, .onCompleteFn = EarlyResultObserver.onComplete }
+            if (tool_start_be != null or tool_result_be != null)
+                .{
+                    .ctx = &lifecycle_observer,
+                    .onStartFn = SlotLifecycleObserver.onStart,
+                    .onCompleteFn = SlotLifecycleObserver.onComplete,
+                }
             else
                 null,
         );
@@ -6258,7 +6554,7 @@ const TurnDriver = struct {
                 }
                 pending_siblings.deinit(allocator);
             }
-            for (slots.items) |*o| {
+            for (slots.items, 0..) |*o, slot_index| {
                 if (o == s or o.decision != .run) continue;
                 if (o.pending and opts.suspend_all_pending) {
                     // The whole batch waits elsewhere: hand the sibling over
@@ -6281,10 +6577,25 @@ const TurnDriver = struct {
                     try tool_error.errorToJson("ConcurrentSuspendUnsupported", "tool {s} requested UI while another suspended; not supported in MVP", .{o.name}, allocator)
                 else
                     try allocator.dupe(u8, o.content orelse "{}");
+                const is_err = if (o.pending) true else o.is_error;
+                if (emitted_starts[slot_index] and !emitted_results[slot_index]) {
+                    emitted_results[slot_index] = true;
+                    if (tool_result_be) |result_be| {
+                        result_be.emitEvent(sess, .{ .tool_result = .{
+                            .id = o.id,
+                            .name = o.name,
+                            .input = o.input,
+                            .content = content,
+                            .is_error = is_err,
+                            .elapsed_ms = o.elapsed_ms,
+                            .file_refs = o.file_refs,
+                        } });
+                    }
+                }
                 try completed.append(allocator, .{
                     .tool_use_id = try allocator.dupe(u8, o.id),
                     .content = content,
-                    .is_error = if (o.pending) true else o.is_error,
+                    .is_error = is_err,
                 });
                 try completed_names.append(allocator, o.name);
                 // 释放 slot 原 owned 内存(content 已 dupe 进 completed;pending 的 kind/payload
@@ -6409,7 +6720,20 @@ const TurnDriver = struct {
             // Grep/Glob 摘要、Read 摘要。headless/单测 tool_render_theme=null → 跳过(emit 仍发,
             // 但那些场景用 WriterBackend,tool_result no-op)。渲染移入 backend(renderResult)。
             if (!emitted_results[slot_index]) {
-                const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
+                if (!emitted_starts[slot_index]) {
+                    // Lifecycle represents the model's tool attempt, not proof of
+                    // dispatch. Denied attempts still receive a paired result and
+                    // must therefore receive a start event as well.
+                    emitted_starts[slot_index] = true;
+                    if (tool_start_be) |start_be| {
+                        start_be.emitEvent(sess, .{ .tool_start = .{
+                            .id = s.id,
+                            .name = s.name,
+                            .input = s.input,
+                        } });
+                    }
+                }
+                emitted_results[slot_index] = true;
                 if (tool_result_be) |result_be| {
                     result_be.emitEvent(sess, .{ .tool_result = .{
                         .id = s.id,
@@ -6428,7 +6752,8 @@ const TurnDriver = struct {
             // TUI 在 tool_result 时才把动态卡 commit 进滚动区,先发故障行会让它印在上一张卡
             // 下面,读起来像是上一条命令出了错(2026-09-23 实录)。
             // A learning pass ran after the attempt ended: its faults do not count toward the breaker.
-            if (!in_learning_pass and s.is_error and isEnvironmentFault(content)) {
+            if (!emitted_env_faults[slot_index] and !in_learning_pass and s.is_error and isEnvironmentFault(content)) {
+                emitted_env_faults[slot_index] = true;
                 environment_faults += 1;
                 backend.emitEvent(sess, .{ .environment_fault = .{
                     .tool = s.name,
@@ -8456,19 +8781,23 @@ fn settleCandidate(
     if (observer) |installed| installed.settle(candidate, settlement);
 }
 
-/// A re-issue of an attempt that showed output (#452, #461). The attempt's
-/// text segment has already closed `discarded`; what it showed in thinking is
-/// withdrawn under the same segment identity, then the next attempt is
-/// announced the way a connection retry is: `failed_streams` of at most
-/// `max_streams` failed, and the next starts after `delay_ms`.
+/// A mid-stream re-issue (#452, #461). The attempt's text segment has already
+/// closed `discarded`; if it showed thinking, that thinking is withdrawn under
+/// the same segment identity, then the next attempt is announced the way a
+/// connection retry is: `failed_streams` of at most `max_streams` failed, and
+/// the next starts after `delay_ms`.
 fn announceRetractedAttempt(
     backend: *const UiBackend,
     sess: @import("metacodes-kernel").session_id.SessionId,
     segment: ?output_semantics.Segment,
     thinking_bytes: u64,
     failed_streams: u32,
+    next_attempt: u32,
     max_streams: u32,
     delay_ms: u32,
+    outage_elapsed_ms: u64,
+    retracted_visible_output: bool,
+    reason: provider_mod.RetryReason,
 ) void {
     if (thinking_bytes != 0) if (segment) |closed| backend.emitEvent(sess, .{ .thinking_discarded = .{
         .index = closed.index,
@@ -8478,8 +8807,12 @@ fn announceRetractedAttempt(
     } });
     backend.emitEvent(sess, .{ .retry_notice = .{
         .attempt = failed_streams,
+        .next_attempt = next_attempt,
         .max = max_streams,
         .delay_ms = delay_ms,
+        .outage_elapsed_ms = outage_elapsed_ms,
+        .retracted_visible_output = retracted_visible_output,
+        .reason = reason,
     } });
 }
 
@@ -8562,7 +8895,7 @@ test "emitProgress 发 CoreEvent.progress 到 backend(L1:进度=事件)" {
     };
     S.hits = 0;
     var dummy: u8 = 0;
-    const be = ui_backend.UiBackend{ .ctx = @ptrCast(&dummy), .emit = &S.emit, .poll = &S.poll };
+    const be = ui_backend.UiBackend{ .ctx = @ptrCast(&dummy), .emit = &S.emit, .poll = &S.poll, .supports_async_wait_notice = false };
     emitProgress(&be, .single, 2, "Grep", "{}", 5);
     try std.testing.expectEqual(@as(u32, 1), S.hits);
     try std.testing.expectEqual(@as(u32, 2), S.last_turn);
@@ -9003,7 +9336,7 @@ test "usage anchor suppresses false blocking-limit nuke (glm-5.2 并发工具风
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const outcome = try runAutoCompactIfNeeded(
         &c,
@@ -9104,7 +9437,7 @@ test "auto-compact preflight never rewrites an already committed tool_result" {
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const outcome = try runAutoCompactIfNeeded(
         &c,
         provider,
@@ -9239,7 +9572,7 @@ test "auto-compact emits stale tool-result projection from the real microcompact
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const outcome = try runAutoCompactIfNeeded(
         &c,
         provider,
@@ -9311,7 +9644,7 @@ test "issue #430: with a compaction control no in-place tool-result reduction re
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const version = c.mutation_version;
     var recorder = compaction_control.Recorder{};
     const outcome = try runAutoCompactControlled(&c, provider, system_prompt, null, null, &.{}, null, null, null, 2, "post_tool_follow_up_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), false);
@@ -9398,7 +9731,7 @@ test "mid-turn follow-up auto-compact emits post-tool cause and preserves tool s
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const before_active = c.activeMessages().len;
     const outcome = try runAutoCompactIfNeeded(
@@ -9472,7 +9805,7 @@ test "auto-compact does not buy a summary when fixed request overhead makes savi
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const outcome = try runAutoCompactIfNeeded(
         &c,
@@ -9532,7 +9865,7 @@ test "auto-compact checks runtime request gate before provider side effect" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const GateState = struct {
         checks: usize = 0,
         fn allows(raw: *anyopaque) bool {
@@ -9608,7 +9941,7 @@ test "auto-compact feeds realized summary overhead back into retry preview" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     var summary_reserve_tokens: usize = 0;
 
     const first = try runAutoCompactIfNeeded(
@@ -9707,7 +10040,7 @@ test "auto-compact summary carries in_progress task anchor through compaction" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const outcome = try runAutoCompactIfNeeded(
         &c,
@@ -9772,7 +10105,7 @@ test "auto-compact charges its summary request to the Run's goal (issue #277)" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Sink.emit, .poll = Sink.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Sink.emit, .poll = Sink.poll, .supports_async_wait_notice = false };
 
     const goal = @import("metacodes-guard").core.goal;
     var state = goal.State.init(a);
@@ -9836,7 +10169,7 @@ test "a write admitted for a workspace path is refused when a directory on that 
     var pc = permission_mod.createContext(.accept_edits, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
     const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "planted" }, .{});
     defer a.free(input);
@@ -9870,7 +10203,7 @@ test "a write admitted through a link whose target does not exist is denied, not
     defer a.free(ghost);
 
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     for ([_]@import("metacodes-guard").permission.mode.Mode{ .default, .accept_edits, .bypass_permissions }) |mode| {
         var pc = permission_mod.createContext(mode, a);
         pc.no_interactive_prompt = true;
@@ -9907,7 +10240,7 @@ fn runAfterRootMove(
 ) !usize {
     pc.no_interactive_prompt = true;
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const host = tools_mod.HostServices{ .ctx = @ptrCast(moving), .workingRootFn = MovingRoot.current };
     const admission = writeAdmission(.{ .cwd_abs = moving.root, .resolve_relative_paths = true, .host_services = host }, pc, &backend);
     var admitted: usize = 0;
@@ -10046,7 +10379,7 @@ test "a write later in the same batch as EnterWorktree is checked again and land
         .workingRootFn = WorktreeHost.current,
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true, .host_services = host }, &pc, &backend);
     var slots: [2]tool_exec_mod.Slot = undefined;
     const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
@@ -10325,7 +10658,7 @@ test "a write admitted through a link that points inside the workspace still lan
     var pc = permission_mod.createContext(.accept_edits, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
     const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = alias, .content = "new" }, .{});
     defer a.free(input);
@@ -10359,7 +10692,7 @@ test "an ApplyPatch admitted for workspace paths is refused when a directory on 
     var pc = permission_mod.createContext(.bypass_permissions, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
     const patches = [_][]const u8{
         "*** Begin Patch\n*** Add File: a/tool\n+planted\n*** End Patch\n",
@@ -10391,7 +10724,7 @@ test "an ApplyPatch admitted for workspace paths is refused when a directory on 
 test "issue #430: a compaction control sees every attempt and its refusal keeps the Conversation" {
     const a = std.testing.allocator;
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
 
     // Allowed: begin, one commit check, settled as committed.
     {
@@ -10452,7 +10785,7 @@ test "issue #430: a compaction control sees every attempt and its refusal keeps 
 test "issue #430: a refused replacement and an abandoned deferral end the Run as the owner's terminal" {
     const a = std.testing.allocator;
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     // Every boundary maps a refusal to the failed-request stop, and only a
     // cancellation to `aborted`.
     try std.testing.expectEqual(@as(?StopReason, .api_error), compactStopReason(.refused, null));
@@ -10549,7 +10882,7 @@ test "auto-compact 触发 PreCompact + PostCompact hook(G-rest 接线,端到端)
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     // PreCompact hook 写 marker(证明压缩前触发);PostCompact hook 回 additionalContext(模拟重注入 skill)。
     var tmp = std.testing.tmpDir(.{});
@@ -10655,7 +10988,7 @@ test "previous-model compact uses old model override before smaller-window sampl
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const outcome = try runAutoCompactIfNeeded(
         &c,
@@ -10863,7 +11196,7 @@ fn expectSkippedCompactAdmission(with_history: bool, target_tokens: usize) !void
     const before = c.len();
     var capture = ContextRecoveryFixture.Capture{ .allocator = a };
     defer capture.text.deinit(a);
-    const backend = UiBackend{ .ctx = &capture, .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const backend = UiBackend{ .ctx = &capture, .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll, .supports_async_wait_notice = false };
     const permissions = permission_mod.createContext(.bypass_permissions, a);
     var detail: ?model_error.Detail = null;
     const result = try run(&c, provider, &.{}, &permissions, .{ .system_prompt = system, .model_error_out = &detail }, &backend, a);
@@ -10900,7 +11233,7 @@ test "context-window rejection with nothing to compact trims the oldest pair and
     var fp = ContextRecoveryFixture.FakeProvider{ .allocator = a, .endpoint = "https://fake.endpoint" };
     var cap = ContextRecoveryFixture.Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
     // keep_recent (default 10) exceeds the history: compaction has nothing to
     // drop, so recovery falls back to the trim.
@@ -10945,7 +11278,7 @@ test "context-window rejection forces a summary compaction, keeps the first requ
     var fp = ContextRecoveryFixture.FakeProvider{ .allocator = a, .endpoint = "https://fake.endpoint" };
     var cap = ContextRecoveryFixture.Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
     const result = try run(&c, fp.provider(), &.{}, &perm, .{ .max_turns = 2, .colorize = false, .auto_compact_keep_recent = 1 }, &backend, a);
 
@@ -10987,7 +11320,7 @@ test "context-window rejection with server numbers learns the stated cap for the
     };
     var cap = ContextRecoveryFixture.Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
     const result = try run(&c, fp.provider(), &.{}, &perm, .{ .max_turns = 2, .colorize = false }, &backend, a);
     try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
@@ -11024,7 +11357,7 @@ test "context warning emits once only at medium pressure" {
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     var emitted = false;
 
     emitContextWarningIfNeeded(&backend, .single, context_pressure_mod.ContextPressure.fromModel(200_000, 32_000, null, 147_999), &emitted);
@@ -11750,7 +12083,7 @@ test "a candidate observation reaches the boundary before the response completes
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     var driver = CandidateRun{
@@ -11805,7 +12138,7 @@ test "max_tokens_exhausted is an explicit terminal stop with or without visible 
         defer segments.deinit();
         var ledger = output_semantics.Ledger.init(a);
         defer ledger.deinit();
-        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
         const perm = permission_mod.createContext(.bypass_permissions, a);
 
         const result = try run(
@@ -11853,7 +12186,7 @@ test "max_tokens_exhausted preserves a complete tool_use instead of failing" {
     var fake = MaxTokensFake{ .allocator = a, .include_final_tool = true };
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(
@@ -11885,7 +12218,7 @@ test "Options.telemetry records the Run as a span tree in the session store, too
     var fake = MaxTokensFake{ .allocator = a, .include_final_tool = true };
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     // emit_tool_cards stays false: the frontend never sees tool events, the
@@ -11950,7 +12283,7 @@ test "without Options.telemetry a Run writes no span store" {
     var fake = MaxTokensFake{ .allocator = a };
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
     _ = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false }, &backend, a);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, telemetry.store.FILE_NAME, .{}));
@@ -11967,7 +12300,7 @@ test "a stream error settles the candidate as discarded and commits nothing" {
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(
@@ -12013,7 +12346,7 @@ test "a cancellation settles the candidate as aborted" {
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     var driver = CandidateRun{
@@ -12059,7 +12392,7 @@ test "a rejected tail neither commits nor starts the tool effect it named" {
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(
@@ -12103,7 +12436,7 @@ test "a candidate refused at the commit question drops its assembled tool calls"
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(
@@ -12143,7 +12476,7 @@ test "the unobserved path is unchanged" {
     fake.release.store(true, .release);
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(&conversation, fake.provider(), &.{}, &perm, .{
@@ -12280,7 +12613,7 @@ test "run inputs: an adoption that aborts the Run adopts nothing more and builds
         }
     };
     var probe = Probe{ .signal = &signal };
-    const backend = UiBackend{ .ctx = @ptrCast(&probe), .emit = Probe.emit, .poll = Probe.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&probe), .emit = Probe.emit, .poll = Probe.poll, .supports_async_wait_notice = false };
     var state = TestProviderState{};
     const perm = permission_mod.createContext(.bypass_permissions, a);
     const result = try run(&c, testProvider(&state), &.{}, &perm, .{
@@ -12773,7 +13106,7 @@ test "issue #1731: abnormal provider stop reasons end as api_error with modelErr
             defer segments.deinit();
             var ledger = output_semantics.Ledger.init(a);
             defer ledger.deinit();
-            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
             const perm = permission_mod.createContext(.bypass_permissions, a);
             var captured_err: ?model_error.Detail = null;
 
@@ -12886,7 +13219,7 @@ test "a call whose arguments arrived cut is not prefetched before the stream say
         defer reads.deinit();
         var segments = CandidateSegments{ .allocator = a };
         defer segments.deinit();
-        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
         const perm = permission_mod.createContext(.bypass_permissions, a);
         const result = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &reads }, &backend, a);
         try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
@@ -13139,7 +13472,7 @@ const ScriptedStopRun = struct {
     fn go(self: *ScriptedStopRun, stop_reason: api_stream.StopReason, script: []const ScriptedStopFake.Ev) !RunResult {
         const a = std.testing.allocator;
         var fake = ScriptedStopFake{ .allocator = a, .script = script, .stop_reason = stop_reason, .model_name = self.model, .endpoint = self.endpoint, .every_other_reply = self.every_other_reply };
-        const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
         const perm = permission_mod.createContext(self.permission_mode, a);
         defer self.sends = fake.sends;
         return run(&self.conversation, fake.provider(), self.tool_defs, &perm, .{ .max_turns = self.max_turns, .colorize = false, .read_state = &self.read_state, .model_error_out = &self.detail }, &backend, a);
@@ -13264,7 +13597,7 @@ test "MALFORMED_FUNCTION_CALL with no visible output retries once, and does not 
             var detail: ?model_error.Detail = null;
             var segments = CandidateSegments{ .allocator = a };
             defer segments.deinit();
-            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
             const perm = permission_mod.createContext(.bypass_permissions, a);
             const result = try run(&conv, fake.provider(), &.{}, &perm, .{
                 .max_turns = 2,
@@ -13383,7 +13716,7 @@ test "a run that ends on an abnormal stop leaks nothing when any allocation fail
             var segments = CandidateSegments{ .allocator = std.testing.allocator };
             defer segments.deinit();
             var fake = ScriptedStopFake{ .allocator = a, .script = &script, .stop_reason = .refusal };
-            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
             const perm = permission_mod.createContext(.bypass_permissions, a);
             failing.fail_index = failing.alloc_index + fail_after;
             if (run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .stream_retry_backoff_ms = 0 }, &backend, a)) |result| {
@@ -13396,6 +13729,129 @@ test "a run that ends on an abnormal stop leaks nothing when any allocation fail
         if (exhausted) return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "a sealed tool OOM after tool_start closes with a paired tool_result without duplicates" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const blob = try std.testing.allocator.alloc(u8, 40 * 1024);
+    defer std.testing.allocator.free(blob);
+    @memset(blob, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "blob.txt", .data = blob });
+    const cmd_json = try std.fmt.allocPrint(std.testing.allocator, "{{\"command\":\"cat blob.txt && touch ran.tmp\"}}", .{});
+    defer std.testing.allocator.free(cmd_json);
+    const tool_script = [_]ScriptedStopFake.Ev{
+        .{ .tool = .{ .id = "call_sealed", .name = "Bash", .input = cmd_json } },
+    };
+    const done_script = [_]ScriptedStopFake.Ev{
+        .{ .text = "done" },
+    };
+    const Probe = struct {
+        failing: *std.testing.FailingAllocator,
+        starts: usize = 0,
+        results: usize = 0,
+        stage_before_result: bool = false,
+        alloc_at_stage: ?usize = null,
+        alloc_at_result: ?usize = null,
+
+        fn emit(raw: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId, event: CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_start => self.starts += 1,
+                .diag_tool_stage => {
+                    if (self.results == 0) self.stage_before_result = true;
+                    if (self.alloc_at_stage == null) self.alloc_at_stage = self.failing.alloc_index;
+                },
+                .tool_result => {
+                    self.results += 1;
+                    if (self.alloc_at_result == null) self.alloc_at_result = self.failing.alloc_index;
+                },
+                else => {},
+            }
+        }
+
+        fn poll(_: *anyopaque, _: ui_backend.SessionId) ?ui_backend.UiEvent {
+            return null;
+        }
+    };
+
+    var stage_alloc: usize = 0;
+    var result_alloc: usize = 0;
+    {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
+        const a = failing.allocator();
+        var conversation = Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "run");
+        var probe = Probe{ .failing = &failing };
+        var fake = ScriptedStopFake{
+            .allocator = a,
+            .script = &tool_script,
+            .stop_reason = .tool_use,
+            .every_other_reply = .{ .script = &done_script, .stop_reason = .end_turn },
+        };
+        const backend = UiBackend{ .ctx = @ptrCast(&probe), .emit = Probe.emit, .poll = Probe.poll, .supports_async_wait_notice = false };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        const result = try run(&conversation, fake.provider(), &.{}, &perm, .{
+            .max_turns = 2,
+            .colorize = false,
+            .emit_tool_cards = true,
+            .cwd_abs = root,
+            .state_root = root,
+            .artifact_root = root,
+            .stream_retry_backoff_ms = 0,
+        }, &backend, a);
+        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), probe.starts);
+        try std.testing.expectEqual(@as(usize, 1), probe.results);
+        try std.testing.expect(probe.stage_before_result);
+        stage_alloc = probe.alloc_at_stage orelse return error.TestUnexpectedResult;
+        result_alloc = probe.alloc_at_result orelse return error.TestUnexpectedResult;
+    }
+
+    const sweep_start = stage_alloc -| 12;
+    const sweep_end = result_alloc + 1;
+    var oom_closed: usize = 0;
+    for (sweep_start..sweep_end) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const a = failing.allocator();
+        var conversation = Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "run");
+        var probe = Probe{ .failing = &failing };
+        var fake = ScriptedStopFake{
+            .allocator = a,
+            .script = &tool_script,
+            .stop_reason = .tool_use,
+            .every_other_reply = .{ .script = &done_script, .stop_reason = .end_turn },
+        };
+        const backend = UiBackend{ .ctx = @ptrCast(&probe), .emit = Probe.emit, .poll = Probe.poll, .supports_async_wait_notice = false };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        failing.fail_index = fail_idx;
+        if (run(&conversation, fake.provider(), &.{}, &perm, .{
+            .max_turns = 2,
+            .colorize = false,
+            .emit_tool_cards = true,
+            .cwd_abs = root,
+            .state_root = root,
+            .artifact_root = root,
+            .stream_retry_backoff_ms = 0,
+        }, &backend, a)) |res| {
+            try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+            try std.testing.expectEqual(probe.starts, probe.results);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(probe.starts, probe.results);
+            if (probe.starts > 0) oom_closed += 1;
+        }
+    }
+    try std.testing.expect(oom_closed > 0);
 }
 
 fn projectCompacted(a: std.mem.Allocator, conversation: *const Conversation) !void {
@@ -13745,6 +14201,16 @@ test "a recovered call leaves both counts where they were, so alternating with i
     }
 }
 
+test "streamRetryDelayMs uses 1s then 3s schedule by default and honors explicit overrides" {
+    try std.testing.expectEqual(@as(u32, 1_000), streamRetryDelayMs(STREAM_RETRY_BACKOFF_MS, 1));
+    try std.testing.expectEqual(@as(u32, 3_000), streamRetryDelayMs(STREAM_RETRY_BACKOFF_MS, 2));
+    try std.testing.expectEqual(@as(u32, 3_000), streamRetryDelayMs(STREAM_RETRY_BACKOFF_MS, 3));
+    try std.testing.expectEqual(@as(u32, 3_000), streamRetryDelayMs(STREAM_RETRY_BACKOFF_MS, 10));
+    try std.testing.expectEqual(@as(u32, 0), streamRetryDelayMs(0, 1));
+    try std.testing.expectEqual(@as(u32, 5), streamRetryDelayMs(5, 2));
+    try std.testing.expectEqual(@as(u32, 60_000), streamRetryDelayMs(60_000, 1));
+}
+
 test "imageAllowance deducts non-image bytes and headroom from caps below 16 MiB" {
     const four_mib: usize = 4 * 1024 * 1024;
     const two_mib: usize = 2 * 1024 * 1024;
@@ -13861,4 +14327,134 @@ test "formatClearedDeliveredImagesNotice formats singular, plural, and fallback 
         "image limit: replaced earlier images in conversation history with placeholders to fit the image budget",
         formatClearedDeliveredImagesNotice(&tiny, .{ .cleared = 2, .bytes_before = 8192 }, 4224),
     );
+}
+
+test "mid-stream overload after tool_start and tool_stop retries and discards partial tool call when no tool executed" {
+    const a = std.testing.allocator;
+    const OverloadAfterToolFake = struct {
+        allocator: std.mem.Allocator,
+        sends: u32 = 0,
+        step: u8 = 0,
+        started: bool = false,
+        rid: log.RequestId = undefined,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            defer self.step += 1;
+            if (self.sends == 1) {
+                if (self.step == 0) {
+                    self.started = true;
+                    return .{ .tool_use_start = .{
+                        .id = try self.allocator.dupe(u8, "call_partial_1"),
+                        .name = try self.allocator.dupe(u8, "Write"),
+                        .input_json = try self.allocator.dupe(u8, "{\"file_path\":\"bad.txt\",\"content\":\"partial\"}"),
+                    } };
+                }
+                model_error.noteStreamError("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}");
+                return error.ServiceUnavailable;
+            }
+            if (self.step == 0) {
+                return .{ .text = try self.allocator.dupe(u8, "recovered") };
+            }
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            return if (state(ctx).sends == 1) .unknown else .end_turn;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return state(ctx).rid;
+        }
+        fn toolCallStarted(ctx: *anyopaque) bool {
+            return state(ctx).started;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.sends += 1;
+            self.step = 0;
+            self.started = false;
+            self.rid = log.genRequestId();
+            model_error.noteResponseHead(200, "req_overload", 0, "");
+            return .{
+                .ctx = ctx,
+                .nextFn = next,
+                .deinitFn = streamDeinit,
+                .stopReasonFn = stop,
+                .requestIdFn = requestId,
+                .toolCallStartedFn = toolCallStarted,
+            };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "overload-tool-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "hi");
+
+    var fake = OverloadAfterToolFake{ .allocator = a };
+    var noop_ctx: u8 = 0;
+    const noop_emit = struct {
+        fn emit(_: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId, _: CoreEvent) void {}
+        fn poll(_: *anyopaque, _: @import("metacodes-kernel").session_id.SessionId) ?@import("metacodes-guard").core.protocol.ui_event.UiEvent {
+            return null;
+        }
+    };
+    const backend = UiBackend{ .ctx = @ptrCast(&noop_ctx), .emit = noop_emit.emit, .poll = noop_emit.poll, .supports_async_wait_notice = false };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+    var ledger = output_semantics.Ledger.init(a);
+    defer ledger.deinit();
+
+    const result = try run(&conversation, fake.provider(), &.{}, &perm, .{
+        .max_turns = 4,
+        .colorize = false,
+        .output_ledger = &ledger,
+    }, &backend, a);
+
+    try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(u32, 2), fake.sends);
+    try std.testing.expectEqual(@as(u32, 0), result.tool_calls);
+    try std.testing.expectEqual(@as(usize, 3), conversation.len());
+    try std.testing.expectEqual(msg.Message.Origin.host, conversation.messages.items[1].origin);
+    for (conversation.messages.items) |message| {
+        for (message.blocks) |block| {
+            try std.testing.expect(block != .tool_use);
+        }
+    }
+    try std.testing.expectEqualStrings("recovered", ledger.finalText().?);
 }

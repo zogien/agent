@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 39 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 40 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -145,10 +145,19 @@ skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
 stays removed. This is not a general v1 stability promise.
 
-Pin the exact bundle by commit. This fork follows upstream `38ad6f40e`.
+Pin the exact bundle by commit. This fork follows upstream `d86c44e9e`.
 Upgrade the header, SDK, and library together.
 
-The current experimental bundle is **ABI v1 revision 39**. Revision 39 is a
+The current experimental bundle is **ABI v1 revision 40**. Revision 40 is a
+hard-cut replacement for every earlier revision. Against Revision 39 no table,
+layout or status code changes: `model_error` adds the `unexpected_html`
+category (`code: "html_response"`), `synthetic_message`, `elapsed_ms` (awake
+clock), and structured terminal codes `endpoint_redirect`,
+`response_head_timeout`, and `response_body_timeout`; `retry_notice` adds
+`next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`, and `reason`;
+and `wait_notice` and `retry_attempt` join the extended observation events
+(`CALLBACK_FLAG_EXTENDED_EVENTS`), using awake-clock relative milliseconds
+throughout. Revision 39 is a
 hard-cut replacement for every earlier revision. Against Revision 38 no table,
 layout or status code changes. A Session with a sandboxed shell reports more
 refusals as tool results, such as `capability_unsupported` for `CodeMap` and
@@ -170,7 +179,7 @@ table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 39`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 40`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
   48, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 104, 56, 32, and 48 bytes
@@ -278,11 +287,11 @@ optional-capability negotiation, or compatibility shim:
   bytes (see "Model capabilities");
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
-- `manifest.json` keeps schema version 1 and records revision 39 and root size
+- `manifest.json` keeps schema version 1 and records revision 40 and root size
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 39 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 40 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -291,16 +300,16 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 39 deliberately exposes explicit process-package sources, their
+Revision 40 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-39 consumer must not infer plugin
+later explicit ABI revision. A revision-40 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
-### Revision 39 table topology
+### Revision 40 table topology
 
 The root layout is exact on the required 64-bit pointer ABI:
 
@@ -308,7 +317,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 39 |
+| 8 | `abi_revision` | exactly 40 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 48-byte table |
@@ -713,7 +722,9 @@ The v1 observation set is:
 | Model reasoning-channel observation | `thinking_chunk` | Model reasoning delta, outside visible-output segments and final-output reconstruction |
 | Model reasoning-channel observation | `thinking_discarded` | The `thinking_chunk`s delivered while segment `index` was open belong to an attempt the Run withdrew and re-issues (the request's own re-issue or its stream retry budget); carries the segment's `index`, `turn`, `group` and the withdrawn thinking `bytes` (see "Stream retry budget") |
 | Provider stream boundary and retry | `stream_done` | One Provider stream completed; not a segment, turn, or Run completion signal |
-| Provider stream boundary and retry | `retry_notice` | Provider retry attempt and delay: a connection retry, or a same-turn re-issue of an attempt that showed output (the request's own, or under the Run's stream retry budget) |
+| Provider stream boundary and retry | `retry_notice` | Provider retry attempt and delay: a connection retry, or any same-turn re-issue after a stream broke off without an answer (the request's own, or under the Run's stream retry budget); carries `attempt`, `max`, `delay_ms`, `next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`, and `reason` |
+| Provider stream boundary and retry | `retry_attempt` | Emitted when retry backoff ends and the next attempt starts (`attempt`, `max`, `outage_elapsed_ms`, `reason`); `attempt` and `max` count the same kind of retry as the `retry_notice` before it, a connection retry or a same-turn re-issue, and each kind counts from 1. Requires `CALLBACK_FLAG_EXTENDED_EVENTS`; does not change `run_state` |
+| Provider stream boundary and retry | `wait_notice` | Kernel-managed wait-state observation (`seq`, `active`, `kind`, `elapsed_ms`, `remaining_delay_ms`, `attempt`, `max`, `reason`, `leave_recovery_note`, `outage_elapsed_ms`), using awake-clock relative milliseconds only. Requires `CALLBACK_FLAG_EXTENDED_EVENTS`; does not change `run_state` |
 | Tool execution observation | `tool_start` | Tool invocation identity, name, and input |
 | Tool execution observation | `tool_progress` | Incremental progress text for one tool call |
 | Tool execution observation | `tool_result` | Completed tool result, error flag, elapsed time, and optional successful file observations |
@@ -986,11 +997,11 @@ unobserved, or unavailable executions do not emit write-class references.
 ## Contract
 
 `metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
-the base Revision 39 tables, including the exact 72-byte Session table.
+the base Revision 40 tables, including the exact 72-byte Session table.
 Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
-optional table tails. Both roots retain ABI version 1 and revision 39. A new SDK
+optional table tails. Both roots retain ABI version 1 and revision 40. A new SDK
 tries the extension profile first, then falls back to argument 1 if unavailable;
-a revision 39 Host using only the base profile can still discover argument 1.
+a revision 40 Host using only the base profile can still discover argument 1.
 ABI v1 exposes
 opaque Runtime, Session, and Skill-catalog handles, synchronous typed Runs,
 abort, built-in and synchronous Host tools, tagged CoreEvent JSON, and
@@ -1168,7 +1179,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 39, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 40, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -1362,7 +1373,7 @@ slot or revision, and an older Host decodes it through the `unknown` path.
 {"model_error":{"run_id":7,"category":"rate_limited","code":"insufficient_quota",
  "type":"insufficient_quota","message":"You exceeded your current quota",
  "http_status":429,"request_id":"req_1","retry":"unknown","retry_after_ms":null,
- "attempts":1,"truncated":false}}
+ "attempts":1,"truncated":false,"synthetic_message":false,"elapsed_ms":340}}
 ```
 
 | Field | Meaning |
@@ -1378,16 +1389,22 @@ slot or revision, and an older Host decodes it through the `unknown` path.
 | `retry_after_ms` | The failing response's `Retry-After`, when it sent one |
 | `attempts` | Physical attempts of the request that failed, AgentCore's own retries included: connection retries and same-turn re-issues alike (see "Stream retry budget"). 0 means nothing was sent to the model, and only with `http_status` null (an input left out for its size, see "Automatic compaction inside a Run") |
 | `truncated` | A string above was cut at its size limit |
+| `synthetic_message` | `true` when `message` was synthesized locally rather than taken from an upstream JSON `message` or non-empty plain-text body |
+| `elapsed_ms` | Awake-clock milliseconds elapsed across the failing request and its retries (system sleep excluded) |
 
 `category` describes the failure, from transport facts and the provider's
 technical error types: `authentication` (401), `permission` (403),
 `payment_required` (402), `not_found` (404), `invalid_request` (other 4xx and
-3xx), `context_window`, `rate_limited` (429), `overloaded` (503, 529),
-`server_error` (other 5xx), `timeout` (408, 504, and AgentCore's own head and
-body idle limits), `connection` (no response head), `stream_interrupted` (an
-accepted stream dropped, died or ended without saying how it stopped),
-`output_limit` (`max_tokens_exhausted`, the one `STOP_API_ERROR` that is not a
-failed request) and `unknown`.
+3xx; redirects carry `code: "endpoint_redirect"`), `context_window`,
+`rate_limited` (429), `overloaded` (503, 529),
+`server_error` (other 5xx), `timeout` (408, 504, 524, and AgentCore's own head and
+body idle limits, carrying `code: "response_head_timeout"` and
+`code: "response_body_timeout"`), `connection` (no response head),
+`stream_interrupted` (an accepted stream dropped, died or ended without saying
+how it stopped), `output_limit` (`max_tokens_exhausted`, the one
+`STOP_API_ERROR` that is not a failed request), `unexpected_html` (an HTML web
+page or captive portal returned where an API response was expected, carrying
+`code: "html_response"` and zero automatic retries) and `unknown`.
 
 A response the provider accepted (HTTP 200) and then ended without completing an
 answer is a model failure too: a refusal, a safety or content filter, a paused
@@ -1489,21 +1506,23 @@ the Run id stays reusable and nothing is sent.
   visible failure of the same request share it. Each re-issue is the
   identical request, byte for byte, with its own connection retries (the same
   limit and backoff as the first attempt's).
-- **What the Host sees.** When an attempt that showed output is re-issued,
-  its segment closes `discarded` as on any stream error; if it delivered
-  thinking, `thinking_discarded` follows with that segment's `index`, `turn`
-  and `group` and the thinking `bytes` it delivered; then `retry_notice`
-  reports `attempt` as the number of this request's streams that broke off so
-  far, this one included, `max` as the most attempts the request may make (the
-  first, its own re-issue, and what is left of the budget), and `delay_ms` as
-  the short backoff (500 ms) the Run waits before sending the re-issue. An
-  abort during that wait ends the Run `STOP_ABORTED`, and nothing more is
-  sent. The `run_state` phase is `retrying` until the next attempt's stream
-  opens, and its output arrives in a new segment (the next `index`, the same
-  `group`). A Host removes or ignores everything the withdrawn attempt showed:
-  the segment's text and the thinking `thinking_discarded` names. An attempt
-  that showed nothing is re-issued at once, without any of these events. The
-  last attempt, once the request's re-issue and the budget are spent, closes
+- **What the Host sees.** When an attempt is re-issued, its segment closes
+  `discarded` as on any stream error; if it delivered thinking,
+  `thinking_discarded` follows with that segment's `index`, `turn` and `group`
+  and the thinking `bytes` it delivered; then `retry_notice` reports `attempt`
+  as the number of this request's streams that broke off so far, this one
+  included, `max` as the most attempts the request may make (the first, its
+  own re-issue, and what is left of the budget), and `delay_ms` as the backoff
+  (1000 ms before the first re-issue, then 3000 ms for later ones) the Run
+  waits before sending the re-issue. An abort during that wait ends the Run
+  `STOP_ABORTED`, and nothing more is sent. The `run_state` phase is
+  `retrying` until the next attempt's stream opens, and its output arrives in
+  a new segment (the next `index`, the same `group`). A Host removes or
+  ignores everything the withdrawn attempt showed: the segment's text and the
+  thinking `thinking_discarded` names. An attempt that showed nothing still
+  emits `retry_notice`, transitions `run_state` to `retrying`, and waits the
+  same 1000 ms / 3000 ms backoff (with no `thinking_discarded`). The last
+  attempt, once the request's re-issue and the budget are spent, closes
   `discarded` and the Run ends with `STOP_API_ERROR` and its `model_error`.
 - **What it does not show.** No tool call of a withdrawn attempt is announced
   or executed: `tool_start` follows a completed stream. A read-only call the
@@ -1546,8 +1565,9 @@ provider request. The context is measured as the CLI measures it: the input the
 last response reported, plus an estimate of every message after it. The
 window is the one the Host declares for the model (`ModelProfileV1.max_input_tokens`,
 see "Model token limits"), then the model's in `<state root>/models.toml` (the
-CLI's table), then, on the Messages route, the provider's listing, then the
-route's default (200000 on Messages); a Runtime reads that table once, at
+CLI's table), then the provider's listing where the Host loads one (the Metask session routes), then, at
+the provider's official endpoint only, the built-in profile's window (OpenAI-compatible
+and Gemini routes), then the route's default (200000 on Messages); a Runtime reads that table once, at
 creation.
 `CompactResultV1.window_tokens` and `manual_compact_threshold` report the two
 numbers, and `describe`'s `context` object reports the same readings at any
@@ -1900,12 +1920,12 @@ Where each limit comes from depends on the route, strongest first:
 
 | Route | Window | Output limit |
 |---|---|---|
-| Messages (`PROVIDER_ANTHROPIC`) | Host declaration, `models.toml`, the provider's `/v1/models` listing, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the listing, the built-in table (at most half the window except for the run policy's value) |
+| Messages (`PROVIDER_ANTHROPIC`) | Host declaration, `models.toml`, the provider's `/v1/models` listing (Metask session routes only, see below), 200000 | run policy `request_overrides.max_tokens`, Host declaration, the listing (Metask session routes only), the built-in table (at most half the window except for the run policy's value) |
 | Bedrock | Host declaration, `models.toml`, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the built-in table |
-| OpenAI-compatible | Host declaration, `models.toml`, 128000 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, 4096 |
-| Gemini | Host declaration, `models.toml`, 1048576 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, 8192 |
+| OpenAI-compatible | Host declaration, `models.toml`, the built-in profile at its official endpoint, 128000 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, the built-in profile at its official endpoint (sent only when known), 4096 |
+| Gemini | Host declaration, `models.toml`, the built-in profile at its official endpoint, 1048576 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, the built-in profile at its official endpoint (sent only when known), 8192 |
 
-Only the Messages route reads a provider listing, as before this revision.
+In the ABI only the Metask session routes read a provider listing (`loadMetaskCatalogForSession`); the other routes get a listing only from the Host declaration.
 On the Messages and Bedrock routes the output limit is also the request's
 `max_tokens`. On an OpenAI-compatible or Gemini route a Host declaration is
 only the output the local checks reserve inside the window and is never sent.
@@ -2503,7 +2523,7 @@ or another Host running the same saved session, refuses only this Run:
 since when (`Another metacodes process (pid N) has been running a turn in this
 session since …`), no provider request made and the Session still usable; the
 next Run after that process finishes goes ahead;
-revision 39 does **not** expose in-place active-Run resume, automatic
+revision 40 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -3208,7 +3228,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 39 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 40 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -3407,7 +3427,7 @@ needed.
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 39. None of these changes anything.
+  does not occur in revision 40. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
   `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
   call that Run decides. A Tool call already decided runs to completion under
@@ -4199,13 +4219,23 @@ those legacy blobs as regular single-link files into
 `<session dir>/tool-results/sha256/` (preserving private POSIX permissions
 `0700` on `tool-results/` and `tool-results/sha256/` and `0600` on each
 `<hex>.blob`) as part of the
-migration ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md#product-onboarding-and-migration-prerequisites-metawork--multi-host-rollout)). It writes the committed Conversation after every Run,
-compact and `rewind_to_user_message`, also while a background job it started
-is still running, and a `set_model` changes the model the
-listing shows; a Session the CLI saved and one a Host saved are the same kind
-of record, and each side lists, reads and continues the other's. Each
-persistence attempt reports its outcome without failing the committed Run,
-compact or rewind:
+migration ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md#product-onboarding-and-migration-prerequisites-metawork--multi-host-rollout)). It
+writes the committed Conversation during a Run, before each request and before
+the tools of an answer start, and after every Run, compact and
+`rewind_to_user_message`, also while a background job it started is still
+running, and a `set_model` changes the model the listing shows; a Session the
+CLI saved and one a Host saved are the same kind of record, and each side
+lists, reads and continues the other's.
+
+A save during a Run waits at most 300 ms for the session file and is left to
+the next one when that is in use; after one that fails, the Run saves again
+only when it ends. Messages with an image are saved once a request that carries
+them was accepted. A process that is killed leaves what was saved: a tool call
+without a result is answered in the next request with a note that no result was
+recorded and that the call may have run.
+
+The save that ends a Run, compact or rewind reports its outcome without
+failing it:
 
 - `RunResultV1.transcript_outcome_code` (offset 48) and
   `CompactResultV1.transcript_outcome_code` (offset 72) report
@@ -4299,15 +4329,15 @@ does not save a transcript; it restores the checkpoint's own state.
 
 | Slot | Request | Result |
 |---|---|---|
-| `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd","scope":"project","query":"","match_mode":"picker","source":"all","sort":"updated_desc","include_archived":false}` | `{"project_dir","sessions":[{"session_id","display_label","title","title_guess","auto_title","custom_title","title_source","model","created_at_ms","last_modified_ns","message_count","byte_size","archived","format_version","writer_product","creator_product","kernel_version"}]}` |
+| `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd","scope":"project","query":"","match_mode":"picker","source":"all","sort":"updated_desc","include_archived":false}` (`"scope":"project"` requires `"cwd"` and rejects `"scope":"all"`-only filter fields with `invalid_filter_for_scope`); with `"scope":"all"`, `"cwd"` is optional (omitting it sets `"in_current_folder":false` on every entry), and optional `"modified_after_ms"`, `"modified_before_ms"`, `"only_archived"`, and `"limit"` (`1..=1000`, default `1000`) are supported | With `"scope":"project"` (or omitted): `{"project_dir","sessions":[{"session_id","display_label","title","title_guess","auto_title","custom_title","title_source","model","created_at_ms","last_modified_ns","message_count","byte_size","archived","format_version","writer_product","creator_product","kernel_version","diverged"}]}` (`"diverged"` is `true` when an unmerged older copy with different content remains on disk in a legacy state directory, `false` otherwise). With `"scope":"all"`: each session entry adds `"folder"` (real path, on Windows with backslashes such as `C:\Users\dev\repo`, or `null`), `"folder_source"` (`"recorded"`, `"metawork_automatic"`, or `"unknown"`), and `"in_current_folder"` (`bool`) alongside `"diverged"` (`bool`), and the top-level object adds `"truncated"` (`bool`) and `"unreadable_folders"` (count of skipped unreadable folder directories). Sorted by recency across all folders; never checks whether listed folders still exist on disk; omits folder paths from logs and diagnostics; fails only if the sessions root itself is unreadable |
 | `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query":"","latest":false,"include_archived":false}` (`latest: true` and non-empty `query` are mutually exclusive) | exact match by `latest`, silent full 24-hex id, exact effective title, `display_label`, or `[<source>]` qualifier as one `sessions` entry; failures return `INVALID_ARGUMENT` with structured JSON (`ambiguous_session` with `cross_source`, `candidates`, `truncated_count`; `no_matching_session`; `no_sessions`; `empty_query`) and ID-free diagnostic text |
-| `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100,"include_image_data":true}` (`false` leaves out the `data` of image blocks and of image tool results) | `{"session_id","content_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
+| `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100,"include_image_data":true}` (`false` leaves out the `data` of image blocks and of image tool results); resolves by lexical `cwd` hash first without opening `cwd` on disk, falling back to canonical `cwd` (`invalid_cwd` when unreadable) only on miss | `{"session_id","content_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
 | `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}`, optionally `"copy_id"`, and `"report_id"` with the `metacodes` source | the new saved session, as one `sessions` entry with `"tool_results"`: `{"referenced","copied","missing","failed","bytes"}` for the `metacodes` source, null for any other |
 | `transcript->import_progress(runtime, request_json, out_result_json, out_error)` | `{"copy_id"}` | `{"state":"running","files_done","files_total","bytes_done","bytes_total"}`, or `{"state":"none"}` when no `import_session` of this Runtime runs under that id |
-| `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}`, optionally `"expected_content_id"` | `{"session_id","deleted":true}`, plus `"legacy_retained"` (revision 37) only when a copy stays on disk behind a deletion marker |
+| `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}`, optionally `"expected_content_id"`; resolves by lexical `cwd` hash first without opening `cwd`, falling back to canonical `cwd` (`invalid_cwd`) on miss | `{"session_id","deleted":true}`, plus `"legacy_retained"` (revision 37) only when a copy stays on disk behind a deletion marker |
 | `transcript->export_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","dest_dir"}` | `{"session_id","dest_dir","total_bytes","files":[{"name","bytes","masked_lines"}]}` |
-| `transcript->rename_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","custom_title"}` (`""` clears `custom_title`, falling back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; a session only the merged legacy state root holds is first moved into the sessions root; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk, and a failed move returns the same codes (`session_open` or `transcript_rename_failed`) with the reason as message |
-| `transcript->set_archived(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","archived":true}` | `{"session_id","archived":true}`; a legacy-only session is first moved as for `rename_session`; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk, and a failed move returns `session_open` or `transcript_archive_failed` with the reason as message |
+| `transcript->rename_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","custom_title"}` (`""` clears `custom_title`, falling back `auto_title` -> `title_guess`); resolves by lexical `cwd` hash first without opening `cwd`, falling back to canonical `cwd` (`invalid_cwd`) on miss | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; a session only the merged legacy state root holds is first moved into the sessions root; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk, and a failed move returns the same codes (`session_open` or `transcript_rename_failed`) with the reason as message |
+| `transcript->set_archived(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","archived":true}`; resolves by lexical `cwd` hash first without opening `cwd`, falling back to canonical `cwd` (`invalid_cwd`) on miss | `{"session_id","archived":true}`; a legacy-only session is first moved as for `rename_session`; active/locked sessions return `LOGICAL_SESSION_CONFLICT`, newer formats return `TRANSCRIPT_FORMAT_UNSUPPORTED` without mutating disk, and a failed move returns `session_open` or `transcript_archive_failed` with the reason as message |
 | `transcript->migrate_sessions(runtime, request_json, out_result_json, out_error)` | `{"source_state_dir","legacy_blobs_only":false,"session_cwd_map":[{"session_id","cwd"}],"dry_run":false}` | `{"outcome","migrated":[{"session_id","blobs_copied","bytes_copied"}],"missing_meta":[],"skipped_locked":[],"unmapped_orphans":[],"failed":[{"session_id","reason"}]}`; `dry_run: true` performs zero disk writes. `outcome` is `completed` when the whole source could be read and was gone through; `source_unreadable` when a directory in it could not be opened, was cut short while listing, or could not be looked at: the rest was moved and is in the lists, and the Host calls again later; `lock_contended` when another process was moving sessions, and `target_unwritable` when the sessions root cannot be written: then nothing was moved, the lists are empty, and the Host calls again later. A Host takes any `outcome` it does not know as not finished. The lists do not name every session: one that was already there, was brought up to date, was changed in both places (neither copy is touched), was deleted, or whose directory holds no conversation is not reported. So `completed` alone is no reason to delete the source, and with `dry_run` it means only that the source was gone through: nothing was moved |
 | `session_control->rename_session(session, request_json, out_result_json, out_error)` | `{"custom_title"}` (`""` falls back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; cancels in-flight auto-title, writes atomically under `Writer.flush_mutex`, bumps `title_revision`, and queues `session_title_updated`. Returns `BUSY` during an active Run/compact, `INVALID_STATE` when non-persistent, and `TRANSCRIPT_FORMAT_UNSUPPORTED` on newer formats |
 
@@ -4747,9 +4777,12 @@ A content id names one version of a conversation. It is `none` before the first
 save, otherwise `<bytes>:<sha256>:<sha256>`: the length and digest of the
 complete records in `transcript.jsonl`, and the digest of the compact boundary
 and summary. Hosts compare it and pass it on; they do not take it apart.
-It changes with every turn, rewind and compaction, whichever version of
-metacodes made it, and with the repair of a record that was not UTF-8. It does
-not change with a rename, an archive mark or an incomplete last record.
+It changes with every save, rewind and compaction, whichever version of
+metacodes made it, and with the repair of a record that was not UTF-8. A Run is
+saved as it goes, before each request and before the tools of an answer start,
+so the id changes several times while the holder is `busy`; an earlier version
+saved once, when the Run ended. It does not change with a rename, an archive
+mark or an incomplete last record.
 `read_messages` returns the id of the whole version it read, whatever page was
 asked for: pages belong together when their ids are equal.
 
@@ -6250,7 +6283,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 39 remains
+`struct_size`; every reserved field must be zero. While Revision 40 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -6281,11 +6314,11 @@ from [fork release tags](../sdk/README.md#release-version). Upstream policy:
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 39's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 40's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 39 has no root capability mask. The fifteen typed table pointers and
+Revision 40 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

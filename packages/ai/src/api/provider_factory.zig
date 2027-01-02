@@ -180,6 +180,13 @@ pub const OwnedProvider = struct {
         };
     }
 
+    pub fn openaiClient(self: *OwnedProvider) ?*openai_mod.OpenAIClient {
+        return switch (self.client) {
+            .openai => |c| c,
+            else => null,
+        };
+    }
+
     pub fn webSearchClient(self: *OwnedProvider) ?*client_mod.Client {
         return self.web_search orelse switch (self.client) {
             .anthropic => |c| c,
@@ -397,6 +404,7 @@ pub fn makeProviderWithOptions(
                 a.destroy(c);
             }
             c.* = client_mod.Client.initWithBaseUrl(a, io_rt.io(), "", model, base_url);
+            c.observe_io.bind(&c.http_client);
             c.credential = credential;
             c.dialect_resolver = dialect_resolver;
             c.declared_dialect = options.dialect;
@@ -416,6 +424,7 @@ pub fn makeProviderWithOptions(
             const c = try a.create(openai_mod.OpenAIClient);
             errdefer a.destroy(c);
             c.* = openai_mod.OpenAIClient.init(a, io_rt.io(), "", model, base_url);
+            c.observe_io.bind(&c.http_client);
             c.credential = credential;
             errdefer c.deinit();
             c.protocol = openai_protocol;
@@ -438,6 +447,7 @@ pub fn makeProviderWithOptions(
             const c = try a.create(gemini_mod.GeminiClient);
             errdefer a.destroy(c);
             c.* = gemini_mod.GeminiClient.init(a, io_rt.io(), "", model, base_url);
+            c.observe_io.bind(&c.http_client);
             c.credential = credential;
             errdefer c.deinit();
             c.dialect_resolver = dialect_resolver;
@@ -457,6 +467,7 @@ pub fn makeProviderWithOptions(
             const c = try a.create(bedrock_mod.BedrockClient);
             errdefer a.destroy(c);
             c.* = bedrock_mod.BedrockClient.init(a, io_rt.io(), "", model, base_url);
+            c.observe_io.bind(&c.http_client);
             c.credential = credential;
             errdefer c.deinit();
             c.dialect_resolver = dialect_resolver;
@@ -591,6 +602,7 @@ fn makeWebSearchClient(
     const c = try a.create(client_mod.Client);
     errdefer a.destroy(c);
     c.* = client_mod.Client.initWithBaseUrl(a, io, "", route.model, route.url);
+    c.observe_io.bind(&c.http_client);
     c.dialect_resolver = dialect_resolver;
     switch (route.source) {
         .same_offer => {
@@ -615,7 +627,7 @@ fn makeWebSearchClient(
 
 fn installTokenRenewal(client: anytype, renewal: client_mod.TokenRenewal) void {
     client.token_refresh.setRenewal(renewal.before_send);
-    if (renewal.after_token_expired) |refresh| client.setRefreshCallback(refresh.ctx, refresh.run);
+    if (renewal.after_token_expired) |refresh| client.setAbortableRefreshCallback(refresh.ctx, refresh.run, refresh.run_abortable);
 }
 
 test "makeProvider:三 kind 各造对应 client + provider() 出中立 vtable" {
