@@ -12,6 +12,8 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+## 0.24.0-fork.2 — 2027-01-02
+
 Synced through upstream `d86c44e9e`. AgentCore ABI v1 moves from revision 39
 to 40. C structures, function tables and status codes are unchanged.
 
