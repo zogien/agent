@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 39.
+C ABI v1 revision 40.
 
 The negotiated Session Control table is 192 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -96,8 +96,8 @@ the upstream provenance of earlier AgentCore releases.
 Do not copy individual files into a release. Consume the complete generated bundle
 and validate its manifest, hashes, target, ABI version, exact 144-byte root, all
 fifteen mandatory typed tables, function slots, and reserved fields. This
-revision 39 snapshot follows upstream commit `38ad6f40e`. Replace the SDK,
-header and library together when migrating from revision 36.
+revision 40 snapshot follows upstream commit `d86c44e9e`. Replace the SDK,
+header and library together when migrating from revision 39 or earlier.
 
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
 a Host resolves at startup: log level, module filter, log file and whether the
@@ -182,11 +182,10 @@ its stop reason) and no tool call had started (#461);
 `RunOptionsV1.stream_retry_budget` (Revision 29, 0 to
 `MAX_STREAM_RETRY_BUDGET_V1` = 8, default 0) lets a Run send such a request
 again more times, after a started tool call too. A server's error and a local
-decode failure are never re-sent. Each re-issue of an attempt that showed
-output tells the Host what to take back: the attempt's segment closes
-`discarded`, `thinking_discarded` names the thinking it showed (by that
-segment's `index`), and `retry_notice` announces the next attempt, which
-follows a short backoff that an abort ends.
+decode failure are never re-sent. Each re-issue closes the attempt's segment
+`discarded`, emits `thinking_discarded` when thinking was shown (by that
+segment's `index`), and emits `retry_notice` before waiting a cancellable
+1000 ms then 3000 ms backoff.
 `skill->resolve_catalog` merges the default `.agents/skills` sources with up to
 64 Host-registered sources. Their source priorities (`SkillSourceV1.priority`,
 `SkillCatalogQueryV1.default_user_source_priority` and

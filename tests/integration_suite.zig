@@ -107,6 +107,7 @@ test {
     _ = @import("component/provider_oauth_login_test.zig");
     _ = @import("component/provider_offer_test.zig");
     _ = @import("component/provider_vtable_test.zig");
+    _ = @import("component/proxy_env_test.zig");
     _ = @import("component/read_state_test.zig");
     _ = @import("component/recovery_allowance_test.zig");
     _ = @import("component/read_artifact_failure_test.zig");

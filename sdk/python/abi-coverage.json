@@ -159,6 +159,7 @@
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."
   },
   "EVENT_TAG_REQUEST_OVERRIDES_UNSENT": "Session.__init__.on_event",
+  "EVENT_TAG_RETRY_ATTEMPT": "Session.__init__.on_event",
   "EVENT_TAG_SESSION_TITLE_UPDATED": "Session.__init__.on_event",
   "EVENT_TAG_TEAMWORK_EVENT": {
     "deferred": "Only a teamwork run emits these tags, and the teamwork calls are deferred in this binding."
@@ -166,6 +167,7 @@
   "EVENT_TAG_TEAMWORK_SNAPSHOT": {
     "deferred": "Only a teamwork run emits these tags, and the teamwork calls are deferred in this binding."
   },
+  "EVENT_TAG_WAIT_NOTICE": "Session.__init__.on_event",
   "HOST_FAILED": "HOST_FAILED",
   "HOST_FATAL": {
     "deferred": "Callback exceptions already abort or fail the run. An explicit status that poisons the session adds no host capability."

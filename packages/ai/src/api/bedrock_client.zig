@@ -47,6 +47,7 @@ const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
 const model_error = @import("model_error.zig");
 const liveness_reader = @import("liveness_reader.zig");
+const html_portal = @import("html_portal.zig");
 const capability = @import("capability.zig");
 const request_overrides = @import("request_overrides.zig");
 const dialect_mod = @import("dialect.zig");
@@ -81,9 +82,13 @@ pub const BedrockClient = struct {
     base_url: []const u8,
     model: []const u8,
     http_client: http.Client,
+    observe_io: http_connection.ObservedIo,
     abort_registry: provider_mod.RequestAbortRegistry = .{},
     stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     stream_body_idle_timeout_ms: ?u64 = null,
+    connect_timeout_ms: u64 = client_mod.DEFAULT_CONNECT_TIMEOUT_MS,
+    connect_retry_budget_ms: u64 = client_mod.CONNECT_RETRY_BUDGET_MS,
+    retry_base_ms: u64 = 0,
     /// Null: the model's default from `util/model.zig` (bare model name).
     max_tokens_override: ?u32 = null,
     model_context: ?*const model_context_mod.ModelContext = null,
@@ -103,12 +108,14 @@ pub const BedrockClient = struct {
     last_context_window_numbers: error_class.ContextWindowNumbers = .{},
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8, base_url: ?[]const u8) BedrockClient {
+        const base_io = name_lookup.cancelable(http_connection.ObservedIo.unwrap(io));
         return .{
             .allocator = allocator,
             .credential = .{ .fixed = api_key },
             .base_url = base_url orelse DEFAULT_BEDROCK_BASE,
             .model = model,
-            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
+            .http_client = http.Client{ .allocator = allocator, .io = base_io },
+            .observe_io = http_connection.ObservedIo.init(base_io),
             .stream_idle_timeout_ms = client_mod.streamIdleTimeoutMsFromEnv(),
             .stream_body_idle_timeout_ms = client_mod.streamBodyIdleTimeoutMsFromEnv(),
         };
@@ -116,6 +123,7 @@ pub const BedrockClient = struct {
 
     pub fn deinit(self: *BedrockClient) void {
         self.abort_registry.deinit(self.allocator);
+        self.observe_io.unbind(&self.http_client);
         self.http_client.deinit();
         if (self.catalog) |*catalog| catalog.deinit();
         self.host_capabilities.deinit();
@@ -145,7 +153,15 @@ pub const BedrockClient = struct {
             .routeFn = &pRoute,
             .lastContextWindowNumbersFn = &pLastContextWindowNumbers,
             .endpointIdFn = &pEndpointId,
+            .waitRegistryFn = &pWaitRegistry,
+            .bodyWaitEnabledFn = &pBodyWaitEnabled,
         };
+    }
+    fn pWaitRegistry(ctx: *anyopaque) ?*provider_mod.RequestAbortRegistry {
+        return &cast(ctx).abort_registry;
+    }
+    fn pBodyWaitEnabled(ctx: *anyopaque) bool {
+        return cast(ctx).stream_idle_timeout_ms != 0;
     }
     fn pLastContextWindowNumbers(ctx: *anyopaque) error_class.ContextWindowNumbers {
         return cast(ctx).last_context_window_numbers;
@@ -249,8 +265,10 @@ pub const BedrockClient = struct {
         _ = user_query;
         // The shared connect retry (issue #434): the request is serialized
         // once, so every attempt sends the same bytes to the same model's URL.
-        var retry = ConnectRetry.init(max_retries, retry_base_ms, reporter, abort);
-        return cast(ctx).sendStreamWith(messages, system, tools, abort, model_override, tool_choice, &retry);
+        const self = cast(ctx);
+        const effective_base = if (retry_base_ms > 0) retry_base_ms else self.retry_base_ms;
+        var retry = ConnectRetry.initWithBudget(max_retries, effective_base, reporter, abort, self.connect_retry_budget_ms);
+        return self.sendStreamWith(messages, system, tools, abort, model_override, tool_choice, &retry);
     }
     fn pSendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!StreamHandle {
         _ = user_query;
@@ -282,13 +300,18 @@ pub const BedrockClient = struct {
         // Owned here until a stream takes it: every failed attempt leaves it
         // for the next one.
         const placeholder_ids = try report.placeholder_ids.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(placeholder_ids);
+        var placeholder_ids_owned = true;
+        errdefer if (placeholder_ids_owned) self.allocator.free(placeholder_ids);
         model_error.noteReplayed(report.replayed());
         while (true) {
             var retry_hint = client_mod.RetryHint{};
             if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |opened| {
+                placeholder_ids_owned = false;
                 var handle = opened;
+                errdefer handle.deinit();
                 handle.signed_thinking_sent = report.signed_thinking_sent;
+                const stream: *BedrockStream = @ptrCast(@alignCast(handle.ctx));
+                try stream.checkHtmlPortal();
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -344,12 +367,14 @@ pub const BedrockClient = struct {
             return credential_mod.requestError(err);
         };
         defer secure.free(self.allocator, auth.value);
-        const proxied = http_proxy.openClient(&self.http_client, uri) catch |err| {
-            return client_mod.requestProxyFailure("bedrock", rid, err);
+        self.observe_io.bind(&self.http_client);
+        var proxy_diag: http_proxy.Diagnostic = .{};
+        const proxied = http_proxy.openClient(&self.http_client, uri, &proxy_diag) catch |err| {
+            return client_mod.requestProxyFailure("bedrock", rid, err, proxy_diag.variable);
         };
         errdefer http_proxy.releaseClient(proxied);
         const transport = if (proxied) |p| &p.client else &self.http_client;
-        req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
+        req_ptr.* = http_connection.openTransportRequestWithTimeout(transport, .POST, uri, .{
             .keep_alive = false,
             .redirect_behavior = no_redirects,
             // The body is read raw (`response.reader`), so ask for it
@@ -362,13 +387,13 @@ pub const BedrockClient = struct {
                 .{ .name = "accept", .value = "application/vnd.amazon.eventstream" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }, abort) catch |raw_err| {
+        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms), proxied != null) catch |raw_err| {
             if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
                 log.warnId("bedrock", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
             }
             // errdefer destroys req_ptr; req_ptr.* was never initialized.
-            return client_mod.requestSetupFailure("bedrock", rid, raw_err);
+            return client_mod.requestSetupFailureVia("bedrock", rid, proxied, raw_err);
         };
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).
@@ -384,6 +409,10 @@ pub const BedrockClient = struct {
         http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // A cancel shut the socket: the write failed because of it.
             if (client_mod.cancelled(abort)) return error.Aborted;
+            if (self.abort_registry.stalled(req_ptr)) |stall| {
+                client_mod.reportHeadStall("bedrock", rid, stall);
+                return error.HeadTimeout;
+            }
             return client_mod.requestTransportFailure("bedrock", rid, "sendBody", err);
         };
         const response = http_connection.receiveHead(req_ptr, &.{}) catch |err| {
@@ -394,7 +423,7 @@ pub const BedrockClient = struct {
             }
             if (self.abort_registry.stalled(req_ptr)) |stall| {
                 client_mod.reportHeadStall("bedrock", rid, stall);
-                return error.TransientNetwork;
+                return error.HeadTimeout;
             }
             return client_mod.requestTransportFailure("bedrock", rid, "receiveHead", err);
         };
@@ -427,6 +456,7 @@ pub const BedrockClient = struct {
         client_mod.noteRequestAccepted();
         self.last_context_window_numbers = .{};
         self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, self.maxTokensFor(model)), .sse);
+        const content_kind = html_portal.classifyContentType(response.head.content_type, .bedrock);
         const heap = try self.allocator.create(BedrockStream);
         heap.* = .{
             .allocator = self.allocator,
@@ -434,6 +464,8 @@ pub const BedrockClient = struct {
             .request = req_ptr,
             .proxied_client = proxied,
             .response = response,
+            .http_status = status.code,
+            .content_kind = content_kind,
             .abort = abort,
             .abort_registry = &self.abort_registry,
             .id = rid,
@@ -718,6 +750,9 @@ const BedrockStream = struct {
     reader: ?*std.Io.Reader = null,
     liveness: liveness_reader.LivenessReader = undefined,
     liveness_buf: [8192]u8 = undefined,
+    http_status: u16 = 200,
+    content_kind: html_portal.ContentKind = .standard,
+    portal_replay: html_portal.ReplayReader = undefined,
     abort: ?*const AbortSignal = null,
     abort_registry: ?*provider_mod.RequestAbortRegistry = null,
     id: log.RequestId,
@@ -816,6 +851,35 @@ const BedrockStream = struct {
         try self.push(@unionInit(StreamEvent, @tagName(tag), owned));
     }
 
+    fn ensureReader(self: *BedrockStream) anyerror!*std.Io.Reader {
+        if (self.reader) |existing| return existing;
+        const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
+        const base_reader = if (self.abort_registry) |registry| blk: {
+            self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
+            break :blk &self.liveness.interface;
+        } else raw;
+        const checked = html_portal.inspectClassified(&self.portal_replay, base_reader, self.content_kind, .bedrock) catch |err| {
+            if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
+            if (self.stalledVerdict()) |stall| {
+                client_mod.reportBodyStall("bedrock", self.id, stall);
+                return error.StreamStalled;
+            }
+            if (err == error.UnexpectedHtmlResponse) {
+                client_mod.reportUnexpectedHtml("bedrock", self.id, self.http_status);
+                return error.UnexpectedHtmlResponse;
+            }
+            log.warnId("bedrock", self.id, "portal inspect failed: {s} ({f})", .{ @errorName(err), client_mod.ReadFailure.of(self.request, &self.response.head) });
+            return api_stream.midStreamReadError(err);
+        };
+        self.reader = checked;
+        return checked;
+    }
+
+    fn checkHtmlPortal(self: *BedrockStream) anyerror!void {
+        if (self.content_kind == .standard) return;
+        _ = try self.ensureReader();
+    }
+
     fn next(self: *BedrockStream) anyerror!?StreamEvent {
         while (true) {
             if (self.queue_pos < self.queue.items.len) {
@@ -829,14 +893,8 @@ const BedrockStream = struct {
             }
             if (self.done) return null;
             if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
-            if (self.reader == null) {
-                const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
-                self.reader = if (self.abort_registry) |registry| blk: {
-                    self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
-                    break :blk &self.liveness.interface;
-                } else raw;
-            }
-            const frame = event_stream.readFrame(self.reader.?, self.allocator) catch |err| {
+            const r = try self.ensureReader();
+            const frame = event_stream.readFrame(r, self.allocator) catch |err| {
                 self.done = true;
                 if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
                 if (self.stalledVerdict()) |stall| {
@@ -1340,7 +1398,7 @@ test "BedrockClient: aborting during stalled DNS resolution returns Aborted prom
 
     var io_rt = platform.signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = BedrockClient.init(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://stalled.invalid");
+    var client = BedrockClient.init(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://stalled.localhost");
     defer client.deinit();
 
     var err_capture: model_error.Capture = .{};

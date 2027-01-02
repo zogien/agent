@@ -215,6 +215,7 @@ pub const UiBackend = struct {
     emit: *const fn (ctx: *anyopaque, session: SessionId, ev: CoreEvent) void,
     /// UI→core:非阻塞拉取该 session 的一个用户事件;无则返 null。
     poll: *const fn (ctx: *anyopaque, session: SessionId) ?UiEvent,
+    supports_async_wait_notice: bool,
     pub inline fn emitEvent(self, session, ev) void;
     pub inline fn pollEvent(self, session) ?UiEvent;
 };
@@ -242,7 +243,9 @@ pub const CoreEvent = union(enum) {
     usage: UsageDelta,                            // token 计数增量
     phase_change: Phase,                          // input ↔ generating
     auto_compact: struct { dropped, kept, before_tokens, after_tokens, cause }, // 自动压缩历史;cause 以 context_window_exceeded_ 开头的是恢复,不是压缩
-    retry_notice: struct { attempt, max, delay_ms }, // 流式建连重试
+    retry_notice: struct { attempt, max, delay_ms, next_attempt, outage_elapsed_ms, retracted_visible_output, reason }, // 流式建连或同轮重发重试
+    wait_notice: WaitNotice, // 内核统一等待态提示（清醒相对毫秒，异步受管投递线程）
+    retry_attempt: struct { attempt, max, outage_elapsed_ms, reason }, // 退避结束发起下一次尝试；建连重试与同轮重发各自从 1 计数
     input_adopted: struct { input_id, sequence, turn }, // Session 活动 Run 的 Host 输入已进对话(§3.3,#270)
     ui_request_pending: struct { tool_use_id, request_json }, // 可挂起 UI 请求(异步前端,见 §5.3)
 
@@ -756,7 +759,7 @@ envelope（`rows/cursor/total/truncated`）；其余超限 inline 结果写入 S
 投影；`ReadArtifact` 从首个请求就属于冻结工具目录，避免因溢出动态改 schema 而破坏 prompt cache。
 图像形态结果（`Read` 读图返回的 `{"type":"image",...}`，`result_projection.isImageResult`）豁免两轮投影：
 vision 路由的方言原生消费它（image block / data URL / inlineData），非 vision 路由收到有界占位文本
-（Host 声明里的窗口和输出上限同样压过 `models.toml`、provider 目录（只有 Messages 路由读）和默认值；输出上限在 Messages、Bedrock 上让位于 run policy 的 max_tokens，OpenAI 兼容和 Gemini 只在路由声明的厂商方言有对应字段时接该覆盖值并外发（`api/request_overrides.zig`），Host 声明和默认值从不外发。能力真相三层,强者在前:Host 声明(`SessionConfig.model_capabilities`)> provider `/v1/models` 目录的
+（Host 声明里的窗口和输出上限同样压过 `models.toml`、provider 目录（CLI 只在 Messages 路由和 Metask 聊天路由启动时读）和默认值；输出上限在 Messages、Bedrock 上让位于 run policy 的 max_tokens，OpenAI 兼容和 Gemini 只在路由声明的厂商方言有对应字段时接该覆盖值并外发（`api/request_overrides.zig`），Host 声明和默认值从不外发。没有显式输出上限时,CLI 在 Messages 与 Metask 聊天路由上启动时读到的 `/v1/models` 输出上限照常外发;自建 OpenAI 兼容和 Gemini 路由启动时不取 `/v1/models`,这里不生效;内置型号表(输出上限和窗口)只在请求地址是该厂商的官方端点(provider profile 的 channel 主机名,见 `api/model_limits.zig`)时使用;改了地址(`--base-url`、环境变量、配置或自建路由)就不用它,输出上限不外发、本地预留也不用它,窗口回落到 128K(Gemini 为 1M)兜底,除非用户 models.toml、服务 `/v1/models` 或 Host 声明了窗口。千问 3.8 Max/Flash 与 DeepSeek Flash 的 1M 窗口因此只在官方端点上生效。输出上限只在 known 时外发。能力真相三层,强者在前:Host 声明(`SessionConfig.model_capabilities`)> provider `/v1/models` 目录的
 `image_input` 声明 > `model_adapter.familyImageInput` 家族表;都没说 = `image_input_source == .unknown`,
 按不支持拒绝(issue #273)。三个 client 的 `dialectFor` 都经 `Dialect.declareImageInput` 叠加,
 `Provider.imageInput` 连同来源一起答;`Read` 在执行期按 `ToolContext.image_input_supported` 先门控——活动模型收不了图就
@@ -1084,7 +1087,7 @@ const MyBackend = struct {
         return null; // 或返回用户事件(interrupt / queue_message)
     }
     fn backend(self: *MyBackend) mc.protocol.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitImpl, .poll = pollImpl };
+        return .{ .ctx = @ptrCast(self), .emit = emitImpl, .poll = pollImpl, .supports_async_wait_notice = false };
     }
 };
 ```
@@ -1157,7 +1160,7 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
 - **流存活性靠客户端自己保证**(2026-09-10 起):对端"连接活着、字节不来"时,std.http 的读没有
   超时,abort 标志只在事件之间被检查,卡在 `readv` 里的线程谁也叫不醒——一次真实故障让 TaskBatch
   的 join 和整个 TUI 冻了 40 分钟。现在每个在飞请求都登记进 `RequestAbortRegistry` 并带空闲上限:
-  监视线程超时 shutdown 连接,收头阶段归为 TransientNetwork 重试,正文阶段以 `StreamStalled` 结束
+  监视线程超时 shutdown 连接,收头阶段归为 `HeadTimeout` 重试(默认最多 3 次),正文阶段以 `StreamStalled` 结束
   本轮(`stop_reason=api_error`);TaskBatch 看门狗、TUI 的 Esc/Ctrl+C、`abortAllRunning` 现在都真的
   调 `provider.cancel`。**两个阶段、两个上限、按字节计**(2026-09-11 起):收头阶段用严上限
   (`METACODES_STREAM_IDLE_TIMEOUT_MS`,默认 120s);响应头一到就切到正文阶段上限
@@ -1202,12 +1205,13 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   **额度之外的重发**:`max_stream_turn_retries`(headless 为 2,任何流内失败,`ApiError` 也算)与
   `Options.retractable_stream_retries`(#452,AgentCore `RunOptionsV1.stream_retry_budget`,默认 0,只限
   上面那三种失败,开始了工具调用也可以)按 Run 计、共用一个计数,在请求自己那一次用完之后才用;
-  每次重发各有自己的建连重试。重发一个已流出内容的尝试时,不论用的是哪一份额度,都先告诉宿主撤回什么:
+  每次重发各有自己的建连重试。重发任何断流尝试时,不论用的是哪一份额度、也不论是否已有可见输出,
   该段照常以 `discarded` 收口;流出过 thinking 时紧跟 `thinking_discarded`(同一段的 index/turn/group
-  与 thinking 字节数);再发 `retry_notice`(`attempt` = 本请求已断的流数,含本次;`max` = 本请求至多
-  几次尝试:首次 + 自带一次 + Run 额度余量;`delay_ms` = `Options.stream_retry_backoff_ms`,默认
-  `STREAM_RETRY_BACKOFF_MS` 500 ms),然后等这段退避再重发。退避期间 abort → Run 以 `aborted` 收口,
-  不再发请求。零可见输出的重发不发这些事件、也不等。
+  与 thinking 字节数);随后一律发 `retry_notice`(`attempt` = 本请求已断的流数,含本次;`max` = 本请求至多
+  几次尝试:首次 + 自带一次 + Run 额度余量;`delay_ms` = 默认固定 1 s、3 s 退避表,若显式覆写
+  `Options.stream_retry_backoff_ms != STREAM_RETRY_BACKOFF_MS` 则按覆写值),`run_state` 切为
+  `retrying`,并等这段退避再重发。退避期间 abort → Run 以 `aborted` 收口,不再发请求。零可见输出的
+  重发同样发 `retry_notice`、切 `retrying` 并等待相同退避(不发 `thinking_discarded`)。
   被丢弃尝试流式预取的只读工具结果在 `Prefetch.joinAll` 之后不可再取:重发的尝试即使复用同一个
   工具调用 id,也会真正执行该调用。仍然成立的边界:TaskBatch 的 join 有界于空闲上限,
   不会 detach 卡死的 worker;TUI 每个 provider 回合结束就刷 transcript,但一个回合内的内容仍只在

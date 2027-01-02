@@ -8,6 +8,7 @@ const agentcore = @import("build/agentcore.zig");
 const release = @import("build/release.zig");
 const docs = @import("build/docs.zig");
 const spawn_serial = @import("build/spawn_serial.zig");
+const test_git_env = @import("build/test_git_env.zig");
 const checks = @import("build/checks.zig");
 
 comptime {
@@ -208,11 +209,17 @@ fn internalModule(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool
     return internal;
 }
 
+pub fn scrubTestGitEnv(run: *std.Build.Step.Run) void {
+    const b = run.step.owner;
+    test_git_env.scrubTestGitMap(b.allocator, b.graph.io, run.getEnvMap()) catch @panic("OOM");
+}
+
 pub fn addTestRunArtifact(
     b: *std.Build,
     artifact: *std.Build.Step.Compile,
 ) *std.Build.Step.Run {
     const run = b.addRunArtifact(artifact);
+    scrubTestGitEnv(run);
     // A test gate must execute on every invocation; a warm build cache may
     // skip recompilation but never test execution. Zig 0.16 re-runs .zig_test
     // steps regardless, but state the doctrine here so a future caching change
@@ -999,16 +1006,27 @@ fn addCoreSuites(
     return suites;
 }
 
+const StagedMockLsp = struct {
+    install_step: *std.Build.Step,
+    installed_path: []const u8,
+};
+
+fn wireMockLspTestInput(run: *std.Build.Step.Run, staged: StagedMockLsp) void {
+    run.step.dependOn(staged.install_step);
+    run.setEnvironmentVariable("METACODES_TEST_MOCK_LSP_BIN", staged.installed_path);
+}
+
 fn addCoreSuitesRun(
     b: *std.Build,
     name: []const u8,
     suites: []const CoreSuite,
     reporter: *std.Build.Step.Compile,
     lean_kernels: StagedLeanKernels,
+    mock_lsp: StagedMockLsp,
 ) *std.Build.Step {
     const step = b.allocator.create(std.Build.Step) catch @panic("OOM");
     step.* = .init(.{ .id = .custom, .name = name, .owner = b });
-    for (suites) |suite| step.dependOn(addCoreSuiteRun(b, suite, reporter, lean_kernels));
+    for (suites) |suite| step.dependOn(addCoreSuiteRun(b, suite, reporter, lean_kernels, mock_lsp));
     return step;
 }
 
@@ -1020,6 +1038,7 @@ fn addCoreSuiteRun(
     core_suite: CoreSuite,
     reporter: *std.Build.Step.Compile,
     lean_kernels: StagedLeanKernels,
+    mock_lsp: StagedMockLsp,
 ) *std.Build.Step {
     const suite = core_suite.compile;
     const shards = core_suite.shards;
@@ -1035,6 +1054,7 @@ fn addCoreSuiteRun(
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", b.fmt("{}", .{shard_index}));
         run_shard.expectExitCode(0);
         wireLeanKernelTestInputs(run_shard, lean_kernels);
+        if (std.mem.eql(u8, suite.name, "metacodes-lsp-test")) wireMockLspTestInput(run_shard, mock_lsp);
         report.* = run_shard.captureStdOut(.{
             .basename = b.fmt("{s}-shard-{}.txt", .{ suite.name, shard_index }),
         });
@@ -1322,6 +1342,23 @@ pub fn build(b: *std.Build) void {
     mock_mcp_exe.link_data_sections = needsCoffTlsDataSections(target.result);
     const install_mock_mcp = b.addInstallArtifact(mock_mcp_exe, .{});
 
+    const mock_lsp_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/mock_lsp_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, mock_lsp_mod);
+    const mock_lsp_exe = b.addExecutable(.{
+        .name = "mock_lsp_server",
+        .root_module = mock_lsp_mod,
+    });
+    const install_mock_lsp = b.addInstallArtifact(mock_lsp_exe, .{});
+    const staged_mock_lsp: StagedMockLsp = .{
+        .install_step = &install_mock_lsp.step,
+        .installed_path = b.getInstallPath(.bin, mock_lsp_exe.out_filename),
+    };
+
     // selfexe_probe 二进制:相邻产物解析的进程级探针(adjacent_symlink_test 把它复制成
     // <prefix>/bin/metacodes 后经 symlink 启动)。只链 platform + toolchain,不拖整个 app 图。
     const toolchain_probe_mod = b.createModule(.{
@@ -1397,6 +1434,7 @@ pub fn build(b: *std.Build) void {
     const install_replay = b.addInstallArtifact(replay_exe, .{});
     const test_harness_step = b.step("test:harness", "Install the test harness binaries: mock_mcp_server, replay_server, selfexe_probe and handover_probe");
     test_harness_step.dependOn(&install_mock_mcp.step);
+    test_harness_step.dependOn(&install_mock_lsp.step);
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
     test_harness_step.dependOn(&install_handover_probe.step);
@@ -1479,7 +1517,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const core_test_step = b.step("test:lib", "Run the complete metacodes-core suite in checked deterministic shards");
-    core_test_step.dependOn(addCoreSuitesRun(b, "core suites", &core_suites, core_shard_reporter, staged_lean_kernels));
+    core_test_step.dependOn(addCoreSuitesRun(b, "core suites", &core_suites, core_shard_reporter, staged_lean_kernels, staged_mock_lsp));
 
     const core_test_monolithic_step = b.step("test:lib-monolithic", "Run the complete metacodes-core suite with one diagnostic process per package");
     for (core_suites) |suite| {
@@ -1488,6 +1526,7 @@ pub fn build(b: *std.Build) void {
         core_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", "1");
         core_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", "0");
         wireLeanKernelTestInputs(core_monolithic_run, staged_lean_kernels);
+        if (std.mem.eql(u8, suite.compile.name, "metacodes-lsp-test")) wireMockLspTestInput(core_monolithic_run, staged_mock_lsp);
         core_test_monolithic_step.dependOn(&core_monolithic_run.step);
     }
 
@@ -1508,7 +1547,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const core_shard_harness_step = b.step("test:lib-shard-harness", "Test core shard partition and aggregate fail-closed checks");
-    core_shard_harness_step.dependOn(&b.addRunArtifact(shard_runner_tests).step);
+    const shard_runner_run = b.addRunArtifact(shard_runner_tests);
+    scrubTestGitEnv(shard_runner_run);
+    core_shard_harness_step.dependOn(&shard_runner_run.step);
     core_shard_harness_step.dependOn(&addTestRunArtifact(b, shard_reporter_tests).step);
 
     // Diagnostic companion to test:lib. It runs the identical test graph and
@@ -1528,6 +1569,7 @@ pub fn build(b: *std.Build) void {
         const core_timed_run = addTestRunArtifact(b, core_timed_test);
         if (suite.isolated_home) agentcore.isolateHome(core_timed_run, core_timed_test.name);
         wireLeanKernelTestInputs(core_timed_run, staged_lean_kernels);
+        if (std.mem.eql(u8, suite.compile.name, "metacodes-lsp-test")) wireMockLspTestInput(core_timed_run, staged_mock_lsp);
         core_test_times_step.dependOn(&core_timed_run.step);
     }
     core_test_step.dependOn(http_status_gate_step);
@@ -1813,6 +1855,7 @@ pub fn build(b: *std.Build) void {
         &addCoreSuites(b, target, .ReleaseSafe, createCoreModule(b, target, .ReleaseSafe), tfilter, lib_test_shards),
         core_shard_reporter,
         staged_lean_kernels,
+        staged_mock_lsp,
     );
     // gate:static —— the guards that only read the source (#587). Inside
     // gate:pr they ran beside every compile and test step, and the build
@@ -1967,17 +2010,20 @@ pub fn build(b: *std.Build) void {
     });
     facade_test_step.dependOn(&core_suites[lower_packages.len].compile.step);
     facade_test_step.dependOn(&addTestRunArtifact(b, internal_test).step);
+    var package_tests: [lower_packages.len]*std.Build.Step.Compile = undefined;
     for (lower_packages, package_test_steps, 0..) |name, package_test_step, index| {
         const package_test = addRecordedTest(b, .{
             .name = b.fmt("{s}-test", .{name}),
             .root_module = packageTestModule(b, index, target, optimize),
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
+        package_tests[index] = package_test;
         const package_test_run = addTestRunArtifact(b, package_test);
         if (resolvesStateRoot(name)) agentcore.isolateHome(package_test_run, package_test.name);
         wireTinyKgTestInput(package_test_run, staged_tinykg);
         wireTinyKgdTestInput(package_test_run, staged_tinykgd);
         wireLeanKernelTestInputs(package_test_run, staged_lean_kernels);
+        if (std.mem.eql(u8, name, "lsp")) wireMockLspTestInput(package_test_run, staged_mock_lsp);
         package_test_step.dependOn(&package_test_run.step);
     }
 
@@ -2157,6 +2203,10 @@ pub fn build(b: *std.Build) void {
         agentcore_outputs.agentcore_contract_test,
     });
     compileInTurn(b, optimize, &.{ agentcore_shared_lib, agentcore_outputs.agentcore_lib });
+    compileInTurn(b, optimize, &.{
+        package_tests[packageIndex("coding")],
+        integration_suite_test,
+    });
     const agentcore_dns_abort_run = addTestRunArtifact(b, agentcore_dns_abort_test);
     agentcore.isolateHome(agentcore_dns_abort_run, "agentcore-dns-abort");
     const agentcore_dns_abort_step = b.step("test:agentcore-dns-abort", "Run the AgentCore ABI DNS-abort cancellation L2 suite");
@@ -2458,6 +2508,17 @@ pub fn build(b: *std.Build) void {
     agentcore.requireIsolatedHomes(b, agentcore_outputs.agentcore_gate_step);
     addLayerCheck(b, gate_static_step, units_test_step);
     agentcore.relativizeCCompilePaths(b);
+    scrubSystemTestCommands(b);
+}
+
+fn scrubSystemTestCommands(b: *std.Build) void {
+    for (b.top_level_steps.keys(), b.top_level_steps.values()) |name, top| {
+        if (!std.mem.startsWith(u8, name, "test:")) continue;
+        for (top.step.dependencies.items) |step| {
+            const run = step.cast(std.Build.Step.Run) orelse continue;
+            if (run.argv.items[0] == .bytes) scrubTestGitEnv(run);
+        }
+    }
 }
 
 fn addLayerCheck(b: *std.Build, gate_static_step: *std.Build.Step, units_test_step: *std.Build.Step) void {

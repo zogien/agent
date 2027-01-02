@@ -75,9 +75,11 @@ class SavedSessions(unittest.TestCase):
             self.assertEqual(project.parent, state / "projects")
             meta = json.loads((project / sid / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(entry["last_modified_ns"], meta["last_modified_ns"])
+            self.assertIs(entry["diverged"], False)
+            resolved = {key: value for key, value in entry.items() if key != "diverged"}
             for query in (sid, entry["title"]):
-                self.assertEqual(runtime.resolve_session_id(cwd, query), entry)
-            self.assertEqual(runtime.resolve_session_id(cwd, latest=True), entry)
+                self.assertEqual(runtime.resolve_session_id(cwd, query), resolved)
+            self.assertEqual(runtime.resolve_session_id(cwd, latest=True), resolved)
             error = self.status("INVALID_ARGUMENT", runtime.resolve_session_id, cwd, sid[:6])
             self.assertEqual(error.failure["error"], "no_matching_session")
             error = self.status("INVALID_ARGUMENT", runtime.resolve_session_id, cwd, "absent")

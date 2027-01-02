@@ -38,7 +38,7 @@ such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
-with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 39.
+with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 40.
 
 Set `metacodes.Runtime(progress_updates=True)` to ask the model for a progress
 note after at least three consecutive tool rounds and ten seconds without
@@ -102,7 +102,8 @@ fields are in
 [AGENTCORE_BINARY_ABI.md](https://github.com/zogien/agent/blob/main/doc/AGENTCORE_BINARY_ABI.md).
 
 Create a persisted Session with `auto_title=True` to have it titled after its first
-answer; `extended_events=True` delivers `session_title_updated`. `sync_gate=True`
+answer; `extended_events=True` delivers `session_title_updated`, `wait_notice`
+and `retry_attempt` through `on_event`. `sync_gate=True`
 opens a saved session that cannot change until
 `session.handoff({"action": "confirm_synced", "content_id": ...})`.
 
@@ -311,12 +312,12 @@ its stream broke off without an answer (a stall, a dropped connection, a stream
 that ended before its stop reason) and no tool call had started.
 `run(prompt, stream_retry_budget=n)` (and `stream(...)`, 0 to 8, default 0)
 lets the run send a request again up to `n` more times, after a started tool
-call too; a server's error is never re-sent. Before each retry of an attempt
-that showed output the run tells you what to take back: the attempt's
-`output_segment_end` has disposition `"discarded"` (its text is not part of
-`RunResult.text`), a `thinking_discarded` event
-`{"index", "turn", "group", "bytes"}` names the thinking shown while that
-segment was open, and a `retry_notice` follows before a short wait.
+call too; a server's error is never re-sent. Before each retry the run closes the attempt's
+`output_segment_end` with disposition `"discarded"` (its text is not part of
+`RunResult.text`), emits a `thinking_discarded` event
+`{"index", "turn", "group", "bytes"}` when thinking was shown while that
+segment was open, and emits `retry_notice` before waiting a cancellable
+1000 ms then 3000 ms backoff.
 
 `session.set_run_policy({"request_overrides": {...}})` sets `temperature`,
 `top_p`, `prompt_cache_key`, `parallel_tool_calls` and `response_format`. Those

@@ -192,7 +192,7 @@ fn runWireTurns(a: std.mem.Allocator, wire: Wire, bodies: []const []const u8, ma
 
     var capture: Capture = .{ .allocator = a };
     defer capture.timeline.deinit(a);
-    const be: cc.ui_backend.UiBackend = .{ .ctx = @ptrCast(&capture), .emit = Capture.emit, .poll = Capture.poll };
+    const be: cc.ui_backend.UiBackend = .{ .ctx = @ptrCast(&capture), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     var ledger = cc.output_semantics.Ledger.init(a);
     defer ledger.deinit();
 

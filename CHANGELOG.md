@@ -12,6 +12,85 @@ must do about it under `### Migration`.
 
 ## Unreleased
 
+Synced through upstream `d86c44e9e`. AgentCore ABI v1 moves from revision 39
+to 40. C structures, function tables and status codes are unchanged.
+
+### Added
+
+- `model_error` reports `unexpected_html` when a model endpoint returns a web
+  page, including a captive portal. It adds `synthetic_message` and
+  `elapsed_ms` and distinguishes `html_response`, `endpoint_redirect`,
+  `response_head_timeout` and `response_body_timeout` in `code`.
+- `retry_notice` adds `next_attempt`, `outage_elapsed_ms`,
+  `retracted_visible_output` and `reason`. Sessions with
+  `CALLBACK_FLAG_EXTENDED_EVENTS` also report `wait_notice` and `retry_attempt`.
+- `transcript->list_sessions` accepts `"scope": "all"` across folders. In this
+  scope `cwd` is optional. Filters include inclusive `modified_after_ms` and
+  `modified_before_ms`, `only_archived` and `limit` (1–1000, default 1000).
+  Entries include `folder`, `folder_source` and `in_current_folder`. The reply
+  reports `truncated` and the count of `unreadable_folders`. Both scopes
+  report `diverged` when an unmerged, differing legacy copy still exists.
+
+### Changed
+
+- Persisted Sessions save before each model request and before executing the
+  tools in an answer. After a forced exit, reopening restores the conversation
+  up to the last save. A tool without a recorded result may have run.
+- By default, DNS and connection failures, stalled TLS handshakes and direct
+  TLS handshake disconnects retry for up to 10 minutes of awake time. The
+  budget resets on connection, with at most 64 attempts, a 30-second connect
+  timeout per attempt and a 10-second backoff cap. Request-send and response-
+  head stalls allow three attempts by default. Certificate, hostname, protocol
+  and proxied TLS handshake errors stay capped at three attempts.
+  `CLAUDE_CODE_MAX_RETRIES=0` makes one attempt.
+- Mid-stream reissues wait 1 second and then 3 seconds. Both waits are
+  cancellable. Even a disconnect before visible output now emits
+  `retry_notice` and moves `run_state` to `retrying`.
+- Each `tool_start` reflects an actual start. Parallel tools emit `tool_result`
+  as they finish, with sealed results held until publication. An
+  `environment_fault` follows its own result. Unstarted calls emit no start.
+
+### Fixed
+
+- Aborting a Run stops a wait for OAuth renewal or its shared lock promptly
+  and leaves another caller's renewal intact. A switch from Messages to Chat
+  Completions preserves retry numbering and limits.
+- Node Worker termination cancels active Runs and manual compactions, including
+  during synchronous callbacks, dynamic MCP callbacks and compaction admission.
+  Concurrent Workers synchronize initial library loading and blocked stream
+  readers wake on completion.
+- Opening, reading, exporting or resolving a saved session by ID reports
+  `CORE_ERROR` with `AccessDenied` for unreadable session data. Title and
+  `latest` searches still consider only readable sessions. Reading, renaming,
+  archiving, deleting, checking occupancy and requesting handoff can find a
+  session after its working folder was deleted.
+- Migration preserves newly created empty session directories and merges
+  title and archive changes by their individual timestamps. Legacy tool
+  results survive while a legacy copy remains.
+- Built-in context and output limits apply only at the provider's official
+  endpoint. Proxy selection skips unsupported schemes and permanent proxy
+  refusals such as HTTP 407 stop after the first attempt.
+- `Read` handles notebooks with large inline images up to the 10 MiB streaming
+  threshold. Language server discovery skips relative PATH entries and
+  handles Windows drive and UNC roots.
+
+### Migration
+
+- Pin and reload the revision-40 bindings and matching native library
+  together. Rebuild C consumers with the matching header.
+- Accept the new error category and additional error, retry and session
+  fields. Handle the two new extended event tags or ignore unknown tags in
+  `on_event`. Callbacks for a Session remain serialized and may change threads.
+- Refresh `content_id` before conditional writes. It can change several times
+  during one Run. Check the effects of interrupted tools before replaying them.
+- Allow tool starts and results to interleave and account for calls that
+  never start. Allow retry notices with no output to retract. Review host
+  deadlines against the longer connection budget.
+- Distinguish unreadable sessions from missing IDs. Keep `cwd` for the default
+  project scope and send the new filters only with `"scope": "all"`.
+- On Windows, provide a native `.exe` or `.com` language server on an absolute
+  PATH entry. Script wrappers such as `.cmd` are refused.
+
 ## 0.24.0-fork.1 — 2026-12-31
 
 Synced through upstream `38ad6f40e`, which is newer than AgentCore 0.24.0. The
